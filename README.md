@@ -4,6 +4,9 @@
 
 # BitChord iOS
 
+**フォーク元（Apple 版）** · [bagumamartin/BitChord](https://github.com/bagumamartin/BitChord)<br>
+**オリジナル（Android 版）** · [kushagrasinghx/BitChord](https://github.com/kushagrasinghx/BitChord)
+
 **An open-source, native music client for Mac, iPhone and iPad.**<br>
 YouTube Music, your own library, DJ-style Automix and Hi-Res playback.
 
@@ -27,7 +30,7 @@ YouTube Music, your own library, DJ-style Automix and Hi-Res playback.
 </div>
 
 > [!IMPORTANT]
-> This is an unofficial Apple-platform port of [BitChord](https://github.com/kushagrasinghx/BitChord) by [Kushagra Singh](https://github.com/kushagrasinghx). It is not affiliated with, endorsed by, or connected to YouTube or Google in any way. Use it at your own discretion.
+> This community fork is based on [Martin Baguma’s Apple port](https://github.com/bagumamartin/BitChord) of [Kushagra Singh’s original Android project](https://github.com/kushagrasinghx/BitChord). It is not affiliated with, endorsed by, or connected to YouTube or Google in any way. Use it at your own discretion.
 
 ## iPhone・iPad で使う
 
