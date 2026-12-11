@@ -1,27 +1,15 @@
-# BitChord iOS 1.0.4 · Build 40
-
-2026年12月11日公開用。Build 39 をベースに、フレンドサーバーの初期設定を空にしました。設定済みの端末では保存した接続先を引き継ぎます。[サーバーの構築手順](services/friends/README.md)
-
-## 署名なし IPA の入手方法
-
-1. GitHub にログインし、[Build iOS IPA](https://github.com/virtual-ict-lab/BitChord-iOS/actions/workflows/ios-validation.yml) を開きます。
-2. 成功した実行の Artifacts から BitChord の ZIP をダウンロードします。保存期間は7日間です。
-3. ZIP を展開し、SHA256.txt と IPA のハッシュを照合します。インストールには自分の Apple アカウント等で署名が必要です。
-
-書き込み権限のある人は Run workflow で main を選び、Build unsigned IPA をオンにして実行できます。署名用の秘密鍵は不要です。変更点はフレンド設定、更新ページ、公開資料およびビルド設定です。上流の著作権表示とライセンスは下記を参照してください。
-
 <div align="center">
 
 <img src="artwork/readme/icon.png" alt="BitChord app icon" width="112" height="112">
 
-# BitChord for Apple
+# BitChord iOS
 
 **An open-source, native music client for Mac, iPhone and iPad.**<br>
 YouTube Music, your own library, DJ-style Automix and Hi-Res playback.
 
 <br>
 
-[![Release](https://img.shields.io/github/v/release/bagumamartin/BitChord?style=for-the-badge&label=release&color=2F81F7)](https://github.com/bagumamartin/BitChord/releases/latest)
+[![Build iOS IPA](https://github.com/virtual-ict-lab/BitChord-iOS/actions/workflows/ios-validation.yml/badge.svg)](https://github.com/virtual-ict-lab/BitChord-iOS/actions/workflows/ios-validation.yml)
 [![License](https://img.shields.io/badge/license-GPL--3.0-E8743B?style=for-the-badge)](LICENSE)
 [![Platforms](https://img.shields.io/badge/macOS_15+_·_iOS_18+-F5263F?style=for-the-badge)](#download)
 
@@ -40,6 +28,23 @@ YouTube Music, your own library, DJ-style Automix and Hi-Res playback.
 
 > [!IMPORTANT]
 > This is an unofficial Apple-platform port of [BitChord](https://github.com/kushagrasinghx/BitChord) by [Kushagra Singh](https://github.com/kushagrasinghx). It is not affiliated with, endorsed by, or connected to YouTube or Google in any way. Use it at your own discretion.
+
+## iPhone・iPad で使う
+
+BitChord は、YouTube Music、端末内の音楽、WebDAV ライブラリをひとつのアプリで楽しめる音楽プレーヤーです。iOS 18 以降に対応しています。
+
+### IPA の入手とインストール
+
+1. GitHub にログインし、[Build iOS IPA](https://github.com/virtual-ict-lab/BitChord-iOS/actions/workflows/ios-validation.yml) で成功した実行を開きます。
+2. **Artifacts** から `BitChord-iOS` で始まる ZIP をダウンロードします。保存期間は7日間です。
+3. ZIP を展開し、IPA の SHA-256 が `SHA256.txt` の値と一致することを確認します。
+4. [インストール手順](#install)に沿って、署名なしの IPA に自分の Apple アカウントで署名し、端末にインストールします。
+
+書き込み権限があれば、**Run workflow** で `main` を選び、**Build unsigned IPA** をオンにしてビルドできます。
+
+### フレンド機能
+
+フレンド機能は任意です。利用する場合は、管理者から案内された HTTPS の URL をフレンド画面に入力してください。同じサーバーを使う友だちと、再生中の曲やミックスを共有できます。[自分でサーバーを構築する](services/friends/README.md)
 
 ## Download
 
