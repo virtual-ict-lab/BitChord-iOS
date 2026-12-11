@@ -21,6 +21,8 @@ YouTube Music, your own library, DJ-style Automix and Hi-Res playback.
 [![Rust](https://img.shields.io/badge/Rust_audio_engine-B7410E?logo=rust&logoColor=white)](native-core)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-555555)](#download)
 
+**[IPA をダウンロード（1.0.4 · Build 40）](https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.4-build40/BitChord-1.0.4-build40-ios-unsigned.ipa)** · [リリース情報](https://github.com/virtual-ict-lab/BitChord-iOS/releases/tag/v1.0.4-build40) · [SHA-256](https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.4-build40/SHA256.txt)
+
 **[Download](#download)** · **[Features](#features)** · **[Install](#install)** · **[Build from source](#build-from-source)** · **[Contributing](#contributing)** · **[Disclaimer](#disclaimer--legal-notice)**
 
 <br>
@@ -38,12 +40,11 @@ BitChord は、YouTube Music、端末内の音楽、WebDAV ライブラリをひ
 
 ### IPA の入手とインストール
 
-1. GitHub にログインし、[Build iOS IPA](https://github.com/virtual-ict-lab/BitChord-iOS/actions/workflows/ios-validation.yml) で成功した実行を開きます。
-2. **Artifacts** から `BitChord-iOS` で始まる ZIP をダウンロードします。保存期間は7日間です。
-3. ZIP を展開し、IPA の SHA-256 が `SHA256.txt` の値と一致することを確認します。
-4. [インストール手順](#install)に沿って、署名なしの IPA に自分の Apple アカウントで署名し、端末にインストールします。
+1. [Build 40 の署名なし IPA をダウンロード](https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.4-build40/BitChord-1.0.4-build40-ios-unsigned.ipa)します。GitHub へのログインは不要です。
+2. ダウンロードしたファイルの SHA-256 が[チェックサム](https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.4-build40/SHA256.txt)と一致することを確認します。
+3. [インストール手順](#install)に沿って、自分の Apple アカウントで署名し、端末にインストールします。
 
-書き込み権限があれば、**Run workflow** で `main` を選び、**Build unsigned IPA** をオンにしてビルドできます。
+書き込み権限があれば、[GitHub Actions](https://github.com/virtual-ict-lab/BitChord-iOS/actions/workflows/ios-validation.yml) の **Run workflow** で `main` を選び、**Build unsigned IPA** をオンにしてビルドできます。
 
 ### フレンド機能
 
@@ -54,13 +55,13 @@ BitChord は、YouTube Music、端末内の音楽、WebDAV ライブラリをひ
 <div align="center">
 
 <a href="https://github.com/bagumamartin/BitChord/releases/latest"><img src="artwork/readme/download-mac.svg" alt="Download for macOS" height="68"></a>&nbsp;&nbsp;
-<a href="https://github.com/virtual-ict-lab/BitChord-iOS/actions/workflows/ios-validation.yml"><img src="artwork/readme/download-ios.svg" alt="Build an unsigned IPA for iPhone and iPad" height="68"></a>
+<a href="https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.4-build40/BitChord-1.0.4-build40-ios-unsigned.ipa"><img src="artwork/readme/download-ios.svg" alt="Download Build 40 for iPhone and iPad (unsigned IPA)" height="68"></a>
 
 <sub><b>Mac:</b> DMG for macOS 15 or later on Apple Silicon, with in-app updates &nbsp;·&nbsp; <b>iPhone & iPad:</b> unsigned IPA for iOS and iPadOS 18 or later</sub>
 
 </div>
 
-Download the unsigned IPA and checksum from a successful run of the [iOS workflow](https://github.com/virtual-ict-lab/BitChord-iOS/actions/workflows/ios-validation.yml). Download the Mac DMG from the [upstream release](https://github.com/bagumamartin/BitChord/releases/latest). See [Install](#install) for setup instructions. Intel Macs are not supported.
+[Download the unsigned IPA](https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.4-build40/BitChord-1.0.4-build40-ios-unsigned.ipa) for iPhone and iPad or view the [Build 40 release notes](https://github.com/virtual-ict-lab/BitChord-iOS/releases/tag/v1.0.4-build40) and [SHA-256 checksum](https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.4-build40/SHA256.txt). Download the Mac DMG from the [upstream release](https://github.com/bagumamartin/BitChord/releases/latest). See [Install](#install) for setup instructions. Intel Macs are not supported.
 
 ## Features
 
@@ -110,7 +111,7 @@ Later versions arrive through **Settings → Version & Updates**, with no need t
 
 ### iPhone and iPad
 
-1. Download the unsigned IPA from the [iOS workflow](https://github.com/virtual-ict-lab/BitChord-iOS/actions/workflows/ios-validation.yml).
+1. [Download the unsigned IPA](https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.4-build40/BitChord-1.0.4-build40-ios-unsigned.ipa) for version 1.0.4 (Build 40).
 2. Sign and install it with [AltStore](https://altstore.io), [SideStore](https://sidestore.io) or [Sideloadly](https://sideloadly.io), using your Apple account or developer team.
 3. Trust the developer profile if iOS asks.
 
