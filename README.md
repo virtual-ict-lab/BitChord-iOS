@@ -44,7 +44,12 @@ BitChord は、YouTube Music、端末内の音楽、WebDAV ライブラリをひ
 2. ダウンロードしたファイルの SHA-256 が[チェックサム](https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.4-build40/SHA256.txt)と一致することを確認します。
 3. [インストール手順](#install)に沿って、自分の Apple アカウントで署名し、端末にインストールします。
 
-書き込み権限があれば、[GitHub Actions](https://github.com/virtual-ict-lab/BitChord-iOS/actions/workflows/ios-validation.yml) の **Run workflow** で `main` を選び、**Build unsigned IPA** をオンにしてビルドできます。
+### メンテナー向けビルド手順
+
+[GitHub Actions](https://github.com/virtual-ict-lab/BitChord-iOS/actions/workflows/ios-validation.yml) の **Run workflow** で `main` を選びます。
+
+- **通常のリリース**では既定のチェックを維持します。すべての検証が成功すると、署名なし IPA、SHA-256、ソースのコミット ID が Releases に公開されます。続いて README のダウンロードリンクを更新し、次回のビルド番号を 1 つ進めます。
+- **テストのみ**の場合は **Publish the verified IPA and update README** をオフにします。IPA は実行画面の Artifacts から7日間取得できます。`main` 以外のブランチでは公開されません。
 
 ### フレンド機能
 

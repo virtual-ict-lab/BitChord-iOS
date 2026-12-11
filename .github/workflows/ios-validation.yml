@@ -6,6 +6,10 @@ on:
         description: Build unsigned IPA
         type: boolean
         default: true
+      publish_release:
+        description: Publish the verified IPA and update README (main only)
+        type: boolean
+        default: true
       check_queue_runtime:
         description: After packaging, run queue edits against the macOS playback controller
         type: boolean
@@ -43,6 +47,7 @@ jobs:
       - name: Playback regression checks
         run: |
           set -o pipefail
+          python3 scripts/test_ios_release.py
           python3 scripts/check-armed-track-identity.py
           python3 -B -m unittest discover -s services/friends
           python3 scripts/check-friends-client.py
@@ -105,7 +110,7 @@ jobs:
           set -o pipefail
           xcodegen generate --spec AppleApp/project.yml
           git status --short --untracked-files=normal
-          bash scripts/package-ios-ipa.sh 1.0.4 2>&1 | tee ios-build.log
+          bash scripts/package-ios-ipa.sh "$(python3 scripts/ios_release.py version)" 2>&1 | tee ios-build.log
           python3 scripts/check-japanese-archive.py build/release/*.ipa
           cd build/release
           shasum -a 256 *.ipa > SHA256.txt
@@ -154,3 +159,24 @@ jobs:
             ${{ runner.temp }}/lock-stream.log
           if-no-files-found: ignore
           retention-days: 7
+
+  publish:
+    needs: validate
+    if: >-
+      inputs.build_ipa && inputs.publish_release &&
+      github.repository == 'virtual-ict-lab/BitChord-iOS' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: BitChord-iOS-${{ github.run_number }}
+          path: build/release
+      - name: Verify release assets, publish and update main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ios_release.py publish
