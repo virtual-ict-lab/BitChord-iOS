@@ -1,0 +1,154 @@
+name: Build iOS IPA
+on:
+  workflow_dispatch:
+    inputs:
+      build_ipa:
+        description: Build unsigned IPA
+        type: boolean
+        default: true
+      check_queue_runtime:
+        description: After packaging, run queue edits against the macOS playback controller
+        type: boolean
+        default: false
+      check_background_audio:
+        description: Run the player in an iOS Simulator across a background track change
+        type: boolean
+        default: false
+      slow_stream:
+        description: Exercise the locked-screen test with slower audio delivery
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: ios-validation
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Environment
+        run: |
+          uname -m
+          xcodebuild -version
+          swift --version
+          rustc --version
+      - name: Playback regression checks
+        run: |
+          set -o pipefail
+          python3 scripts/check-armed-track-identity.py
+          python3 -B -m unittest discover -s services/friends
+          python3 scripts/check-friends-client.py
+          cargo test --locked --manifest-path scripts/progressive-reader-verify/Cargo.toml --lib
+          cargo build --locked --manifest-path scripts/progressive-reader-verify/Cargo.toml --bin progressive-reader
+          PROGRESSIVE_READER_BIN="$PWD/scripts/progressive-reader-verify/target/debug/progressive-reader" bash scripts/check-playback-policies.sh | tee playback-checks.log
+      - uses: actions/setup-java@v4
+        if: inputs.build_ipa || inputs.check_background_audio
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Identify framework toolchain
+        if: inputs.build_ipa || inputs.check_background_audio
+        id: toolchain
+        run: |
+          hash=$( (xcodebuild -version; rustc -Vv; java -version 2>&1; echo "$ImageVersion") | shasum -a 256 | cut -d' ' -f1)
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        if: inputs.build_ipa || inputs.check_background_audio
+        id: frameworks
+        with:
+          path: |
+            AppleApp/Frameworks
+            AppleApp/Generated
+          key: apple-frameworks-v1-${{ steps.toolchain.outputs.hash }}-${{ inputs.check_background_audio }}-${{ hashFiles('native-core/**', 'shared/**', 'gradle/**', 'gradlew', '*.gradle.kts', 'gradle.properties', 'scripts/build-*.sh') }}
+      - name: Build prerequisites
+        if: inputs.build_ipa || inputs.check_background_audio
+        run: |
+          command -v xcodegen || brew install xcodegen
+          command -v cmake || brew install cmake
+          rustup target add aarch64-apple-darwin aarch64-apple-ios
+          if [[ "$CHECK_SIM" == true ]]; then rustup target add aarch64-apple-ios-sim; fi
+          chmod +x gradlew
+        env:
+          CHECK_SIM: ${{ inputs.check_background_audio }}
+      - name: Shared framework
+        if: (inputs.build_ipa || inputs.check_background_audio) && steps.frameworks.outputs.cache-hit != 'true'
+        run: |
+          set -o pipefail
+          CONFIG=release bash scripts/build-shared-framework.sh 2>&1 | tee shared-build.log
+      - name: Native framework
+        if: (inputs.build_ipa || inputs.check_background_audio) && steps.frameworks.outputs.cache-hit != 'true'
+        run: |
+          set -o pipefail
+          export NATIVE_TARGETS="aarch64-apple-darwin aarch64-apple-ios"
+          if [[ "$CHECK_SIM" == true ]]; then NATIVE_TARGETS+=" aarch64-apple-ios-sim"; fi
+          bash scripts/build-native-core.sh 2>&1 | tee native-build.log
+        env:
+          CHECK_SIM: ${{ inputs.check_background_audio }}
+      - uses: actions/cache/save@v4
+        if: (inputs.build_ipa || inputs.check_background_audio) && steps.frameworks.outputs.cache-hit != 'true'
+        with:
+          path: |
+            AppleApp/Frameworks
+            AppleApp/Generated
+          key: ${{ steps.frameworks.outputs.cache-primary-key }}
+      - name: Archive unsigned iOS app
+        if: inputs.build_ipa
+        run: |
+          set -o pipefail
+          xcodegen generate --spec AppleApp/project.yml
+          bash scripts/package-ios-ipa.sh 1.0.4 2>&1 | tee ios-build.log
+          python3 scripts/check-japanese-archive.py build/release/*.ipa
+          cd build/release
+          shasum -a 256 *.ipa > SHA256.txt
+          echo "$GITHUB_SHA" > SOURCE_COMMIT.txt
+      - uses: actions/upload-artifact@v4
+        if: success() && inputs.build_ipa
+        with:
+          name: BitChord-iOS-${{ github.run_number }}
+          path: |
+            build/release/*.ipa
+            build/release/SHA256.txt
+            build/release/SOURCE_COMMIT.txt
+          if-no-files-found: error
+          retention-days: 7
+      - name: Check live queue edits on macOS
+        if: inputs.build_ipa && inputs.check_queue_runtime
+        timeout-minutes: 20
+        run: |
+          xcodebuild -quiet -project AppleApp/BitChord.xcodeproj -scheme BitChord \
+            -configuration Debug -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath "$RUNNER_TEMP/queue-debug" CODE_SIGNING_ALLOWED=NO build
+          bash scripts/check-queue-runtime.sh "$RUNNER_TEMP/queue-debug/Build/Products/Debug/BitChord.app"
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.build_ipa && inputs.check_queue_runtime
+        with:
+          name: queue-runtime-${{ github.sha }}
+          path: |
+            /tmp/bitchord-queue-runtime.json
+            /tmp/bitchord-queue-runtime-last.log
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Check iOS background playback across an unprepared track change
+        if: success() && inputs.check_background_audio
+        timeout-minutes: 25
+        env:
+          CHECK_LOCKED_STREAM: 'true'
+          CHECK_SLOW_STREAM: ${{ inputs.slow_stream }}
+        run: bash scripts/check-background-audio.sh
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.check_background_audio
+        with:
+          name: simulator-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/bitchord-ja.png
+            ${{ runner.temp }}/background-audio.json
+            ${{ runner.temp }}/lock-stream.log
+          if-no-files-found: ignore
+          retention-days: 7

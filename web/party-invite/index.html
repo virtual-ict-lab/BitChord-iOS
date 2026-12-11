@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ja">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+    <title>パーティーへの招待 | BitChord</title>
+    <link rel="stylesheet" href="./invite.css">
+    <script src="./invite.js" defer></script>
+</head>
+<body>
+    <main>
+        <h1>BitChordのパーティーへの招待</h1>
+        <section id="invite" hidden>
+            <p>招待コード <strong id="code"></strong></p>
+            <p id="server-info">パーティーサーバー <bdi id="server"></bdi></p>
+            <a id="open-app">BitChordで開く</a>
+            <p>開けない場合は、BitChordの「一緒に聴く」で招待コードを入力してください。サーバーが指定されている場合は、同じサーバーを選んでください。</p>
+        </section>
+        <p id="invalid" role="status" hidden>招待リンクを読み取れませんでした。送信者からリンクをもう一度受け取ってください。</p>
+        <noscript>この招待を開くには、ブラウザのJavaScriptを有効にしてください。</noscript>
+    </main>
+</body>
+</html>

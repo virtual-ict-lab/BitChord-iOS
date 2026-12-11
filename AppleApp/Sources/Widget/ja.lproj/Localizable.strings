@@ -1,0 +1,9 @@
+"Playing" = "再生中";
+"Ready to play" = "再生できます";
+"Previous track" = "前の曲";
+"Next track" = "次の曲";
+"Pause" = "一時停止";
+"Play" = "再生";
+"BitChord Transport" = "BitChordの再生操作";
+"Command" = "操作";
+"Now-playing state, transport controls, and a tap back into the player." = "再生中の曲を確認したり、曲送りや一時停止をしたりできます。タップするとプレーヤーが開きます。";

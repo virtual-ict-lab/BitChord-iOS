@@ -1,0 +1,38 @@
+:root {
+    color-scheme: light dark;
+    font: 100%/1.6 system-ui, sans-serif;
+}
+
+body {
+    margin: 0;
+}
+
+main {
+    max-width: 34rem;
+    margin: 8vh auto;
+    padding: 1.25rem;
+    overflow-wrap: anywhere;
+}
+
+h1 {
+    font-size: 1.6rem;
+}
+
+#code {
+    font-family: ui-monospace, monospace;
+    letter-spacing: 0.1em;
+}
+
+#open-app {
+    display: inline-block;
+    padding: 0.65rem 1.2rem;
+    background: #3348ae;
+    color: white;
+    border-radius: 0.5rem;
+    font-weight: 600;
+}
+
+#open-app:focus-visible {
+    outline: 3px solid currentColor;
+    outline-offset: -5px;
+}

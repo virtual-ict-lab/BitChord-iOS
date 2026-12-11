@@ -1,0 +1,133 @@
+import Foundation
+
+// The command uses SwiftUI's remove-at-offsets collection extension on Apple.
+extension Array {
+    mutating func remove(atOffsets offsets: IndexSet) {
+        for index in offsets.reversed() { remove(at: index) }
+    }
+}
+
+enum QualityUpgrade { static func forget(_ id: String) {} }
+struct NowPlaying {
+    func updateRate(_ rate: Double, position: Double) {}
+    func stop() {}
+}
+enum PartyCommand { case select([QueueEntry], index: Int), enqueue([QueueEntry], playNext: Bool) }
+typealias PlaybackState = PlaybackController.TestState
+final class PlaybackController {
+    enum TestState { case stopped, playing, paused, buffering }
+    var state: TestState = .stopped { didSet { if state == .stopped { liveSearchQueue = nil } } }
+    var liveSearchQueue: LiveSearchQueue?, playbackContextID: String?
+    var queue: [QueueEntry] = [], playingIndex = 0, queueEditRevision = 0, radioRequests = 0
+    var partyPlaybackActive = false, shuffleEnabled = false
+    var engineLoadedId: String?
+    var position = 0.0, nowPlaying = NowPlaying(), automaticLoads: [String] = []
+    func routePartyCommand(_ command: PartyCommand) -> Bool { partyPlaybackActive }
+    func persistSession() {}
+    func syncEngineQueueNext() {}
+    func maybeAutoplay(force: Bool) { radioRequests += 1 }
+    func nextPlayableIndex(after index: Int, allowWrap: Bool) -> Int? { queue.indices.contains(index + 1) ? index + 1 : nil }
+    var holdEngineLoad = false
+    func deactivateAudioSessionIfIdle() {}
+    func pausePlayback() { state = .paused }
+}
+
+var checks = 0
+func check(_ condition: Bool, _ description: String) {
+    precondition(condition, description)
+    checks += 1
+}
+func song(_ id: String, radio: Bool = false) -> QueueEntry {
+    .youtube(videoId: id, title: id, artist: "", fromAutoplay: radio)
+}
+let player = PlaybackController()
+let a = song("A"), b = song("B"), c = song("C"), manual = song("manual")
+let token = player.playLiveSearch([a, b], at: 1, title: "Live", contextID: "smart:1")!
+check(player.playingIndex == 1 && player.queue[player.playingIndex].id == b.id, "selected performance starts first")
+player.playNext(manual)
+player.addToQueue(song("tail"))
+player.queue.append(contentsOf: [song("C", radio: true), song("radio", radio: true)])
+player.appendLiveSearch([a, b, c, c, manual], token: token)
+check(player.queue.map(\.id) == ["A", "B", "manual", "tail", "C", "radio"], "preserve history, Play Next and Add to Queue, promote recommendation")
+check(player.queue[4].contextOrder == 2 && !player.queue[4].fromAutoplay && player.queue[2].contextOrder == nil, "new result is a list row, manual row stays manual")
+player.queue.removeAll { $0.id == c.id }
+player.appendLiveSearch([c], token: token)
+check(!player.queue.contains(where: { $0.id == c.id }), "repeated partial result cannot resurrect a removed track")
+player.state = .paused
+player.appendLiveSearch([song("D")], token: token)
+check(player.state == .paused && player.playingIndex == 1 && player.queue.map(\.id).contains("D"), "a result while paused changes only the upcoming queue")
+player.finishLiveSearch(token: token)
+check(player.liveSearchQueue == nil && player.radioRequests == 0, "finishing while paused does not start anything")
+let second = player.playLiveSearch([b], at: 0, title: "Live", contextID: "smart:1")!
+player.appendLiveSearch([c], token: token); player.finishLiveSearch(token: token)
+check(player.queue.map(\.id) == ["B"] && player.liveSearchQueue?.token == second, "old work cannot affect a new selection of the same playlist")
+player.clearUpcoming()
+player.appendLiveSearch([c], token: second)
+check(player.queue.count == 1 && player.liveSearchQueue == nil, "Clear cancels ownership even with no visible upcoming rows yet")
+let third = player.playLiveSearch([a], at: 0, title: "Live", contextID: "smart:1")!
+player.play([manual], at: 0, contextID: "other")
+player.appendLiveSearch([c], token: third)
+check(player.queue.map(\.id) == ["manual"] && player.playbackContextID == "other", "ordinary playback rejects late search results")
+let fourth = player.playLiveSearch([a], at: 0, title: "Live", contextID: "smart:1")!
+player.state = .stopped
+player.appendLiveSearch([c], token: fourth)
+check(player.queue.map(\.id) == ["A"] && player.state == .stopped, "a stopped queue cannot be restarted by a late result")
+player.partyPlaybackActive = true; player.state = .playing
+player.appendLiveSearch([c], token: fourth)
+check(player.queue.map(\.id) == ["A"], "never append through shared-party playback")
+check(player.playLiveSearch([b], at: 0, title: "Party", contextID: "smart:1") == nil, "party-routed selection does not grant local ownership")
+player.partyPlaybackActive = false
+let fifth = player.playLiveSearch([a], at: 0, title: "Live", contextID: "smart:1")!
+player.shuffleEnabled = true; player.playNext(manual)
+player.appendLiveSearch([b, c], token: fifth)
+check(player.queue.prefix(2).map(\.id) == ["A", "manual"] && Set(player.queue.dropFirst(2).map(\.id)) == ["B", "C"], "shuffle keeps current/manual rows ahead of the new performances")
+player.finishLiveSearch(token: fifth); player.finishLiveSearch(token: fifth)
+check(player.liveSearchQueue == nil && player.radioRequests == 1, "search completion hands radio back once")
+
+let eos = player.playLiveSearch([a], at: 0, title: "Live", contextID: "smart:1")!
+if PlaybackEngineEventPolicy.acceptsState(.stopped, current: player.state, awaitingSelection: false,
+                                          protectTransportIntent: true, liveSearchOwnsLoadedVoice: true) { player.state = .stopped }
+check(player.liveSearchQueue?.token == eos && player.state == .playing, "native mixer Stopped before source-tagged EOF preserves search ownership")
+check(player.waitForLiveSearchAtNaturalEnd() && player.state == .buffering, "a genuine EOS can wait for the next live discovery")
+player.appendLiveSearch([b], token: eos)
+check(player.automaticLoads == ["B"] && player.playingIndex == 1 && player.state == .playing, "first late hit after EOS actually starts playing")
+player.appendLiveSearch([b], token: eos)
+check(player.automaticLoads == ["B"], "duplicate hit after EOS never restarts a song")
+check(player.waitForLiveSearchAtNaturalEnd(), "second natural end can wait")
+check(player.toggleWaitingLiveSearch() && player.state == .paused, "user can pause while waiting for audio")
+player.appendLiveSearch([c], token: eos); player.finishLiveSearch(token: eos)
+check(player.automaticLoads == ["B"] && player.state == .paused, "arrival and search completion preserve explicit pause")
+player.appendLiveSearch([song("too-late")], token: eos)
+check(!player.queue.contains(where: { $0.id == "too-late" }), "finished paused search refuses additional stale results")
+check(player.toggleWaitingLiveSearch() && player.automaticLoads == ["B", "C"] && player.liveSearchQueue == nil, "explicit resume advances to the queued result after the search closes")
+let empty = player.playLiveSearch([a], at: 0, title: "Live", contextID: "smart:1")!
+_ = player.waitForLiveSearchAtNaturalEnd(); player.finishLiveSearch(token: empty)
+check(player.state == .stopped && player.liveSearchQueue == nil, "no hit on completion performs normal end-of-run cleanup")
+let clear = player.playLiveSearch([a], at: 0, title: "Live", contextID: "smart:1")!
+_ = player.waitForLiveSearchAtNaturalEnd(); player.clearUpcoming(); player.appendLiveSearch([b], token: clear)
+check(player.state == .stopped && player.queue.map(\.id) == ["A"], "clear while waiting prevents a late restart")
+let fresh = player.playLiveSearch([a], at: 0, title: "Live", contextID: "smart:1")!
+_ = player.waitForLiveSearchAtNaturalEnd(); player.play([manual], at: 0, contextID: "other"); player.appendLiveSearch([b], token: fresh)
+check(player.state == .playing && player.queue.map(\.id) == ["manual"] && player.automaticLoads == ["B", "C"], "switching during EOS wait cannot resume the old queue")
+let emptyAfterPause = player.playLiveSearch([a], at: 0, title: "Live", contextID: "smart:1")!
+_ = player.waitForLiveSearchAtNaturalEnd(); _ = player.toggleWaitingLiveSearch(); player.appendLiveSearch([b], token: emptyAfterPause)
+player.finishLiveSearch(token: emptyAfterPause); player.queue.removeLast(); _ = player.toggleWaitingLiveSearch()
+check(player.state == .stopped, "removing the only successor after completion cannot leave the player buffering")
+let manualNext = player.playLiveSearch([a], at: 0, title: "Live", contextID: "smart:1")!
+_ = player.waitForLiveSearchAtNaturalEnd(); player.playNext(manual); player.appendLiveSearch([b], token: manualNext)
+check(player.automaticLoads.last == "manual" && player.queue[player.playingIndex].id == "manual", "manual play-next while waiting takes precedence over search results")
+
+let original = [a, b, c, song("D"), song("E")].enumerated().map { i, item in var row = item; row.contextOrder = i; return row }
+let finishing = PlaybackController()
+let finalToken = finishing.playLiveSearch([a], at: 0, title: "Live", contextID: "smart:1")!
+_ = finishing.waitForLiveSearchAtNaturalEnd()
+finishing.holdEngineLoad = true
+finishing.appendLiveSearch([b], token: finalToken)
+finishing.finishLiveSearch(token: finalToken)
+check(finishing.state == .buffering && finishing.queue[finishing.playingIndex].id == "B"
+      && finishing.automaticLoads == ["B"] && finishing.liveSearchQueue == nil,
+      "finishing the search immediately after its final hit keeps the successor's pending engine load")
+var mixing = LiveSearchQueue(token: UUID(), contextID: "smart:1", initial: original)
+let mixed = mixing.appending([song("NEW")], to: original, after: 0, beforeRadioAt: original.count, shuffle: true, draw: { _ in 0 })!
+check(mixed.map(\.id) == ["A", "B", "C", "NEW", "D", "E"], "single discoveries can mix into future playlist slots without moving committed tracks")
+print("PASS \(checks) live search playback and manual queue checks")

@@ -1,0 +1,147 @@
+package com.music.bitchord.data.innertube
+
+import com.music.bitchord.data.model.BrowseType
+import com.music.bitchord.data.model.DetailPage
+import com.music.bitchord.data.model.browseTypeOf
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.put
+
+/**
+ * Swift-facing bridge for browsing detail pages (albums, artists, playlists).
+ * Returns the page as serialized JSON. The Swift side decodes into its own
+ * model types.
+ */
+object DetailBridge {
+
+    private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val json = Json { ignoreUnknownKeys = true }
+
+    fun interface DetailCallback {
+        fun onResult(json: String?, message: String?)
+    }
+
+    fun browse(browseId: String, callback: DetailCallback) {
+        val generation = Innertube.sessionGeneration
+        bridgeScope.launch {
+            try {
+                Innertube.checkSession(generation)
+                val response = Innertube.browse(browseId)
+                val header = InnertubeParser.parseBrowseHeader(response)
+                val songs = InnertubeParser.collectSongsDeep(response)
+                val description = InnertubeParser.parseDescription(response)
+                val playlistShelf = InnertubeParser.parsePlaylistShelf(response)
+                val library = InnertubeParser.parseLibraryState(response)
+                val owned = InnertubeParser.parsePlaylistOwned(response)
+
+                val page = DetailPage(
+                    browseId = browseId,
+                    title = header?.title ?: "",
+                    subtitle = header?.subtitle ?: "",
+                    thumbnailUrl = header?.thumbnailUrl,
+                    songs = playlistShelf?.songs ?: songs,
+                    type = browseTypeOf(browseId),
+                    sections = emptyList(),
+                    description = description,
+                    // A recognized playlist with no token is complete. A
+                    // page-wide fallback would pick up recommendation paging.
+                    continuation = if (playlistShelf != null) playlistShelf.continuation
+                        else InnertubeParser.continuationToken(response),
+                    suggestedSongs = playlistShelf?.suggested.orEmpty(),
+                    libraryPlaylistId = library?.playlistId,
+                    librarySaved = library?.saved,
+                    playlistOwned = owned,
+                )
+                Innertube.checkSession(generation)
+                callback.onResult(
+                    json.encodeToString(DetailPage.serializer(), page),
+                    null,
+                )
+            } catch (e: Throwable) {
+                callback.onResult(null, e.message ?: e.toString())
+            }
+        }
+    }
+
+    fun browseArtist(browseId: String, callback: DetailCallback) {
+        val generation = Innertube.sessionGeneration
+        bridgeScope.launch {
+            try {
+                Innertube.checkSession(generation)
+                val response = Innertube.browse(browseId)
+                val artistPage = InnertubeParser.parseArtistPage(response)
+                val page = DetailPage(
+                    browseId = browseId,
+                    title = artistPage.name ?: "",
+                    subtitle = artistPage.subscriberCountText ?: "",
+                    thumbnailUrl = artistPage.thumbnailUrl,
+                    songs = artistPage.songs,
+                    type = BrowseType.ARTIST,
+                    sections = artistPage.sections,
+                    description = artistPage.description,
+                    subscriberCountText = artistPage.subscriberCountText,
+                    monthlyListenerCount = artistPage.monthlyListenerCount,
+                    subscription = artistPage.subscription,
+                )
+                Innertube.checkSession(generation)
+                callback.onResult(
+                    json.encodeToString(DetailPage.serializer(), page),
+                    null,
+                )
+            } catch (e: Throwable) {
+                callback.onResult(null, e.message ?: e.toString())
+            }
+        }
+    }
+
+    fun playlistMemberPage(browseId: String, token: String?, callback: DetailCallback) {
+        val generation = Innertube.sessionGeneration
+        bridgeScope.launch {
+            try {
+                Innertube.checkSession(generation)
+                val response = if (token == null) Innertube.browse(browseId) else Innertube.browseContinuation(token)
+                val (members, next) = InnertubeParser.playlistMemberPage(response, token != null)
+                Innertube.checkSession(generation)
+                callback.onResult(buildJsonObject {
+                    put("ids", JsonArray(members.map { JsonPrimitive(it) }))
+                    if (next != null) put("next", next)
+                }.toString(), null)
+            } catch (e: Throwable) {
+                callback.onResult(null, e.message ?: e.toString())
+            }
+        }
+    }
+
+    fun more(token: String, callback: DetailCallback) {
+        val generation = Innertube.sessionGeneration
+        bridgeScope.launch {
+            try {
+                Innertube.checkSession(generation)
+                val response = Innertube.browseContinuation(token)
+                val playlistShelf = InnertubeParser.parsePlaylistShelf(response)
+                val songs = playlistShelf?.songs
+                    ?: InnertubeParser.collectSongsDeep(response)
+                val page = DetailPage(
+                    browseId = "",
+                    title = "",
+                    subtitle = "",
+                    thumbnailUrl = null,
+                    songs = songs,
+                    continuation = if (playlistShelf != null) playlistShelf.continuation
+                        else InnertubeParser.continuationToken(response),
+                    suggestedSongs = playlistShelf?.suggested.orEmpty(),
+                )
+                Innertube.checkSession(generation)
+                callback.onResult(json.encodeToString(DetailPage.serializer(), page), null)
+            } catch (e: Throwable) {
+                callback.onResult(null, e.message ?: e.toString())
+            }
+        }
+    }
+}

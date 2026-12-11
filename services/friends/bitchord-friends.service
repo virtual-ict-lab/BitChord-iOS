@@ -1,0 +1,31 @@
+[Unit]
+Description=BitChord Friends API
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B /opt/bitchord-friends/server.py --bind 127.0.0.1 --port 8765 --db /var/lib/bitchord-friends/friends.sqlite3
+Restart=on-failure
+RestartSec=3s
+DynamicUser=yes
+StateDirectory=bitchord-friends
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/bitchord-friends
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

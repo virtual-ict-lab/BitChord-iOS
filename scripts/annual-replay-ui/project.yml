@@ -1,0 +1,31 @@
+name: ReplayVerification
+options:
+  deploymentTarget:
+    iOS: "18.0"
+targets:
+  VerificationHost:
+    type: application
+    platform: iOS
+    sources: [Host.swift]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: app.bitchord.ReplayVerificationHost
+      GENERATE_INFOPLIST_FILE: YES
+  ReplayVerificationUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [ReplayVerificationTests.swift]
+    dependencies:
+      - target: VerificationHost
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: app.bitchord.ReplayVerificationUITests
+      GENERATE_INFOPLIST_FILE: YES
+      TEST_TARGET_NAME: VerificationHost
+schemes:
+  ReplayVerification:
+    build:
+      targets:
+        VerificationHost: all
+        ReplayVerificationUITests: [test]
+    test:
+      targets:
+        - ReplayVerificationUITests
