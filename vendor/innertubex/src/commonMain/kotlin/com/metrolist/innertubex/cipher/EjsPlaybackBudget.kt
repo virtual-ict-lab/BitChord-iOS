@@ -1,19 +1,18 @@
 package com.metrolist.innertubex.cipher
 
-import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 /** Shared across session changes and retries. Only the lifecycle flag crosses threads. */
-@OptIn(ExperimentalAtomicApi::class)
 object EjsPlayback {
-    private val background = AtomicBoolean(false)
-    fun setBackgrounded(value: Boolean) = background.store(value)
-    internal val backgrounded get() = background.load()
     private val origin = TimeSource.Monotonic.markNow()
-    internal val budget = EjsPlaybackBudget({ backgrounded }) { origin.elapsedNow() }
+    internal val budget = EjsPlaybackBudget { origin.elapsedNow() }
+    var backgrounded: Boolean
+        get() = budget.backgrounded
+        set(value) { budget.backgrounded = value }
 }
 
 /**
@@ -21,19 +20,27 @@ object EjsPlayback {
  * at 48 CPU seconds in a minute. Reserve most of that for decoding and playback.
  * We can gate entry to synchronous JavaScriptCore, not interrupt a running call.
  */
-internal class EjsPlaybackBudget(
-    private val backgrounded: () -> Boolean,
-    private val now: () -> Duration,
-) {
+@OptIn(ExperimentalAtomicApi::class)
+internal class EjsPlaybackBudget(private val now: () -> Duration) {
+    private class Phase(val backgrounded: Boolean)
+    private val phase = AtomicReference(Phase(false))
+    var backgrounded: Boolean
+        get() = phase.load().backgrounded
+        set(value) {
+            // Lifecycle writes arrive serially from the main actor.
+            if (value != backgrounded) phase.store(Phase(value))
+        }
+
     private class Charge(val second: Long, var elapsed: Duration)
     private val charges = ArrayDeque<Charge>()
 
     fun <T> run(requiresForeground: Boolean = false, evaluate: () -> T): T? {
+        val initial = phase.load()
         val started = now()
         while (charges.isNotEmpty() && started.inWholeSeconds - charges.first().second > 60) {
             charges.removeFirst()
         }
-        if (backgrounded()) {
+        if (initial.backgrounded) {
             if (requiresForeground) return null
             val spent = charges.fold(Duration.ZERO) { total, charge -> total + charge.elapsed }
             if (spent >= 8.seconds) return null
@@ -41,12 +48,14 @@ internal class EjsPlaybackBudget(
         try {
             return evaluate()
         } finally {
-            // Count the whole minute, including a lock and unlock inside a
-            // synchronous evaluation. Only background calls are throttled.
-            val finished = now()
-            val second = finished.inWholeSeconds
-            if (charges.lastOrNull()?.second != second) charges.addLast(Charge(second, Duration.ZERO))
-            charges.last().elapsed += finished - started
+            // Identity catches a lock and unlock inside one synchronous call.
+            // Pure foreground work leaves the next cached lookup available.
+            if (initial.backgrounded || phase.load() !== initial) {
+                val finished = now()
+                val second = finished.inWholeSeconds
+                if (charges.lastOrNull()?.second != second) charges.addLast(Charge(second, Duration.ZERO))
+                charges.last().elapsed += finished - started
+            }
         }
     }
 }

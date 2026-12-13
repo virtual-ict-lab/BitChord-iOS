@@ -35,7 +35,9 @@ import kotlin.time.Duration.Companion.minutes
  */
 @OptIn(ExperimentalAtomicApi::class)
 object PlayerBridge {
-    fun setPlaybackBackgrounded(value: Boolean) = EjsPlayback.setBackgrounded(value)
+    fun setPlaybackBackgrounded(value: Boolean) {
+        EjsPlayback.backgrounded = value
+    }
 
     private val ids = AtomicLong(0)
     private val jobs = AtomicReference<Map<Long, Job>>(emptyMap())

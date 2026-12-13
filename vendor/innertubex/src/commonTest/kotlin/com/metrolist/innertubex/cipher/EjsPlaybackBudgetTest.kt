@@ -10,35 +10,54 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 class EjsPlaybackBudgetTest {
+    @Test fun lockAndUnlockInsideOneCallStillCounts() {
+        var now = Duration.ZERO
+        val budget = EjsPlaybackBudget { now }
+        budget.run {
+            budget.backgrounded = true
+            now += 9.seconds
+            budget.backgrounded = false
+        }
+        budget.backgrounded = true
+        assertNull(budget.run<String> { error("over budget after relock") })
+    }
+
+    @Test fun foregroundWorkDoesNotBlockTheFirstCachedBackgroundLookup() {
+        var now = Duration.ZERO
+        val budget = EjsPlaybackBudget { now }
+        budget.run(requiresForeground = true) { now += 12.seconds; "ready" }
+        budget.backgrounded = true
+        assertEquals("cached", budget.run { "cached" })
+    }
+
     @Test fun backgroundUsesCachedScriptAcrossLocks() = runBlocking {
         val engine = QuickJsEngine()
         val solver = EjsChallengeSolver(engine, InnerTubeLogger.NONE)
         solver.cachePreprocessedPlayer("test", "_result.n = x => x.toUpperCase();")
         try {
             for (locked in listOf(false, true, true, false, true)) {
-                EjsPlayback.setBackgrounded(locked)
+                EjsPlayback.backgrounded = locked
                 val out = solver.solve("test", { error("unexpected cache miss") }, listOf("n" to listOf("fixture")))
                 assertEquals("FIXTURE", out.nByChallenge["fixture"])
             }
         } finally {
-            EjsPlayback.setBackgrounded(false)
+            EjsPlayback.backgrounded = false
             engine.dispose()
         }
     }
 
     @Test fun exhaustedBudgetAlsoStopsScriptSetupAndFunctionCalls() = runBlocking {
-        var locked = false
         var now = Duration.ZERO
-        val budget = EjsPlaybackBudget({ locked }) { now }
+        val budget = EjsPlaybackBudget { now }
         val engine = QuickJsEngine(budget)
         try {
             engine.initialize()
             engine.execute("globalThis.fixture = x => x.toUpperCase();")
-            locked = true
+            budget.backgrounded = true
             budget.run { now += 9.seconds; "done" }
             assertNull(engine.callFunction("fixture", "test"))
             assertFailsWith<IllegalStateException> { engine.execute("globalThis.fixture = null;") }
-            locked = false
+            budget.backgrounded = false
             assertEquals("TEST", engine.callFunction("fixture", "test"))
         } finally {
             engine.dispose()
@@ -51,21 +70,21 @@ class EjsPlaybackBudgetTest {
         var loads = 0
         suspend fun request() = solver.solve("test", { loads++; null }, listOf("n" to listOf("test")))
         try {
-            EjsPlayback.setBackgrounded(true)
+            EjsPlayback.backgrounded = true
             repeat(10) { request() }
             assertEquals(0, loads)
-            EjsPlayback.setBackgrounded(false)
+            EjsPlayback.backgrounded = false
             request()
             assertEquals(1, loads)
         } finally {
-            EjsPlayback.setBackgrounded(false)
+            EjsPlayback.backgrounded = false
             engine.dispose()
         }
     }
 
     @Test fun cachedWorkIsBoundedEvenAfterFailureAndRecovers() {
         var now = Duration.ZERO
-        val budget = EjsPlaybackBudget({ true }) { now }
+        val budget = EjsPlaybackBudget { now }.apply { backgrounded = true }
         assertNull(budget.run<String>(requiresForeground = true) { error("cold parse") })
         assertEquals("cached", budget.run { now += 3.seconds; "cached" })
         assertFailsWith<IllegalStateException> {
@@ -79,12 +98,11 @@ class EjsPlaybackBudgetTest {
     }
 
     @Test fun lockDuringEvaluationChargesElapsedTimeAndUnlockRestoresColdPath() {
-        var locked = false
         var now = Duration.ZERO
-        val budget = EjsPlaybackBudget({ locked }) { now }
-        budget.run(requiresForeground = true) { locked = true; now += 10.seconds; "done" }
+        val budget = EjsPlaybackBudget { now }
+        budget.run(requiresForeground = true) { budget.backgrounded = true; now += 10.seconds; "done" }
         assertNull(budget.run<String> { error("over budget") })
-        locked = false
+        budget.backgrounded = false
         assertEquals("foreground", budget.run(requiresForeground = true) { "foreground" })
     }
 }
