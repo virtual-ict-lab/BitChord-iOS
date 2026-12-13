@@ -140,7 +140,12 @@ extension PlaybackController {
     func scheduleSequencing() {
         sequencingTask?.cancel()
         sequencingGeneration &+= 1
-        guard automixSequencingEnabled, allowsSpeculativePlaybackWork, let current else { return }
+        sequencingDeferred = false
+        guard automixSequencingEnabled, let current else { return }
+        guard allowsSpeculativePlaybackWork else {
+            sequencingDeferred = true
+            return
+        }
         let generation = sequencingGeneration
         let snapshot = queue
         let index = playingIndex
@@ -157,7 +162,14 @@ extension PlaybackController {
         // Taste/freshness is the fallback and stable tie-break. Sequencing never
         // resolves a stream: it analyzes only local or completed cached files.
         let fallback = tasteScores(snapshot)
+        // A cancelled ranking must be retried from the current queue on unlock.
+        sequencingDeferred = true
         sequencingTask = Task(priority: .utility) { [weak self] in
+            defer {
+                if let self, self.sequencingGeneration == generation, !Task.isCancelled {
+                    self.sequencingDeferred = false
+                }
+            }
             var transitionFits: [Int: Double] = [:]
             var analyzedChain: [Int] = []
             var analyzedTracks = 0

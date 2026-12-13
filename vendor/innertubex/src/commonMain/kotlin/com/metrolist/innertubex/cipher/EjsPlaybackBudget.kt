@@ -28,24 +28,25 @@ internal class EjsPlaybackBudget(
     private class Charge(val second: Long, var elapsed: Duration)
     private val charges = ArrayDeque<Charge>()
 
-    fun run(preprocessed: Boolean, evaluate: () -> String): String? {
+    fun <T> run(requiresForeground: Boolean = false, evaluate: () -> T): T? {
         val started = now()
-        val inBackground = backgrounded()
         while (charges.isNotEmpty() && started.inWholeSeconds - charges.first().second > 60) {
             charges.removeFirst()
         }
-        if (inBackground && (!preprocessed ||
-                charges.fold(Duration.ZERO) { total, charge -> total + charge.elapsed } >= 8.seconds)
-        ) return null
+        if (backgrounded()) {
+            if (requiresForeground) return null
+            val spent = charges.fold(Duration.ZERO) { total, charge -> total + charge.elapsed }
+            if (spent >= 8.seconds) return null
+        }
         try {
             return evaluate()
         } finally {
-            if (inBackground || backgrounded()) {
-                val finished = now()
-                val second = finished.inWholeSeconds
-                if (charges.lastOrNull()?.second != second) charges.addLast(Charge(second, Duration.ZERO))
-                charges.last().elapsed += finished - started
-            }
+            // Count the whole minute, including a lock and unlock inside a
+            // synchronous evaluation. Only background calls are throttled.
+            val finished = now()
+            val second = finished.inWholeSeconds
+            if (charges.lastOrNull()?.second != second) charges.addLast(Charge(second, Duration.ZERO))
+            charges.last().elapsed += finished - started
         }
     }
 }

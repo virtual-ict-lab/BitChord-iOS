@@ -350,6 +350,12 @@ extension PlaybackController {
             incomingHeaders: [:],
             allowEffects: self.pacing.allowsEffect(for: TransitionPair(outgoing: outgoingId, incoming: mediaId))
         ) : nil
+        guard !Task.isCancelled, await self.allowsSpeculativePlaybackWork else {
+            var local = stream
+            local.url = path
+            QualityUpgrade.shelve(mediaId, stream: local)
+            return
+        }
         let target = await MainActor.run { () -> (PlaybackLoadSubmissionGate, UInt64)? in
             guard self.playGeneration == generation, self.nextEntry?.id == mediaId,
                   self.loadedSourcePath == outgoing else { return nil }

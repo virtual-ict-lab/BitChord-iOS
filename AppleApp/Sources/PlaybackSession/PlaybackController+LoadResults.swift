@@ -477,6 +477,8 @@ extension PlaybackController {
                         incomingHeaders: resolved.headers,
                         allowEffects: self.pacing.allowsEffect(for: transitionPair)
                     )
+                    // If the phone locked during analysis, keep the queued safety overlap.
+                    guard !Task.isCancelled, await MainActor.run(body: { self.allowsSpeculativePlaybackWork }) else { return }
                     let plan = constrainAutomixPlanForSources(
                         plan: rawPlan, outgoingSource: currentSource, incomingSource: resolved.source,
                         outgoingDuration: outgoingDuration, incomingDuration: incomingDuration

@@ -347,6 +347,7 @@ final class PlaybackController {
     @ObservationIgnored var autoplayRefresh = AutoplayRefreshState()
     @ObservationIgnored var queueEditRevision: UInt64 = 0
     @ObservationIgnored var sequencingTask: Task<Void, Never>?
+    @ObservationIgnored var sequencingDeferred = false
     @ObservationIgnored var sequencingGeneration: UInt64 = 0
     #if DEBUG
     @ObservationIgnored var recommendationFetchOverride: ((String, @escaping (String?, String?) -> Void) -> Void)?

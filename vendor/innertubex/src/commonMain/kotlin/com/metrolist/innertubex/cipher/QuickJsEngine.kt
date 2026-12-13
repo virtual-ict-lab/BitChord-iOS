@@ -8,7 +8,7 @@ import kotlinx.coroutines.withContext
 
 /** Upstream EJS execution facade backed by Apple's JavaScriptCore on Apple platforms. */
 @OptIn(DelicateCoroutinesApi::class, ExperimentalCoroutinesApi::class)
-internal class QuickJsEngine {
+internal class QuickJsEngine(private val budget: EjsPlaybackBudget = EjsPlayback.budget) {
     companion object {
         // A single OS thread owns each JavaScript context throughout its lifetime.
         private val jsDispatcher by lazy { appleCipherDispatcher() }
@@ -97,7 +97,7 @@ internal class QuickJsEngine {
                       return text.length <= $maxResultLength ? text : "";
                     })()
                     """
-                EjsPlayback.budget.run(preprocessed) { runtime.evaluate(boundedCode).orEmpty() }
+                budget.run(requiresForeground = !preprocessed) { runtime.evaluate(boundedCode).orEmpty() }
             }
         }
 
@@ -106,7 +106,11 @@ internal class QuickJsEngine {
         withContext(jsDispatcher) {
             mutex.withLock {
                 val runtime = quickJs ?: throw IllegalStateException("JavaScript runtime not initialized")
-                runtime.evaluate("$code\n;undefined;")
+                // Never mark a solver initialized if its setup was deferred.
+                checkNotNull(budget.run {
+                    runtime.evaluate("$code\n;undefined;")
+                    Unit
+                }) { "JavaScript setup deferred for background playback" }
             }
         }
     }
@@ -128,7 +132,7 @@ internal class QuickJsEngine {
             mutex.withLock {
                 val runtime = quickJs ?: throw IllegalStateException("JavaScript runtime not initialized")
                 val inputLiteral = jsStringLiteral(input)
-                runtime.evaluate(
+                val script =
                     """
                     (function() {
                       const value = $functionName($inputLiteral);
@@ -136,8 +140,8 @@ internal class QuickJsEngine {
                       const text = String(value);
                       return text.length <= $MAX_FUNCTION_RESULT_LENGTH ? text : null;
                     })()
-                    """.trimIndent(),
-                )
+                    """.trimIndent()
+                budget.run { runtime.evaluate(script) }
             }
         }
 
