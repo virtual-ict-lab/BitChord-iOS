@@ -5,12 +5,24 @@ import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 
 track, port_file = map(Path, sys.argv[1:])
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # Avoid HTTPServer's synchronous reverse DNS lookup on hosted runners.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
 class TrackHandler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/ready":
+            self.send_response(204)
+            self.end_headers()
+            return
         if self.path != "/track.wav" or not track.is_file():
             return self.send_error(404)
         size = track.stat().st_size
@@ -52,6 +64,6 @@ class TrackHandler(BaseHTTPRequestHandler):
                     time.sleep(max(0, started + sent / 800000 - time.monotonic()))
 
 
-with ThreadingHTTPServer(("127.0.0.1", 0), TrackHandler) as server:
+with LoopbackServer(("127.0.0.1", 0), TrackHandler) as server:
     port_file.write_text(str(server.server_port))
     server.serve_forever()

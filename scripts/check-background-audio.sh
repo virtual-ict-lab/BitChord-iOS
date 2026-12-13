@@ -45,11 +45,23 @@ xcrun simctl terminate "$phone" "$bundle"
 if [[ "${CHECK_LOCKED_STREAM:-false}" == true ]]; then
   brew install cameroncooke/axe/axe
   port_file="$RUNNER_TEMP/lock-stream-port"
-  python3 scripts/locked-audio-stream.py "$(dirname "$docs")/tmp/natural-end-0.wav" "$port_file" >"$RUNNER_TEMP/lock-stream.log" 2>&1 &
+  python3 -I -u scripts/locked-audio-stream.py "$(dirname "$docs")/tmp/natural-end-0.wav" "$port_file" >"$RUNNER_TEMP/lock-stream.log" 2>&1 &
   server_pid=$!
   if [[ "${CHECK_PREPARED_MIX:-false}" != true ]]; then trap 'kill "$server_pid" 2>/dev/null || true' EXIT; fi
-  for _ in {1..30}; do [[ -s "$port_file" ]] && break; sleep 1; done
-  export SIMCTL_CHILD_BITCHORD_LOCK_TEST_STREAM="http://127.0.0.1:$(cat "$port_file")/track.wav"
+  for _ in {1..60}; do
+    [[ -s "$port_file" ]] && break
+    kill -0 "$server_pid" 2>/dev/null || break
+    sleep 1
+  done
+  if [[ ! -s "$port_file" ]]; then
+    cat "$RUNNER_TEMP/lock-stream.log" >&2
+    echo "Local stream server failed to publish its port" >&2
+    exit 1
+  fi
+  port=$(cat "$port_file")
+  [[ "$port" =~ ^[0-9]+$ ]]
+  curl --fail --silent --show-error --noproxy '*' --max-time 5 "http://127.0.0.1:$port/ready"
+  export SIMCTL_CHILD_BITCHORD_LOCK_TEST_STREAM="http://127.0.0.1:$port/track.wav"
   export SIMCTL_CHILD_BITCHORD_SLOW_STREAM="${CHECK_SLOW_STREAM:-false}"
 fi
 if [[ "${CHECK_PREPARED_MIX:-false}" == true ]]; then
