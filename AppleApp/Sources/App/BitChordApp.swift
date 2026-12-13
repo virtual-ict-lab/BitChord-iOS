@@ -205,6 +205,13 @@ struct BitChordApp: App {
                     }
                 }
                 #endif
+                #if os(iOS)
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    PlayerBridge.shared.setPlaybackBackgrounded(value: phase != .active)
+                    setAutomixAnalysisSuspended(suspended: phase != .active)
+                    if phase != .active { controller.sequencingTask?.cancel() }
+                }
+                #endif
                 .onChange(of: scenePhase) { _, phase in
                     appModel.scenePhase = phase
                     #if os(iOS)

@@ -144,6 +144,7 @@ internal class EjsChallengeSolver(
                 cachedResult =
                     try {
                         solveOnce(playerUrl, preprocessed, requestOrder, preprocessed = true)
+                            ?: return cachedResult // Deferral is not a corrupt cache entry.
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
@@ -153,11 +154,15 @@ internal class EjsChallengeSolver(
                 evictPreprocessedPlayer(playerUrl, cacheKey)
             }
 
+            if (EjsPlayback.backgrounded) {
+                logger.d(TAG, "EJS full player deferred in background")
+                return cachedResult
+            }
             val fullPlayerJs =
                 loadFullPlayerJs()?.takeIf { it.isNotBlank() && it.length <= MAX_PLAYER_JS_LENGTH } ?: return cachedResult
-            solveOnce(playerUrl, fullPlayerJs, requestOrder, preprocessed = false).also { result ->
+            solveOnce(playerUrl, fullPlayerJs, requestOrder, preprocessed = false)?.also { result ->
                 result.preprocessedPlayer?.let { persistPreprocessedPlayer(cacheKey, it) }
-            }
+            } ?: cachedResult
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -178,7 +183,7 @@ internal class EjsChallengeSolver(
         playerInputText: String,
         requestOrder: List<Pair<String, List<String>>>,
         preprocessed: Boolean,
-    ): SolveResult {
+    ): SolveResult? {
         val requests =
             buildJsonArray {
                 for ((kind, challenges) in requestOrder) {
@@ -271,7 +276,10 @@ internal class EjsChallengeSolver(
             })()
             """
         val evaluateStartMs = Clock.System.now().toEpochMilliseconds()
-        val evaluated = engine.evaluate(js, MAX_RAW_OUTPUT_LENGTH, collectGarbage = !preprocessed)
+        val evaluated = engine.evaluate(js, MAX_RAW_OUTPUT_LENGTH, preprocessed) ?: run {
+            logger.d(TAG, "EJS evaluation deferred for background playback")
+            return null
+        }
         if (evaluated.length > MAX_RAW_OUTPUT_LENGTH) return SolveResult(emptyMap(), emptyMap(), null)
         val raw = evaluated.trim()
         logger.d(

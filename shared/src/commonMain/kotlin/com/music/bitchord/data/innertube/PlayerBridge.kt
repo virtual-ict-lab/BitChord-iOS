@@ -1,5 +1,6 @@
 package com.music.bitchord.data.innertube
 
+import com.metrolist.innertubex.cipher.EjsPlayback
 import com.metrolist.innertubex.extraction.StreamResolveException
 import com.music.bitchord.data.DebugLog
 import kotlinx.coroutines.CoroutineScope
@@ -34,6 +35,8 @@ import kotlin.time.Duration.Companion.minutes
  */
 @OptIn(ExperimentalAtomicApi::class)
 object PlayerBridge {
+    fun setPlaybackBackgrounded(value: Boolean) = EjsPlayback.setBackgrounded(value)
+
     private val ids = AtomicLong(0)
     private val jobs = AtomicReference<Map<Long, Job>>(emptyMap())
     private fun updateJobs(change: (Map<Long, Job>) -> Map<Long, Job>) {

@@ -231,6 +231,9 @@ pub(super) mod analysis_cache {
         model_identity: String,
         compute: impl FnOnce() -> Analysis,
     ) -> Arc<Analysis> {
+        let Some(generation) = crate::analyzer::active_generation() else {
+            return Arc::new(Analysis { duration, ..Default::default() });
+        };
         let (size, modified) = file_identity(path);
         let key: Key = (
             path.to_string(),
@@ -283,6 +286,10 @@ pub(super) mod analysis_cache {
             } else {
                 compute.take().expect("only the in-flight owner computes")()
             });
+            // Never save a partial pass as the analysis for the complete file.
+            if crate::analyzer::active_generation() != Some(generation) {
+                return Arc::new(Analysis { duration, ..Default::default() });
+            }
             // A transient decode failure or a short/incomplete file can produce a
             // default analysis. Keep it only in memory so a later call can retry.
             if duration > 0.0 && (analysis.bpm > 0.0 || !analysis.beats.is_empty()) {
@@ -720,6 +727,14 @@ pub(super) fn analyze_cached(
         );
     }
     analysis_cache::get_or_compute(path, skip_vocals, duration, || {
-        analyze(path, skip_vocals, decode, duration)
+        let generation = crate::analyzer::active_generation();
+        let guarded_decode = |path: &str, start, length, mono| {
+            if generation.is_none() || crate::analyzer::active_generation() != generation {
+                return None;
+            }
+            let result = decode(path, start, length, mono)?;
+            (crate::analyzer::active_generation() == generation).then_some(result)
+        };
+        analyze(path, skip_vocals, &guarded_decode, duration)
     })
 }

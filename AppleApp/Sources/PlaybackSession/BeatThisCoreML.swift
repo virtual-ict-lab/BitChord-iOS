@@ -46,8 +46,8 @@ final class BeatThisCoreML: BeatAccelerator, @unchecked Sendable {
             return nil
         }
         // A backgrounded iOS app must not start accelerator work, even on the
-        // Neural Engine. rten's CPU pass is always available, so returning nil
-        // is the safe answer and the planner recomputes the track there.
+        // Neural Engine. The native planner also gates the CPU fallback while
+        // suspended, so a failed accelerator does not restart a full analysis.
         guard !MusicUnderstandingAnalyzer.isBackgrounded else { return nil }
 
         predictionLock.lock()

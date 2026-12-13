@@ -76,14 +76,14 @@ internal class QuickJsEngine {
      * Execute JavaScript code and return the result.
      *
      * @param code The JavaScript code to execute
-     * @param collectGarbage Retained for compatibility; JavaScriptCore manages collection.
-     * @return The result of the execution as a string
+     * @return null if playback deferred this evaluation. Check on the JS thread
+     * because the app can lock while a request waits for the dispatcher.
      */
     suspend fun evaluate(
         code: String,
         maxResultLength: Int,
-        collectGarbage: Boolean = false,
-    ): String =
+        preprocessed: Boolean,
+    ): String? =
         withContext(jsDispatcher) {
             require(maxResultLength in 1..MAX_EVALUATION_RESULT_LENGTH) { "Invalid QuickJS result limit" }
             mutex.withLock {
@@ -97,7 +97,7 @@ internal class QuickJsEngine {
                       return text.length <= $maxResultLength ? text : "";
                     })()
                     """
-                runtime.evaluate(boundedCode).orEmpty()
+                EjsPlayback.budget.run(preprocessed) { runtime.evaluate(boundedCode).orEmpty() }
             }
         }
 

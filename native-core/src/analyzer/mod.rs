@@ -20,6 +20,23 @@ mod smoothness;
 mod tempo;
 mod vocal;
 
+// Odd generations suspend optional work. A lock/unlock during a decode must
+// still invalidate that pass, even if the app is active again when it finishes.
+static ANALYSIS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[uniffi::export]
+pub fn set_automix_analysis_suspended(suspended: bool) {
+    use std::sync::atomic::Ordering;
+    let _ = ANALYSIS_GENERATION.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        ((value & 1 != 0) != suspended).then(|| value.wrapping_add(1))
+    });
+}
+
+fn active_generation() -> Option<u64> {
+    let value = ANALYSIS_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+    (value & 1 == 0).then_some(value)
+}
+
 pub use beat::Grid;
 pub use models::analyzer_ready;
 pub(crate) use models::InferenceBudget;

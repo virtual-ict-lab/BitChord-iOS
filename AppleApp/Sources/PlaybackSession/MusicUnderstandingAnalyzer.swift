@@ -55,8 +55,7 @@ enum MusicUnderstandingAnalyzer {
     }
 
     /// True while the scene is backgrounded on iOS. The Core ML beat backend
-    /// reuses this: `.cpuAndNeuralEngine` never touches the GPU, but background
-    /// analysis stays on rten rather than betting on that distinction.
+    /// also checks this before submitting work to the Neural Engine.
     static var isBackgrounded: Bool { isGpuSuspended() }
 
     /// Synchronous so it can be called from async contexts without tripping

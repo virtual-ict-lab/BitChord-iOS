@@ -33,6 +33,9 @@ pub fn rank_candidates(
     decode: impl Fn(&str, f64, f64, bool) -> Option<(Vec<f32>, u32, f64)> + Copy,
     duration_of: impl Fn(&str) -> f64 + Copy,
 ) -> Vec<CandidateScore> {
+    let Some(generation) = super::active_generation() else {
+        return Vec::new();
+    };
     let mut scored = Vec::with_capacity(candidate_paths.len());
     for (index, path) in candidate_paths.iter().enumerate() {
         let text = candidate_texts.get(index).map(String::as_str).unwrap_or("");
@@ -54,6 +57,9 @@ pub fn rank_candidates(
             decode,
             duration_of,
         );
+        if super::active_generation() != Some(generation) {
+            return Vec::new();
+        }
         let smooth = score_plan(&plan);
         let stretch = (plan.playback_rate - 1.0).abs();
         let mut cost = 1.0 - smooth.score;

@@ -37,7 +37,7 @@ pub use api::{
     rank_automix_candidates, read_track_metadata, read_track_metadata_summary,
     seed_automix_analysis, set_beat_accelerator, write_track_tags,
 };
-pub use analyzer::{BeatAccelerator, BeatLogits};
+pub use analyzer::{set_automix_analysis_suspended, BeatAccelerator, BeatLogits};
 pub use callback::EngineCallback;
 pub use engine::PlayerEngine;
 pub use playback_regions::{PlaybackInterval, PlaybackRegions};

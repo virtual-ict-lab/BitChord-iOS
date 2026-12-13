@@ -32,6 +32,7 @@ use rten_tensor::prelude::*;
 
 /// One vocal-presence value per STFT frame in [0, 1].
 pub fn track(left: &[f32], right: &[f32], rate: f64) -> Option<Vec<f32>> {
+    super::active_generation()?;
     if !models::vocal_ready() || left.is_empty() || left.len() != right.len() {
         return None;
     }
@@ -114,6 +115,7 @@ fn infer(model: &rten::Model, spec: &Spectrogram) -> Option<Vec<f32>> {
     let input_id = *model.input_ids().first()?;
     let mix = fill_fixed_frames(&spec.values, spec.frames);
     let tensor = NdTensorView::from_data([1, CHANNELS, BINS, FIXED_FRAMES], mix.as_slice());
+    super::active_generation()?;
     let outputs = match model.run(vec![(input_id, tensor.into())], model.output_ids(), Some(models::run_options())) {
         Ok(outputs) => outputs,
         Err(error) => {

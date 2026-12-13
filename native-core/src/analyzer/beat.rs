@@ -247,6 +247,7 @@ fn infer_accelerated(
     let mut beat_logits = vec![0.0f32; frames];
     let mut downbeat_logits = vec![0.0f32; frames];
     for chunk in plan {
+        super::active_generation()?;
         let window = values
             .get(chunk.start * mels..(chunk.start + chunk.length) * mels)?
             .to_vec();
@@ -380,6 +381,8 @@ fn infer_rten_chunks(
     let mut beat_logits = vec![0.0f32; frames];
     let mut downbeat_logits = vec![0.0f32; frames];
     for chunk in rten_chunk_plan(frames) {
+        // Locking mid-Core ML pass must not restart the whole track on CPU.
+        super::active_generation()?;
         let (beat, downbeat) = run(chunk.start, chunk.length)?;
         for index in chunk.keep_from..chunk.keep_to {
             let target = chunk.start + index;
