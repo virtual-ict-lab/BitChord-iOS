@@ -96,6 +96,7 @@ pub fn put(source: String, regions: PlaybackRegions) {
 }
 
 /// One 10 ms stereo window: the loudest channel's RMS and the frame peak.
+#[derive(Clone, Copy)]
 struct WindowLevel {
     rms: f64,
     peak: f32,
@@ -105,6 +106,9 @@ struct WindowLevel {
 /// the recording, not music". A fade tail or a room-noise floor has a low peak;
 /// a quiet musical passage can have a low RMS and still peaks above this.
 const EDGE_PEAK_CEILING: f32 = 0.031_622_8;
+/// A loud master can put an audible outro below the relative gate. Only
+/// shorten playback when both channels also stay below −53 dBFS peak.
+const TAIL_PEAK_CEILING: f32 = 0.002_238_72;
 /// How far under the recording's own level a window must sit to be an edge.
 /// 35 dB, not 30: a quiet coda or a soft intro more than 30 dB under the
 /// record's own level is still music; a near-silent fade tail is 40+ dB under.
@@ -132,38 +136,34 @@ fn reference_level(levels: &[WindowLevel]) -> f64 {
 /// Ten-millisecond stereo windows, classified against the recording's own
 /// level. Both channels must be quiet: never sum L+R, so out-of-phase music
 /// cannot disappear into a mono detector.
-pub fn boundaries(quiet: &[bool], window: f64, duration: f64, complete: bool) -> PlaybackRegions {
-    if quiet.is_empty() {
-        return PlaybackRegions::default();
-    }
-    let min_run = ((MIN_EDGE_SECONDS / window.max(1e-6)).round() as usize).max(1);
-    let head_run = quiet.iter().take_while(|q| **q).count();
-    if head_run == quiet.len() {
+fn boundaries(levels: &[WindowLevel], window: f64, duration: f64, complete: bool) -> PlaybackRegions {
+    let reference = reference_level(levels);
+    let head_run = levels
+        .iter()
+        .take_while(|l| window_is_quiet(l, reference))
+        .count();
+    if head_run == levels.len() {
         return PlaybackRegions::default(); // all-silent: preserve the timeline
     }
-    let tail_run = quiet.iter().rev().take_while(|q| **q).count();
-    let first = if head_run >= min_run { head_run } else { 0 };
-    let last = if tail_run >= min_run {
-        quiet.len() - tail_run
-    } else {
-        quiet.len()
-    };
-    let head = first as f64 * window;
-    let tail = duration - last as f64 * window;
+    let head = head_run as f64 * window;
+    let tail_run = levels
+        .iter()
+        .rev()
+        .take_while(|l| l.peak < TAIL_PEAK_CEILING && window_is_quiet(l, reference))
+        .count();
+    let tail_start = (levels.len() - tail_run) as f64 * window;
     PlaybackRegions {
-        audible_start_seconds: if first > 0 {
+        audible_start_seconds: if head >= MIN_EDGE_SECONDS {
             (head - 0.1).max(0.0)
         } else {
             0.0
         },
-        audible_end_seconds: if complete && last < quiet.len() && tail >= 0.35 {
-            Some((last as f64 * window + 0.1).min(duration))
-        } else {
-            None
-        },
+        audible_end_seconds: (complete && duration - tail_start >= MIN_EDGE_SECONDS)
+            .then_some(tail_start + 0.1),
         excluded: vec![],
     }
 }
+
 pub fn detect(source: &str, complete: bool) -> Result<PlaybackRegions, String> {
     if source.starts_with("http") {
         return Err("boundary analysis requires local bytes".into());
@@ -219,17 +219,12 @@ pub fn detect(source: &str, complete: bool) -> Result<PlaybackRegions, String> {
             peak,
         });
     }
-    let reference = reference_level(&levels);
-    let quiet: Vec<bool> = levels
-        .iter()
-        .map(|level| window_is_quiet(level, reference))
-        .collect();
-    Ok(boundaries(
-        &quiet,
-        size as f64 / rate as f64,
-        frames as f64 / rate as f64,
-        complete,
-    ))
+    let window = size as f64 / rate as f64;
+    let duration = frames as f64 / rate as f64;
+    // open_available can hit EOF in a pause before the declared end, even
+    // without a .grow marker. Allow a small amount of codec padding.
+    let complete = complete && decoder.duration_seconds().is_none_or(|d| d <= duration + 0.1);
+    Ok(boundaries(&levels, window, duration, complete))
 }
 
 /// Clamp the entire outgoing/incoming blend windows, not only their anchors.
@@ -251,6 +246,14 @@ pub fn constrain(
     }
     let out = out.normalized(out_duration);
     let incoming = incoming.normalized(in_duration);
+    let cue = incoming.next_allowed(plan.cue_seconds);
+    // Zero means the mixer owns the crossfade window (including gapless).
+    // It already reads the outgoing voice's live effective end. Do not
+    // freeze that end or manufacture an overlap when the edges arrive.
+    if plan.fade_seconds <= 0.0 {
+        plan.cue_seconds = cue;
+        return plan;
+    }
     let end = out.effective_end(out_duration);
     let mut anchor = if plan.transition_end_seconds > 0.0 {
         if end > 0.0 {
@@ -265,12 +268,7 @@ pub fn constrain(
     // ending, there is no protected chord to hold for at the new one.
     let anchor_moved = plan.transition_end_seconds > 0.0
         && (anchor - plan.transition_end_seconds).abs() > 0.05;
-    let mut fade = if plan.fade_seconds > 0.0 {
-        plan.fade_seconds
-    } else {
-        1.0
-    };
-    let cue = incoming.next_allowed(plan.cue_seconds);
+    let mut fade = plan.fade_seconds;
     for segment in out.excluded.iter().rev() {
         if segment.start_seconds < anchor && segment.end_seconds > anchor - fade {
             if anchor - segment.end_seconds >= 0.05 {
@@ -350,17 +348,20 @@ pub fn constrain(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const QUIET: WindowLevel = WindowLevel { rms: 0.0, peak: 0.0 };
+    const LOUD: WindowLevel = WindowLevel { rms: 0.2, peak: 0.3 };
+
     #[test]
     fn edges_preserve_guards_and_partial_tail() {
-        let mut q = vec![true; 100];
-        q.extend(vec![false; 200]);
-        q.extend(vec![true; 100]);
+        let mut q = vec![QUIET; 100];
+        q.extend([LOUD; 200]);
+        q.extend([QUIET; 100]);
         let r = boundaries(&q, 0.01, 4.0, true);
         assert!((r.audible_start_seconds - 0.9).abs() < 0.001);
         assert_eq!(r.audible_end_seconds, Some(3.1));
         assert_eq!(boundaries(&q, 0.01, 4.0, false).audible_end_seconds, None);
         assert_eq!(
-            boundaries(&[true; 100], 0.01, 1.0, true).audible_start_seconds,
+            boundaries(&[QUIET; 100], 0.01, 1.0, true).audible_start_seconds,
             0.0
         );
     }
@@ -522,6 +523,38 @@ mod tests {
         std::fs::remove_file(tail).unwrap();
     }
 
+    #[test]
+    fn loud_master_preserves_soft_return_after_a_pause_before_real_silence() {
+        let path = float_wav("soft-return", 10.0, |t| {
+            let level = if t < 4.0 {
+                0.8
+            } else if (6.0..8.0).contains(&t) {
+                0.008
+            } else {
+                0.0
+            };
+            (0.0, level * (t * 300.0 * std::f32::consts::PI).sin())
+        });
+        let r = detect(path.to_str().unwrap(), true).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!((r.effective_end(10.0) - 8.1).abs() < 0.02, "{r:?}");
+    }
+
+    #[test]
+    fn truncated_decode_does_not_turn_a_pause_into_a_tail() {
+        let path = fixture("truncated", 0.0, 3.0, 5.0, 0.2, true);
+        // The WAV header still declares eight seconds, but only five arrived.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(44 + 5 * 10_000 * 8)
+            .unwrap();
+        let r = detect(path.to_str().unwrap(), true).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(r.audible_end_seconds, None, "{r:?}");
+    }
+
     /// The RMS rule alone would call a quiet passage silence; the peak ceiling
     /// is what keeps a transient-heavy quiet section audible.
     #[test]
@@ -543,9 +576,9 @@ mod tests {
 
     #[test]
     fn short_quiet_runs_are_not_edges_and_all_silence_keeps_the_timeline() {
-        let mut q = vec![true; 50];
-        q.extend(vec![false; 100]);
-        q.extend(vec![true; 50]);
+        let mut q = vec![QUIET; 50];
+        q.extend([LOUD; 100]);
+        q.extend([QUIET; 50]);
         let r = boundaries(&q, 0.01, 2.0, true);
         assert_eq!(r.audible_start_seconds, 0.0);
         assert_eq!(r.audible_end_seconds, None);

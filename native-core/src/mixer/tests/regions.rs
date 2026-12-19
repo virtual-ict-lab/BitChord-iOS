@@ -3,6 +3,75 @@
 use super::*;
 
 #[test]
+fn edge_trimming_respects_the_listeners_crossfade_before_and_after_arming() {
+    let dir = std::env::temp_dir().join(format!("bitchord-trim-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("out.wav");
+    let next = dir.join("next.wav");
+    test_wav(&out, 4.0, 440.0);
+    test_wav(&next, 4.0, 660.0);
+    for window in [0.0, 0.5] {
+        for late in [false, true] {
+            let mut state = armed_test_state(&out, &next, Phase::Arming);
+            state.incoming = None;
+            state.transition = None;
+            state.crossfade_window_s = window;
+            let (mut ring, _) = rtrb::RingBuffer::new(2048);
+            let update = Command::SetPlaybackRegions {
+                source: out.display().to_string(),
+                regions: crate::PlaybackRegions {
+                    audible_end_seconds: Some(3.0),
+                    ..Default::default()
+                },
+            };
+            let mut request = analyzed_upgrade(&next);
+            request.start_seconds = 0.0;
+            request.plan = TransitionPlan::default();
+            if late {
+                handle_command(&mut state, Command::QueueNext { request }, &mut ring);
+                state.consider_arm();
+                handle_command(&mut state, update, &mut ring);
+            } else {
+                handle_command(&mut state, update, &mut ring);
+                handle_command(&mut state, Command::QueueNext { request }, &mut ring);
+                state.consider_arm();
+            }
+            state.current.as_mut().unwrap().pull(44_100 * 2, 44_100);
+            state.consider_start_fade();
+            assert!(
+                !state.transition.as_ref().unwrap().handed_off,
+                "window={window} late={late}"
+            );
+            if late {
+                handle_command(
+                    &mut state,
+                    Command::SetPlaybackRegions {
+                        source: next.display().to_string(),
+                        regions: crate::PlaybackRegions {
+                            audible_start_seconds: 1.0,
+                            ..Default::default()
+                        },
+                    },
+                    &mut ring,
+                );
+                let incoming = state.incoming.as_ref().unwrap();
+                assert!(incoming.has_primed_audio());
+                assert!((incoming.emitted_position_seconds() - 1.0).abs() < 0.01);
+            }
+            let remaining = ((1.0 - window) * 44_100.0) as usize;
+            state.current.as_mut().unwrap().pull(remaining, 44_100);
+            state.consider_start_fade();
+            assert!(
+                state.transition.as_ref().unwrap().handed_off,
+                "window={window} late={late}"
+            );
+        }
+    }
+    std::fs::remove_file(out).unwrap();
+    std::fs::remove_file(next).unwrap();
+}
+
+#[test]
 fn a_voice_skips_regions_once_and_releases_its_file_reader() {
     let path =
         std::env::temp_dir().join(format!("bitchord-voice-regions-{}.wav", std::process::id()));

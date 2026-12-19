@@ -385,11 +385,16 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
                         incoming.info.duration_seconds,
                     )
                     .into();
-                    transition.fade_frames =
-                        (transition.plan.fade_seconds * state.device_rate as f64) as u64;
+                    if transition.plan.fade_seconds > 0.0 {
+                        transition.fade_frames =
+                            (transition.plan.fade_seconds * state.device_rate as f64) as u64;
+                    }
                     let cue = incoming.regions.next_allowed(transition.plan.cue_seconds);
-                    if incoming.decoder.seek_seconds(cue).is_ok() {
+                    // Outgoing edge updates must not discard the next track's
+                    // pre-roll. A changed incoming region needs fresh samples.
+                    if source == incoming.info.source && incoming.decoder.seek_seconds(cue).is_ok() {
                         incoming.reset_processing();
+                        super::prime_voice(incoming, state.device_rate);
                     }
                 }
             }
