@@ -176,7 +176,7 @@ struct FriendsView: View {
             }
             .disabled(endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || nickname.count > 48)
         } footer: {
-            Text("Enter the HTTPS address from your server operator. Friends on the same server can find you by code. Sharing your listening activity starts off.")
+            Text("Enter the HTTPS address from your server operator. Friends on the same server can find you by code. Sharing your current song and recent songs for Friends Mix is on by default.")
         }
     }
 

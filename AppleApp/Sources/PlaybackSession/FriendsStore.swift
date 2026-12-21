@@ -103,8 +103,8 @@ final class FriendsStore {
         base = url; credential = identity; account = identity.account; configuredEndpoint = url.absoluteString
         defaults.set(configuredEndpoint, forKey: Self.selectedKey)
         defaults.set(configuredEndpoint, forKey: "friends.lastEndpoint")
-        sharingPresence = defaults.bool(forKey: pref("sharePresence"))
-        sharingTaste = defaults.bool(forKey: pref("shareTaste"))
+        sharingPresence = defaults.object(forKey: pref("sharePresence")) as? Bool ?? true
+        sharingTaste = defaults.object(forKey: pref("shareTaste")) as? Bool ?? true
         lastWanted = currentTrack
         if lastWanted != nil || mayHave("presence") { presenceDue = Date() }
         if sharingTaste || mayHave("taste") { tasteDue = Date() }

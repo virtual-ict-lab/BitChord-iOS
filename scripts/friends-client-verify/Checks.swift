@@ -145,7 +145,7 @@ final class FixtureProtocol: URLProtocol {
         b.start(controller: PlaybackController(), foreground: true)
         check(FixtureProtocol.count("/v1/presence") == 0 && FixtureProtocol.count("/v1/accounts") == 0, "opening the app never opts into a service")
         try await a.connect(endpoint: base, nickname: "A"); try await b.connect(endpoint: base, nickname: "B")
-        check(FixtureProtocol.count("/v1/presence") == 0 && FixtureProtocol.count("/v1/taste") == 0, "connecting alone shares no track or taste")
+        check(a.sharingPresence && a.sharingTaste && b.sharingPresence && b.sharingTaste, "both listening settings default to on")
         let aID = a.account!.id, bID = b.account!.id
         try await a.request(code: b.account!.code); try await b.refresh()
         check(b.requests.map(\.id) == [aID], "code request is visible to its recipient")
@@ -200,7 +200,7 @@ final class FixtureProtocol: URLProtocol {
         do { _ = try await b.makeMix(friendID: aID); fatalError("withdrawn taste should be unavailable") }
         catch FriendsError.server(409, "taste_required") { print("PASS online disconnect withdraws the taste used by other friends") }
         try await a.connect(endpoint: base, nickname: "Ignored")
-        check(a.account?.id == aID && !a.sharingTaste, "same deployment restores the original Keychain identity")
+        check(a.account?.id == aID && !a.sharingPresence && !a.sharingTaste, "reconnecting restores the identity and preserves both saved off settings")
         let before = FixtureProtocol.count("/v1/taste")
         FixtureProtocol.lock.withLock { FixtureProtocol.delayNextTaste = true }
         let old = Task { try? await a.setSharingTaste(true) }

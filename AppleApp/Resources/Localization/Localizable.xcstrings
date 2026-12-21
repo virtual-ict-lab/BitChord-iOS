@@ -611,12 +611,12 @@
         }
       }
     },
-    "Enter the HTTPS address from your server operator. Friends on the same server can find you by code. Sharing your listening activity starts off.": {
+    "Enter the HTTPS address from your server operator. Friends on the same server can find you by code. Sharing your current song and recent songs for Friends Mix is on by default.": {
       "localizations": {
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "運営者から案内されたHTTPSアドレスを入力してください。同じサーバーの利用者とコードを交換してフレンドになれます。再生中の曲と好みの共有は初期設定でオフです。"
+            "value": "運営者から案内されたHTTPSアドレスを入力してください。同じサーバーの利用者とコードを交換してフレンドになれます。再生中の曲の共有と、フレンドミックス用の最近聴いた曲の共有は、どちらも初期設定でオンです。"
           }
         }
       }
