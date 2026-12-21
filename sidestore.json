@@ -20,14 +20,14 @@
       },
       "versions": [
         {
-          "version": "1.0.4",
-          "bitChordBuild": 42,
-          "date": "2026-12-20T14:09:57Z",
-          "localizedDescription": "BitChord iOS · Build 42",
+          "version": "1.0.5",
+          "bitChordBuild": 43,
+          "date": "2026-12-21T12:36:54Z",
+          "localizedDescription": "起動時に新しいバージョンを確認し、SideStoreで更新できるようになりました。設定の「バージョンとアップデート」から配布ソースも追加できます。",
           "minOSVersion": "18.0",
-          "downloadURL": "https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.4-build42/BitChord-1.0.4-build42-ios-unsigned.ipa",
-          "size": 20507961,
-          "sha256": "af91ab144074452f2cac82bae5c0098f026d8522280dcd5a7c221ea6cfc59dec"
+          "downloadURL": "https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.5-build43/BitChord-1.0.5-build43-ios-unsigned.ipa",
+          "size": 20545377,
+          "sha256": "1579fdab09101bcdeba2c396c864190d0f77e522bcf6c2afa930fea639711b0d"
         }
       ]
     }
