@@ -15,7 +15,16 @@ import Foundation
   precondition(output.processingBypass!.contains("Apple") && !output.sampleRateStatus(requested: true).contains("Currently matched"))
   precondition(AudioSettingsReadout.pcmLabel("UNKNOWN") != "PCM 16")
   precondition(ReleaseChannel.iOSStability.latestPage.absoluteString == "https://github.com/virtual-ict-lab/BitChord-iOS/releases")
-  precondition(ReleaseChannel.iOSStability.publicAPI == nil)
+  precondition(ReleaseChannel.iOSStability.publicAPI == SideStoreSource.url)
+  let feed = try! Data(contentsOf: URL(fileURLWithPath: "sidestore.json"))
+  let source = try! JSONDecoder().decode(SideStoreSource.self, from: feed)
+  let ipa = source.release()!.download!.url!
+  precondition(SideStoreSource.link().host == "source")
+  let link = URLComponents(url: SideStoreSource.link(ipa: ipa), resolvingAgainstBaseURL: false)!
+  precondition(link.scheme == "sidestore" && link.host == "install" && link.queryItems?.first?.value == ipa.absoluteString)
+  let changed = String(decoding: feed, as: UTF8.self).replacingOccurrences(of: "https://github.com/", with: "https://example.org/")
+  let invalid = try! JSONDecoder().decode(SideStoreSource.self, from: Data(changed.utf8))
+  precondition(invalid.release() == nil)
   precondition(ReleaseChannel.macUpstream.latestPage.absoluteString == "https://github.com/bagumamartin/BitChord/releases/latest")
   precondition(ReleaseChannel.macUpstream.publicAPI?.absoluteString == "https://api.github.com/repos/bagumamartin/BitChord/releases/latest")
   precondition(ReleaseIdentity(version: "1.0.3", build: 13).compared(to: .init(version:"1.0.3",build:12)) == .newer)
@@ -40,6 +49,6 @@ import Foundation
   let release = AppReleaseUpdate(identity: .init(version: "1.0.4", build: 13), releaseUrl: URL(string: "https://github.com/bagumamartin/BitChord/releases/tag/v1.0.4")!, notes: "![banner](https://example.invalid/image.png)\n\nPlayback fixes", publishedAt: nil, download: good, artifact: artifact, revision: "abc1234")
   precondition(release.displayNotes == "Playback fixes")
   print("PASS audio request/actual distinctions, bypass states, unknown formats and version/build comparison")
-  print("PASS private iOS browser release, no anonymous API check, upstream Mac release and API")
+  print("PASS SideStore source, link and host checks, upstream Mac release and API")
  }
 }

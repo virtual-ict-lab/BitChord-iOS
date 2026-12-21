@@ -20,7 +20,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5"
-    MARKETING_VERSION: "1.0.4"
+    MARKETING_VERSION: "1.0.5"
     CURRENT_PROJECT_VERSION: "43"
     BITCHORD_BUILD_REVISION: "unknown"
     # Typed asset symbols (Image(.bchHome)) — Xcode 15+ asset codegen.

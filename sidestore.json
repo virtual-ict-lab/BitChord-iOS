@@ -1,0 +1,36 @@
+{
+  "name": "BitChord iOS",
+  "identifier": "app.bitchord.ios.source",
+  "sourceURL": "https://raw.githubusercontent.com/virtual-ict-lab/BitChord-iOS/main/sidestore.json",
+  "iconURL": "https://raw.githubusercontent.com/virtual-ict-lab/BitChord-iOS/main/AppleApp/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+  "apps": [
+    {
+      "name": "BitChord",
+      "bundleIdentifier": "app.bitchord.BitChord",
+      "developerName": "virtual-ict-lab",
+      "localizedDescription": "iPhone・iPad用の音楽プレーヤー。",
+      "iconURL": "https://raw.githubusercontent.com/virtual-ict-lab/BitChord-iOS/main/AppleApp/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSMotionUsageDescription": "BitChord uses headphone motion to keep its spatial effect anchored when you turn your head.",
+          "NSPhotoLibraryAddUsageDescription": "BitChord saves the lyric share cards you choose to add to Photos.",
+          "NSSpeechRecognitionUsageDescription": "BitChord uses on-device speech recognition to align fetched lyrics with the playing audio. Audio is not sent to a server for alignment."
+        }
+      },
+      "versions": [
+        {
+          "version": "1.0.4",
+          "bitChordBuild": 42,
+          "date": "2026-12-20T14:09:57Z",
+          "localizedDescription": "BitChord iOS · Build 42",
+          "minOSVersion": "18.0",
+          "downloadURL": "https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.4-build42/BitChord-1.0.4-build42-ios-unsigned.ipa",
+          "size": 20507961,
+          "sha256": "af91ab144074452f2cac82bae5c0098f026d8522280dcd5a7c221ea6cfc59dec"
+        }
+      ]
+    }
+  ],
+  "news": []
+}

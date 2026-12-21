@@ -1,4 +1,5 @@
 """Publish only the verified unsigned iOS artifact from this main-branch run."""
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -15,6 +16,9 @@ PLISTS = ("Payload/BitChord.app/Info.plist",
           "Payload/BitChord.app/PlugIns/BitChordWidget.appex/Info.plist")
 SPEC = Path("AppleApp/project.yml")
 README = Path("README.md")
+SOURCE = Path("sidestore.json")
+RAW = f"https://raw.githubusercontent.com/{REPO}/main/"
+BUNDLE = "app.bitchord.BitChord"
 BUILD = r'(?m)^(    CURRENT_PROJECT_VERSION: ")([1-9][0-9]*)"$'
 
 
@@ -27,6 +31,10 @@ def project(text):
 def bump(text, build):
     if project(text)[1] != build:
         raise ValueError("Unexpected build number")
+    # SideStore compares CFBundleShortVersionString for non-notarized apps.
+    version = project(text)[0]
+    prefix, patch = version.rsplit(".", 1)
+    text = text.replace(f'MARKETING_VERSION: "{version}"', f'MARKETING_VERSION: "{prefix}.{int(patch)+1}"')
     return re.sub(BUILD, lambda m: f'{m[1]}{build + 1}"', text)
 
 
@@ -72,6 +80,31 @@ def verify(folder, version, build, sha):
     return files
 
 
+def changes(build):
+    path = Path(f"release-notes/ios-build{build}.txt")
+    return path.read_text(encoding="utf-8").strip() if path.exists() else f"BitChord iOS · Build {build}"
+
+
+def sidestore(ipa, version, build, date):
+    with ZipFile(ipa) as z:
+        app, widget = (plistlib.loads(z.read(name)) for name in PLISTS)
+    if (app["CFBundleIdentifier"] != BUNDLE or widget["CFBundleIdentifier"] != BUNDLE + ".widget"
+            or app["CFBundleShortVersionString"] != version or str(app["CFBundleVersion"]) != str(build)):
+        raise ValueError("Unexpected SideStore app identity")
+    privacy = {k: v for info in (app, widget) for k, v in info.items() if k.endswith("UsageDescription")}
+    icon = RAW + "AppleApp/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+    entry = dict(version=version, bitChordBuild=build, date=date,
+                 localizedDescription=changes(build), minOSVersion=app["MinimumOSVersion"],
+                 downloadURL=f"{BASE}download/v{version}-build{build}/{ipa.name}",
+                 size=ipa.stat().st_size, sha256=digest(ipa))
+    # Unsigned archives have no developer entitlements. SideStore signs on device.
+    item = dict(name="BitChord", bundleIdentifier=BUNDLE, developerName="virtual-ict-lab",
+                localizedDescription="iPhone・iPad用の音楽プレーヤー。", iconURL=icon,
+                appPermissions=dict(entitlements=[], privacy=privacy), versions=[entry])
+    return dict(name="BitChord iOS", identifier="app.bitchord.ios.source",
+                sourceURL=RAW + SOURCE.name, iconURL=icon, apps=[item], news=[])
+
+
 def run(*args):
     return subprocess.check_output(args, text=True).strip()
 
@@ -91,7 +124,8 @@ def publish(files, version, build, sha):
     if current is None:
         if run("git", "ls-remote", "origin", f"refs/tags/{tag}"):
             raise ValueError("Refusing to reuse an existing tag")
-        notes = (f"[署名なし IPA をダウンロード]({BASE}download/{tag}/{files[0].name}) · "
+        notes = (f"{changes(build)}\n\n"
+                 f"[署名なし IPA をダウンロード]({BASE}download/{tag}/{files[0].name}) · "
                  f"[SHA-256]({BASE}download/{tag}/SHA256.txt)\n\n"
                  "iOS 18 / iPadOS 18 以降に対応しています。インストールには署名が必要です。\n\n"
                  f"[ソースコード](https://github.com/{REPO}/tree/{sha}) · "
@@ -134,9 +168,16 @@ def main():
         raise ValueError("main changed during the build. Start a fresh run.")
     files = verify(Path("build/release"), version, build, sha)
     updated = readme(README.read_text(encoding="utf-8"), version, build)
+    previous = json.loads(SOURCE.read_text(encoding="utf-8"))["apps"][0]["versions"][0]
+    if (tuple(map(int, version.split("."))) <= tuple(map(int, previous["version"].split(".")))
+            or build <= previous["bitChordBuild"]):
+        raise ValueError("SideStore requires a newer version and build")
+    date = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    feed = sidestore(files[0], version, build, date)
+    SOURCE.write_text(json.dumps(feed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     README.write_text(updated, encoding="utf-8")
     SPEC.write_text(bump(spec, build), encoding="utf-8")
-    run("git", "add", "--", str(README), str(SPEC))
+    run("git", "add", "--", str(README), str(SPEC), str(SOURCE))
     run("git", "-c", "user.name=github-actions[bot]", "-c",
         "user.email=41898282+github-actions[bot]@users.noreply.github.com",
         "commit", "-m", f"Link iOS build {build} and prepare build {build + 1}")

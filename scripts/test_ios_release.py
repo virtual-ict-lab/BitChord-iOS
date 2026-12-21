@@ -1,4 +1,5 @@
 import hashlib
+import json
 from pathlib import Path
 import plistlib
 import tempfile
@@ -69,9 +70,73 @@ class ReleaseTests(unittest.TestCase):
     def test_increment(self):
         source = '    MARKETING_VERSION: "1.2.3"\n    CURRENT_PROJECT_VERSION: "41"\n'
         self.assertEqual(release.project(source), ("1.2.3", 41))
-        self.assertEqual(release.project(release.bump(source, 41)), ("1.2.3", 42))
+        self.assertEqual(release.project(release.bump(source, 41)), ("1.2.4", 42))
         with self.assertRaises(ValueError):
             release.bump(source, 40)
+
+    def test_source_matches_readme(self):
+        feed = json.loads(release.SOURCE.read_text(encoding="utf-8"))
+        entry = feed["apps"][0]["versions"][0]
+        self.assertIn(entry["downloadURL"], release.README.read_text(encoding="utf-8"))
+        version, build = release.project(release.SPEC.read_text(encoding="utf-8"))
+        self.assertGreater(tuple(map(int, version.split("."))), tuple(map(int, entry["version"].split("."))))
+        self.assertGreater(build, entry["bitChordBuild"])
+
+    def test_source_from_ipa(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ipa = Path(tmp) / "BitChord-1.2.3-build41-ios-unsigned.ipa"
+            with ZipFile(ipa, "w") as z:
+                for name, suffix in zip(release.PLISTS, ["", ".widget"]):
+                    z.writestr(name, plistlib.dumps(dict(CFBundleIdentifier=release.BUNDLE + suffix,
+                        CFBundleShortVersionString="1.2.3", CFBundleVersion="41", MinimumOSVersion="18.0",
+                        NSMotionUsageDescription="Motion")))
+            date = "2026-01-01T00:00:00Z"
+            app = release.sidestore(ipa, "1.2.3", 41, date)["apps"][0]
+            self.assertEqual(app["appPermissions"]["privacy"], {"NSMotionUsageDescription": "Motion"})
+            entry = app["versions"][0]
+            self.assertNotIn("buildVersion", entry)
+            self.assertEqual(entry["sha256"], release.digest(ipa))
+            self.assertEqual(entry["size"], ipa.stat().st_size)
+            self.assertEqual(entry["downloadURL"], release.BASE + "download/v1.2.3-build41/" + ipa.name)
+            with self.assertRaises(ValueError):
+                release.sidestore(ipa, "1.2.3", 42, date)
+
+    def test_publish_updates_source_and_readme_together(self):
+        sha = "a" * 40
+        env = dict(GITHUB_REPOSITORY=release.REPO, GITHUB_REF="refs/heads/main",
+                   GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_SHA=sha)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            spec, readme, source = [folder / p.name for p in (release.SPEC, release.README, release.SOURCE)]
+            originals = {copy: original.read_bytes() for copy, original in
+                         zip((spec, readme, source), (release.SPEC, release.README, release.SOURCE))}
+            for copy, data in originals.items():
+                copy.write_bytes(data)
+            version, build = release.project(spec.read_text(encoding="utf-8"))
+            ipa = folder / f"BitChord-{version}-build{build}-ios-unsigned.ipa"
+            with ZipFile(ipa, "w") as z:
+                for name, suffix in zip(release.PLISTS, ["", ".widget"]):
+                    z.writestr(name, plistlib.dumps(dict(CFBundleIdentifier=release.BUNDLE + suffix,
+                        CFBundleShortVersionString=version, CFBundleVersion=str(build), MinimumOSVersion="18.0")))
+            with patch.multiple(release, SPEC=spec, README=readme, SOURCE=source), \
+                    patch.dict(release.os.environ, env), patch.object(release.sys, "argv", ["ios_release.py", "publish"]), \
+                    patch.object(release, "api", return_value={"object": {"sha": sha}}), \
+                    patch.object(release, "verify", return_value=[ipa]), patch.object(release, "publish") as publish, \
+                    patch.object(release, "run", return_value=sha) as run:
+                publish.side_effect = ValueError("publication failed")
+                with self.assertRaisesRegex(ValueError, "publication failed"):
+                    release.main()
+                self.assertFalse(any(call.args[:2] == ("git", "push") for call in run.call_args_list))
+                for copy, data in originals.items():
+                    copy.write_bytes(data)
+                publish.side_effect = None
+                release.main()
+                run.assert_any_call("git", "add", "--", str(readme), str(spec), str(source))
+                run.assert_called_with("git", "push", "origin", "HEAD:refs/heads/main")
+                entry = json.loads(source.read_text(encoding="utf-8"))["apps"][0]["versions"][0]
+                self.assertIn(entry["downloadURL"], readme.read_text(encoding="utf-8"))
+                self.assertEqual(entry["bitChordBuild"], build)
+                self.assertEqual(entry["localizedDescription"], release.changes(build))
 
     def test_verify(self):
         with tempfile.TemporaryDirectory() as tmp:

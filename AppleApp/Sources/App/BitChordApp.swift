@@ -51,6 +51,9 @@ struct BitChordApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
+                #if os(iOS)
+                .modifier(StartupUpdatePrompt())
+                #endif
                 #if os(macOS)
                 // Inside the environment calls below: the toolbar's button and
                 // sheet read the controller, auth and toast models.

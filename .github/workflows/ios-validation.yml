@@ -48,6 +48,7 @@ jobs:
         run: |
           set -o pipefail
           python3 scripts/test_ios_release.py
+          bash scripts/check-settings-audio.sh
           python3 scripts/check-armed-track-identity.py
           python3 -B -m unittest discover -s services/friends
           python3 scripts/check-friends-client.py

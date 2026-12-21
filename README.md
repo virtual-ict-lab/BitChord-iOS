@@ -38,6 +38,16 @@ YouTube Music, your own library, DJ-style Automix and Hi-Res playback.
 
 BitChord は、YouTube Music、端末内の音楽、WebDAV ライブラリをひとつのアプリで楽しめる音楽プレーヤーです。iOS 18 以降に対応しています。
 
+### SideStore で更新する
+
+SideStore の「Sources」に以下の URL を一度追加します。すでに手動でインストールしている場合は、BitChord を削除せず、同じ Apple アカウントでソース内の BitChord を上書きインストールしてください。
+
+```text
+https://raw.githubusercontent.com/virtual-ict-lab/BitChord-iOS/main/sidestore.json
+```
+
+1.0.5 以降は起動時に新しいリリースを確認します。通知を閉じた場合は設定の「バージョンとアップデート」で「アップデートを確認」を押してください。「SideStoreで更新」を押すと SideStore に移り、署名とインストールを進められます。自動確認は同じ画面でオフにできます。
+
 ### IPA の入手とインストール
 
 1. [Build 42 の署名なし IPA をダウンロード](https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.4-build42/BitChord-1.0.4-build42-ios-unsigned.ipa)します。GitHub へのログインは不要です。
@@ -48,7 +58,7 @@ BitChord は、YouTube Music、端末内の音楽、WebDAV ライブラリをひ
 
 [GitHub Actions](https://github.com/virtual-ict-lab/BitChord-iOS/actions/workflows/ios-validation.yml) の **Run workflow** で `main` を選びます。
 
-- **通常のリリース**では既定のチェックを維持します。すべての検証が成功すると、署名なし IPA、SHA-256、ソースのコミット ID が Releases に公開されます。続いて README のダウンロードリンクを更新し、次回のビルド番号を 1 つ進めます。
+- **通常のリリース**では既定のチェックを維持します。すべての検証が成功すると、署名なし IPA、SHA-256、ソースのコミット ID が Releases に公開されます。続いて README と `sidestore.json` を同時に更新します。SideStore が更新を識別できるよう、次回のパッチ番号とビルド番号をそれぞれ 1 つ進めます。変更内容は公開前に `release-notes/ios-build<番号>.txt` に記入すると、GitHub とアプリの両方に表示されます。
 - **テストのみ**の場合は **Publish the verified IPA and update README** をオフにします。IPA は実行画面の Artifacts から7日間取得できます。`main` 以外のブランチでは公開されません。
 
 ### フレンド機能

@@ -18,12 +18,51 @@ enum ReleaseChannel {
         }
     }
 
-    /// The iOS channel opens the releases page for manual updates.
     var publicAPI: URL? {
         switch self {
-        case .iOSStability: nil
+        case .iOSStability: SideStoreSource.url
         case .macUpstream: URL(string: "https://api.github.com/repos/bagumamartin/BitChord/releases/latest")!
         }
+    }
+}
+
+struct SideStoreSource: Decodable {
+    static let url = URL(string: "https://raw.githubusercontent.com/virtual-ict-lab/BitChord-iOS/main/sidestore.json")!
+    static let releases = "https://github.com/virtual-ict-lab/BitChord-iOS/releases"
+    struct App: Decodable {
+        let bundleIdentifier: String
+        let versions: [Version]
+    }
+    struct Version: Decodable {
+        let version, date, localizedDescription, downloadURL, sha256, minOSVersion: String
+        let bitChordBuild: Int
+        let size: Int64
+    }
+    let apps: [App]
+
+    func release() -> AppReleaseUpdate? {
+        guard apps.count == 1, apps[0].bundleIdentifier == "app.bitchord.BitChord",
+              let item = apps[0].versions.first, item.bitChordBuild > 0, item.size > 0,
+              item.version.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil,
+              item.sha256.count == 64, item.sha256.allSatisfy(\.isHexDigit),
+              let date = ISO8601DateFormatter().date(from: item.date) else { return nil }
+        let identity = ReleaseIdentity(version: item.version, build: item.bitChordBuild)
+        let tag = "v\(identity.key)"
+        let name = "BitChord-\(identity.key)-ios-unsigned.ipa"
+        guard item.downloadURL == "\(Self.releases)/download/\(tag)/\(name)",
+              let page = URL(string: "\(Self.releases)/tag/\(tag)") else { return nil }
+        return AppReleaseUpdate(identity: identity, releaseUrl: page, notes: item.localizedDescription,
+            publishedAt: date, download: ReleaseAsset(name: name, browser_download_url: item.downloadURL, size: item.size),
+            artifact: .init(platform: "ios", name: name, sha256: item.sha256,
+                            minimumOS: "iOS \(item.minOSVersion)", installation: "sign-and-install"), revision: nil)
+    }
+
+    static func link(ipa: URL? = nil) -> URL {
+        var parts = URLComponents()
+        parts.scheme = "sidestore"
+        parts.host = ipa == nil ? "source" : "install"
+        parts.queryItems = [URLQueryItem(name: "url", value: (ipa ?? url).absoluteString)]
+        return parts.url!
     }
 }
 
@@ -61,6 +100,12 @@ struct ReleaseAsset: Decodable {
     let browser_download_url: String
     let size: Int64
     var url: URL? {
+        if browser_download_url.hasPrefix(SideStoreSource.releases + "/download/") {
+            guard name.range(of: #"^BitChord-[0-9]+\.[0-9]+\.[0-9]+-build[0-9]+-ios-unsigned\.ipa$"#, options: .regularExpression) != nil else { return nil }
+            let key = name.dropFirst("BitChord-".count).dropLast("-ios-unsigned.ipa".count)
+            guard browser_download_url == "\(SideStoreSource.releases)/download/v\(key)/\(name)" else { return nil }
+            return URL(string: browser_download_url)
+        }
         guard let url = URL(string: browser_download_url), url.scheme == "https",
               url.host == "github.com", url.user == nil, url.password == nil,
               url.path.hasPrefix("/bagumamartin/BitChord/releases/download/"), !url.path.contains("..") else { return nil }

@@ -1,6 +1,66 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Update with SideStore": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SideStoreで更新"
+          }
+        }
+      }
+    },
+    "Add Source to SideStore": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SideStoreにソースを追加"
+          }
+        }
+      }
+    },
+    "Couldn’t open SideStore": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SideStoreを開けませんでした"
+          }
+        }
+      }
+    },
+    "Check that SideStore is installed, or open the release page to download the IPA.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SideStoreがインストールされているか確認するか、リリースページからIPAをダウンロードしてください。"
+          }
+        }
+      }
+    },
+    "Keep BitChord installed and use the same Apple account in SideStore.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "BitChordを削除せず、SideStoreで前回と同じAppleアカウントを使ってください。"
+          }
+        }
+      }
+    },
+    "SideStore": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SideStore"
+          }
+        }
+      }
+    },
     "Top songs, artists, albums and genres — counted on this device" : {
       "localizations" : {
         "ja" : {

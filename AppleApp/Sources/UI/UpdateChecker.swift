@@ -63,7 +63,7 @@ import Observation
             available = nil
             return nil
         }
-        if !notify || !UpdateAcknowledgementStore.contains(release.id) { available = release }
+        if notify && !UpdateAcknowledgementStore.contains(release.id) { available = release }
         return release
     }
     func dismiss() {
@@ -74,17 +74,17 @@ import Observation
         do {
             guard let endpoint = ReleaseChannel.current.publicAPI else { return nil }
             let data = try await fetch(endpoint)
+            #if os(iOS)
+            guard data.count < 128_000 else { return nil }
+            return try JSONDecoder().decode(SideStoreSource.self, from: data).release()
+            #else
             let payload = try JSONDecoder().decode(GitHubReleasePayload.self, from: data)
             guard !payload.draft, !payload.prerelease,
                   let page = URL(string: payload.html_url), page.scheme == "https", page.host == "github.com",
                   page.path.hasPrefix("/bagumamartin/BitChord/releases/tag/") else { return nil }
             let version = payload.tag_name.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "^[vV]", with: "", options: .regularExpression)
             guard ReleaseIdentity(version: version, build: nil).compared(to: currentIdentity) != nil else { return nil }
-            #if os(iOS)
-            let platform = "ios"
-            #else
             let platform = "macos"
-            #endif
             let prefix = "/bagumamartin/BitChord/releases/download/\(payload.tag_name)/"
             let assets = payload.assets.filter { $0.url?.path.hasPrefix(prefix) == true }
             var manifest: ReleaseManifest?
@@ -105,6 +105,7 @@ import Observation
             return AppReleaseUpdate(identity: ReleaseIdentity(version: version, build: manifest?.build),
                 releaseUrl: page, notes: payload.body, publishedAt: payload.published_at.flatMap { ISO8601DateFormatter().date(from: $0) },
                 download: download, artifact: artifact, revision: manifest?.revision)
+            #endif
         } catch { return nil }
     }
     private func fetch(_ url: URL) async throws -> Data {
@@ -143,8 +144,22 @@ struct UpdateSheet: View {
                 Section("Installation") { ReleaseInstallationView(release: release) }
             }
             .formStyle(.grouped)
+            #if os(iOS)
+            .navigationTitle(release.identity.compared(to: UpdateChecker.shared.currentIdentity) == .newer
+                             ? LocalizedStringKey("Update available") : LocalizedStringKey("Release Details"))
+            .navigationBarTitleDisplayMode(.inline)
+            #else
             .navigationTitle("Release Details")
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    if UpdateChecker.shared.available?.id == release.id {
+                        Button("Later") { dismiss() }
+                    } else {
+                        Button("Done") { dismiss() }
+                    }
+                }
+            }
         }
         #if os(macOS)
         .frame(minWidth: 480, minHeight: 520)
@@ -165,7 +180,12 @@ struct ReleaseInstallationView: View {
                 Button("Open Mac Updater") { MacUpdateManager.shared.checkNow() }.buttonStyle(.borderedProminent)
                 Text("For a first installation or manual recovery, download the DMG, open it and move BitChord into Applications, replacing the existing app.").font(.footnote).foregroundStyle(.secondary)
                 #else
-                Text("Download the IPA, then sign and install it with the same signing app and identity used for your current BitChord. Keeping the same app identity preserves its local data.")
+                if release.identity.compared(to: UpdateChecker.shared.currentIdentity) == .newer,
+                   let url = release.download?.url {
+                    SideStoreButton(ipa: url)
+                    Text("Keep BitChord installed and use the same Apple account in SideStore.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 #endif
                 if let download = release.download, let url = download.url {
                     Link(destination: url) { Text(download.name.lowercased().hasSuffix(".ipa") ? "Download iOS IPA" : "Download Mac DMG") }
@@ -182,3 +202,46 @@ struct ReleaseInstallationView: View {
         }
     }
 }
+
+#if os(iOS)
+struct SideStoreButton: View {
+    var ipa: URL? = nil
+    @Environment(\.openURL) private var openURL
+    @State private var failed = false
+
+    var body: some View {
+        Button {
+            openURL(SideStoreSource.link(ipa: ipa)) { accepted in failed = !accepted }
+        } label: {
+            if ipa == nil {
+                Label("Add Source to SideStore", systemImage: "plus.circle")
+            } else {
+                Label("Update with SideStore", systemImage: "arrow.down.circle")
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .alert("Couldn’t open SideStore", isPresented: $failed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Check that SideStore is installed, or open the release page to download the IPA.")
+        }
+    }
+}
+
+struct StartupUpdatePrompt: ViewModifier {
+    @AppStorage("ios_check_updates") private var enabled = true
+    @State private var checker = UpdateChecker.shared
+
+    func body(content: Content) -> some View {
+        content
+            .task {
+                if enabled { await checker.pollOnce() }
+            }
+            .sheet(item: Binding(get: { checker.available }, set: { value in
+                if value == nil { checker.dismiss() }
+            })) { release in
+                UpdateSheet(release: release)
+            }
+    }
+}
+#endif
