@@ -12,7 +12,23 @@ import UniformTypeIdentifiers
 /// with its own scroll position and a back button, not an action on what is on
 /// screen.
 struct MoodGenrePlaylistsView: View {
-    let category: MoodGenre
+    let title: String
+    private let fetch: @MainActor (Bool) async throws -> [FeedShelf]
+
+    init(category: MoodGenre) {
+        title = category.title
+        fetch = { force in
+            try await InnertubeFeed.shared.moodGenreShelves(
+                browseId: category.browseId, params: category.params, force: force
+            )
+        }
+    }
+
+    init(genre: ExploreGenre, results: ExploreResults) {
+        title = genre.title
+        fetch = { force in try await results.shelves(genre, force: force) }
+    }
+
     @Environment(PlaybackController.self) private var controller
     @Environment(AuthController.self) private var auth
     @Environment(AppModel.self) private var appModel
@@ -75,7 +91,7 @@ struct MoodGenrePlaylistsView: View {
                 .refreshable { await load(force: true) }
             }
         }
-        .navigationTitle(category.title)
+        .navigationTitle(title)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
@@ -91,9 +107,7 @@ struct MoodGenrePlaylistsView: View {
         let generation = PageSession.generation()
         if shelves.isEmpty { phase = .loading }
         do {
-            let result = try await InnertubeFeed.shared.moodGenreShelves(
-                browseId: category.browseId, params: category.params, force: force
-            )
+            let result = try await fetch(force)
             guard generation == PageSession.generation(), !Task.isCancelled else { return }
             shelves = result
             phase = .loaded
