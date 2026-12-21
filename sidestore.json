@@ -20,14 +20,14 @@
       },
       "versions": [
         {
-          "version": "1.0.5",
-          "bitChordBuild": 43,
-          "date": "2026-12-21T12:36:54Z",
-          "localizedDescription": "起動時に新しいバージョンを確認し、SideStoreで更新できるようになりました。設定の「バージョンとアップデート」から配布ソースも追加できます。",
+          "version": "1.0.6",
+          "bitChordBuild": 44,
+          "date": "2026-12-21T13:49:28Z",
+          "localizedDescription": "「見つける」のタイルデザインはそのままに、日本の音楽、海外の音楽、気分・シチュエーション、年代別の4分類から全30ジャンルのプレイリストや楽曲を探せるようになりました。\n\nフレンド機能では、再生中の曲の共有とフレンドミックス用の最近聴いた曲の共有が、未設定の場合はアップデート後にオンになります。すでにオフにした項目はそのままです。「再生情報の公開設定」で個別に変更できます。",
           "minOSVersion": "18.0",
-          "downloadURL": "https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.5-build43/BitChord-1.0.5-build43-ios-unsigned.ipa",
-          "size": 20545377,
-          "sha256": "1579fdab09101bcdeba2c396c864190d0f77e522bcf6c2afa930fea639711b0d"
+          "downloadURL": "https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.6-build44/BitChord-1.0.6-build44-ios-unsigned.ipa",
+          "size": 20553885,
+          "sha256": "f530c96842ccc55cd127b149fa778dc92ddf93acb827113d129109ada623faa7"
         }
       ]
     }
