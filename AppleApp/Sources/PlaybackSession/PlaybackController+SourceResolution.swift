@@ -637,6 +637,24 @@ extension PlaybackController {
         #endif
     }
 
+    /// A tap can join an in-flight lookup or reuse its short-lived URL.
+    /// Only the selected track will request audio bytes.
+    func warmSearchResults(_ hits: [SearchHitDTO]) async {
+        let generation = playGeneration
+        let session = PageSession.generation()
+        let network = NetworkQuality.shared
+        await DownloadStore.shared.waitUntilReady()
+        // The promoted track precedes the ordinary rows in the search response.
+        let tracks = hits.lazy.filter(\.isTrack).map { $0.asEntry() }.filter { $0.source.hasPrefix("yt:") }
+        for entry in tracks.prefix(2) {
+            guard !Task.isCancelled, allowsSpeculativePlaybackWork, network.connected, !network.metered,
+                  playGeneration == generation, PageSession.generation() == session, state != .buffering else { return }
+            guard entry.id != current?.id, !failedSources.needsRetry(entry.id),
+                  !DownloadStore.shared.isDownloaded(entry), let id = entry.videoId, !id.isEmpty else { continue }
+            await Self.warmStreamURL(videoId: id, maxKbps: Int(network.maxKbps))
+        }
+    }
+
     /// Warm short-lived stream URLs for the upcoming queue window. This does
     /// not request media bytes; the opening range remains coupled to playback.
     func warmUpcoming(around index: Int, generation: UInt64) {
@@ -748,10 +766,8 @@ extension PlaybackController {
         }
     }
 
-    /// Starts playback as soon as the first range is on disk — up to a megabyte,
-    /// or half that for a client that caps lower. Remaining ranges keep
-    /// appending; [StreamFileCache] is filled when the last one lands so a
-    /// re-tap does not fetch again.
+    /// Hand the decoder a growing file after the first validated range.
+    /// The last range completes the file for subsequent plays from cache.
     static func streamViaKtor(
         videoId: String, url: String, headers: [String: String], codec: String = "unknown", kbps: Int = 0, relativeLoudnessDb: Double? = nil, youtubeVideoId: String? = nil, durationSeconds: Int? = nil, maxKbps: Int = Int(Int32.max), expectedMimeType: String? = nil, firstRangeRetry: Int = 0
     ) async throws -> String {

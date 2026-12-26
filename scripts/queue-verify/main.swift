@@ -18,6 +18,16 @@ let queue = [track("played", order: 0), track("selected", order: 1),
              track("manual"), track("low", order: 2), track("high", order: 3),
              track("suggestion", autoplay: true)]
 let scores = [0.0, 0, 100, 0.1, 0.9, 100]
+var historyReads = 0
+func readHistory() -> [Double] {
+    historyReads += 1
+    return scores
+}
+for results in [[track("radio seed", order: 0)], Array(queue.prefix(4))] {
+    let selected = results.count == 1 ? 0 : 1
+    let unchanged = PlaybackQueuePolicy.orderList(results, after: selected, automix: true, shuffle: true, scores: readHistory())
+    check(unchanged == results && historyReads == 0, "Starting a search result with fewer than two reorderable tracks must not read listening history")
+}
 let ordered = PlaybackQueuePolicy.orderList(queue, after: 1, automix: true, shuffle: true, scores: scores)
 check(ordered.map(\.id) == ["played", "selected", "manual", "high", "low", "suggestion"], "Automix wins and only sequences unplayed list slots")
 let rollingQueue = [

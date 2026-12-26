@@ -1,7 +1,16 @@
 import Foundation
 
-/// Leave time to arm the transition even when quality lookups are still running.
 enum PlaybackPreparationPolicy {
+    /// Fetch the selected source while the device opens. Even a cache hit
+    /// must wait for a working output before the engine can load the track.
+    static func prepareForLoad<Source: Sendable>(
+        engineStartup: Task<Void, Error>?, resolve: @Sendable () async throws -> Source
+    ) async throws -> Source {
+        async let source = resolve()
+        try await engineStartup?.value
+        return try await source
+    }
+
     static var hasAnalysisHeadroom: Bool {
         #if os(iOS)
         let process = ProcessInfo.processInfo
@@ -10,6 +19,8 @@ enum PlaybackPreparationPolicy {
         return true
         #endif
     }
+
+    /// Leave time to arm the transition even when quality lookups are still running.
     static func lookupBudget(remainingSeconds: TimeInterval, transitionSeconds: TimeInterval) -> TimeInterval {
         min(12.5, max(0.8, remainingSeconds - max(0, transitionSeconds) - 2))
     }

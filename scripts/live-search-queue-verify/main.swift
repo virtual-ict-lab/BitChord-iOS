@@ -8,6 +8,20 @@ extension Array {
 }
 
 enum QualityUpgrade { static func forget(_ id: String) {} }
+struct InnertubeParser {
+    static let shared = Self()
+    func artistFromSubtitle(subtitle: String) -> String { subtitle }
+}
+enum PageSession { static func generation() -> Int64 { 1 } }
+final class NetworkQuality {
+    static let shared = NetworkQuality()
+    var metered = false, connected = true, maxKbps: Int32 = 192
+}
+struct DownloadStore {
+    static let shared = Self()
+    func waitUntilReady() async {}
+    func isDownloaded(_ entry: QueueEntry) -> Bool { entry.id == "saved" }
+}
 struct NowPlaying {
     func updateRate(_ rate: Double, position: Double) {}
     func stop() {}
@@ -15,6 +29,15 @@ struct NowPlaying {
 enum PartyCommand { case select([QueueEntry], index: Int), enqueue([QueueEntry], playNext: Bool) }
 typealias PlaybackState = PlaybackController.TestState
 final class PlaybackController {
+    var current: QueueEntry?, playGeneration: UInt64 = 0, allowsSpeculativePlaybackWork = true
+    var failedSources = PlaybackFailureHistory()
+    static var lookups: [String] = []
+    static var onLookup: (() -> Void)?
+    static func warmStreamURL(videoId: String, maxKbps: Int) async {
+        precondition(maxKbps == 192)
+        lookups.append(videoId)
+        onLookup?()
+    }
     enum TestState { case stopped, playing, paused, buffering }
     var state: TestState = .stopped { didSet { if state == .stopped { liveSearchQueue = nil } } }
     var liveSearchQueue: LiveSearchQueue?, playbackContextID: String?
@@ -41,6 +64,35 @@ func song(_ id: String, radio: Bool = false) -> QueueEntry {
     .youtube(videoId: id, title: id, artist: "", fromAutoplay: radio)
 }
 let player = PlaybackController()
+let results = try JSONDecoder().decode([SearchHitDTO].self, from: Data("""
+[{"kind":"browse","browseId":"artist","title":"Artist"},
+ {"kind":"track","videoId":"saavn:other","title":"Other"},
+ {"kind":"top","videoId":"A","title":"A"},
+ {"kind":"track","videoId":"B","title":"B"},
+ {"kind":"track","videoId":"C","title":"C"}]
+""".utf8))
+NetworkQuality.shared.metered = true
+await player.warmSearchResults(results)
+NetworkQuality.shared.metered = false
+player.state = .buffering
+await player.warmSearchResults(results)
+check(PlaybackController.lookups.isEmpty, "metered connections and active loads suppress search lookups")
+player.state = .stopped
+await player.warmSearchResults(results)
+check(PlaybackController.lookups == ["A", "B"] && player.queue.isEmpty, "only the top two catalogue tracks warm, without starting playback")
+PlaybackController.lookups = []
+PlaybackController.onLookup = { player.playGeneration += 1 }
+await player.warmSearchResults(results)
+check(PlaybackController.lookups == ["A"], "a new selection stops additional search lookups")
+PlaybackController.onLookup = nil
+PlaybackController.lookups = []
+let offlineAndFailed = try JSONDecoder().decode([SearchHitDTO].self, from: Data("""
+[{"kind":"track","videoId":"saved","title":"Saved"},
+ {"kind":"track","videoId":"failed","title":"Retry"}]
+""".utf8))
+player.failedSources.record("failed", inQueue: ["failed"])
+await player.warmSearchResults(offlineAndFailed)
+check(PlaybackController.lookups.isEmpty, "downloads and failed rows do not start speculative lookups")
 let a = song("A"), b = song("B"), c = song("C"), manual = song("manual")
 let token = player.playLiveSearch([a, b], at: 1, title: "Live", contextID: "smart:1")!
 check(player.playingIndex == 1 && player.queue[player.playingIndex].id == b.id, "selected performance starts first")

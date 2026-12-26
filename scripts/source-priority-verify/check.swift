@@ -12,6 +12,33 @@ private actor SwapResultProbe {
 }
 
 @main struct VerifySourcePriority {
+    static func checkColdStart() async throws {
+        // Hold the output device until resolution starts, then fail it. A fast
+        // source must neither wait to start nor escape a failed engine boot.
+        enum StartupError: Error { case unavailable }
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(3))
+            signal.finish()
+        }
+        defer { deadline.cancel() }
+        let startup = Task<Void, Error> {
+            for await _ in started { throw StartupError.unavailable }
+            fatalError("Source resolution was blocked by engine startup")
+        }
+        do {
+            _ = try await PlaybackPreparationPolicy.prepareForLoad(engineStartup: startup) {
+                signal.yield(())
+                return "cached"
+            }
+            fatalError("An engine failure must prevent track submission")
+        } catch StartupError.unavailable {}
+
+        let selected = try await PlaybackPreparationPolicy.prepareForLoad(engineStartup: nil) { "selected" }
+        precondition(selected == "selected")
+        print("PASS concurrent source preparation and output readiness")
+    }
+
     static func checkProgressivePlanning() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -41,6 +68,7 @@ private actor SwapResultProbe {
     }
 
     static func main() async {
+        try! await checkColdStart()
         try! checkProgressivePlanning()
         precondition(PlaybackPreparationPolicy.lookupBudget(remainingSeconds: 180, transitionSeconds: 8) == 12.5)
         precondition(PlaybackPreparationPolicy.lookupBudget(remainingSeconds: 15, transitionSeconds: 8) == 5)

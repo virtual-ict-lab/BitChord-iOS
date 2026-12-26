@@ -137,23 +137,18 @@ extension PlaybackController {
         let loadSubmissionGate = self.loadSubmissionGate
         let prefs = ResolvePrefs.current()
         let resume = startAt ?? 0
-        let task = Task.detached(priority: .utility) {
+        let task = Task.detached(priority: automatic ? .utility : .userInitiated) {
             var failureReason = PlaybackFailureHistory.Reason.preparation
             do {
-                // In particular, after a cold restore the output task and the
-                // track resolver used to race. A quick local/cache resolve
-                // could send LoadTrack before the engine had an output stream;
-                // the UI then had lyrics and a playing state without audio.
-                try await engineStartupTask?.value
-                let outcome: ResolveOutcome
-                if let repeatedSource {
-                    outcome = ResolveOutcome(source: repeatedSource, leftover: nil)
-                    await latencyRecorder(ProcessInfo.processInfo.systemUptime, "cached", "repeat")
-                } else {
+                let outcome = try await PlaybackPreparationPolicy.prepareForLoad(engineStartup: engineStartupTask) {
+                    if let repeatedSource {
+                        await latencyRecorder(ProcessInfo.processInfo.systemUptime, "cached", "repeat")
+                        return ResolveOutcome(source: repeatedSource, leftover: nil)
+                    }
                     let selected = try await Self.resolveSource(
                         entry, prefs: prefs, mode: sourceMode, latencyResolved: latencyRecorder
                     )
-                    outcome = try await Self.bufferPreparedSource(selected, mediaId: entry.id)
+                    return try await Self.bufferPreparedSource(selected, mediaId: entry.id)
                 }
                 failureReason = .playback
                 let stillCurrent = await MainActor.run { [weak self] in

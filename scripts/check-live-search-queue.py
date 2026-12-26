@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run incremental live search and real manual-queue operations without starting an audio engine."""
+"""Exercise search URL preparation and queue operations without network or audio hardware."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -10,6 +10,8 @@ queue = (src / "PlaybackController+Queue.swift").read_text(encoding="utf-8")
 commands = (src / "PlaybackController+Commands.swift").read_text(encoding="utf-8")
 engine = (src / "PlaybackController+EngineEvents.swift").read_text(encoding="utf-8")
 loading = (src / "PlaybackController+Loading.swift").read_text(encoding="utf-8")
+resolution = (src / "PlaybackController+SourceResolution.swift").read_text(encoding="utf-8")
+search = (src.parent / "App/InnertubeSearch.swift").read_text(encoding="utf-8")
 
 def section(text, start, end):
     return text[text.index(start):text.index(end, text.index(start))]
@@ -35,9 +37,11 @@ with tempfile.TemporaryDirectory(prefix="bitchord-live-queue-") as temp:
         if !holdEngineLoad { state = .playing }
     }
 """
-    (work / "Methods.swift").write_text("import Foundation\nextension PlaybackController {\n" + methods + "\n}", encoding="utf-8")
+    methods += section(resolution, "    func warmSearchResults(", "\n    }") + "\n    }\n"
+    hit = section(search, "struct SearchHitDTO:", "/// One page of a search")
+    (work / "Methods.swift").write_text("import Foundation\n" + hit + "extension PlaybackController {\n" + methods + "\n}", encoding="utf-8")
     binary = work / "tests"
-    subprocess.run(["swiftc", str(src / "QueueEntry.swift"), str(src / "PlaybackQueuePolicy.swift"), str(src / "PlaybackEngineEventPolicy.swift"),
+    subprocess.run(["swiftc", str(src / "QueueEntry.swift"), str(src / "PlaybackQueuePolicy.swift"), str(src / "PlaybackEngineEventPolicy.swift"), str(src / "PlaybackRecoveryPolicy.swift"),
                     str(work / "Methods.swift"), str(root / "scripts/live-search-queue-verify/main.swift"),
                     "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True, timeout=15)

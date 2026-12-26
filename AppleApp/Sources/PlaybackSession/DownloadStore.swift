@@ -372,10 +372,17 @@ final class DownloadStore {
 
     func waitForRefresh() async { await refreshTask?.value }
     func asset(for entry: QueueEntry, quality: String? = nil, onlyOriginal: Bool = false) -> Asset? {
+        guard !index.assets.isEmpty else { return nil }
+        // The three request IDs belong to the selection. Compute them once,
+        // and only resolve filesystem aliases when playing a local path.
+        let boundIDs = Set(["STANDARD", "HIGH", "LOSSLESS"].compactMap {
+            index.bindings[requestId(entry, quality: $0)]
+        })
+        let localPath = entry.source.hasPrefix("/") ? canonicalPath(entry.source) : nil
         let candidates = index.assets.values.filter { asset in
             (!onlyOriginal || asset.youtubeVideoId == entry.videoId) && (
-                (asset.entry.source == entry.source && asset.entry.id == entry.id) || canonicalPath(asset.path) == canonicalPath(entry.source) ||
-                ["STANDARD", "HIGH", "LOSSLESS"].contains { quality in index.bindings[requestId(entry, quality: quality)] == asset.id }
+                (asset.entry.source == entry.source && asset.entry.id == entry.id) || boundIDs.contains(asset.id) ||
+                asset.path == entry.source || (localPath != nil && canonicalPath(asset.path) == localPath)
             )
         }
         return candidates.sorted { ($0.lossless ? Int.max : $0.kbps) > ($1.lossless ? Int.max : $1.kbps) }.first {

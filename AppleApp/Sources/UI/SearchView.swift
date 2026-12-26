@@ -915,12 +915,13 @@ struct SearchView: View {
                 .listStyle(.plain)
                 .listSectionSeparator(.hidden)
                 .scrollContentBackground(.hidden)
-                // Upstream's `scrollResetTrigger`: one list whose contents change,
-                // reset for each new request, so choosing a recent search cannot
-                // inherit the history's previous scroll position — or a previous
-                // result set's. A new identity per request is what puts it at the
-                // top; without it the same `List` keeps its offset and the new
-                // results open halfway down.
+                // Tie URL lookups to the visible, committed result list. Editing
+                // the query or leaving the page cancels speculative work.
+                .task(id: scenePhase, priority: .utility) {
+                    guard scenePhase == .active else { return }
+                    await controller.warmSearchResults(hits)
+                }
+                // A new identity resets the scroll position on each search.
                 .id(requestToken)
             } else {
                 history
@@ -1318,11 +1319,11 @@ struct SearchView: View {
                     isCurrent: isCurrentlyPlaying(hit),
                     play: {
                         recordTrackEntity(hit)
-                        let tracks = listHits.filter(\.isTrack).map { $0.asEntry() }
-                        let at = tracks.firstIndex(where: { $0.id == hit.videoId }) ?? 0
                         if scope == .songs {
                             controller.playRadio(hit.asEntry())
                         } else {
+                            let tracks = listHits.filter(\.isTrack).map { $0.asEntry() }
+                            let at = tracks.firstIndex(where: { $0.id == hit.videoId }) ?? 0
                             controller.play(tracks, at: at)
                         }
                     },

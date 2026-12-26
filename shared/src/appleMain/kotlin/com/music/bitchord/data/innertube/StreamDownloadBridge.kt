@@ -209,26 +209,6 @@ object StreamDownloadBridge {
         }
     }
 
-    /** One bounded opening request; its response is the validation and audio read. */
-    private suspend fun fetchFirstRange(url: String, headers: Map<String, String>): RawHttpBytes? {
-        val startGeneration = networkGeneration.value
-        return coroutineScope {
-            val fetch = async { Http.getBytesRaw(url, headers, FIRST_RANGE_BYTES.toInt(), CHUNK_TIMEOUT_MS) }
-            val watcher = launch {
-                networkGeneration.first { it != startGeneration }
-                fetch.cancel(CancellationException("network changed"))
-            }
-            try {
-                fetch.await()
-            } catch (e: CancellationException) {
-                currentCoroutineContext().ensureActive()
-                null
-            } finally {
-                watcher.cancel()
-            }
-        }
-    }
-
     /** Sleep [millis], or less if the network path changes first. */
     private suspend fun backoff(millis: Long) {
         val startGeneration = networkGeneration.value
@@ -296,35 +276,26 @@ object StreamDownloadBridge {
                 var readyFired = false
                 var failures = 0
                 var remints = 0
+                val audioPlayback = videoId != null && expectedMimeType?.startsWith("audio/", ignoreCase = true) == true
 
                 while (true) {
                     networkAvailable.first { it }
                     currentCoroutineContext().ensureActive()
-                    // The first range is small so the decoder has its header and
-                    // first frames in a fraction of the time a full range takes;
-                    // first sound waits on this one request and nothing else.
-                    val want = minOf(if (offset == 0L) minOf(FIRST_RANGE_BYTES, chunkSize) else chunkSize,
-                        declaredLength?.let { it - offset } ?: chunkSize)
+                    val want = mediaRangeBytes(offset, chunkSize, declaredLength, audioPlayback)
                     check(want > 0) { "Invalid audio range offset" }
                     val rangeEnd = offset + want - 1
                     val rangeHeaders = currentHeaders + ("Range" to "bytes=$offset-$rangeEnd")
 
                     responseStatus = 0
                     val data = try {
+                        val response = fetchRange(currentUrl, rangeHeaders, want.toInt() + 1) ?: throw NetworkChanged()
+                        responseStatus = response.status
                         if (offset == 0L) {
-                            val response = fetchFirstRange(currentUrl, rangeHeaders) ?: throw NetworkChanged()
-                            responseStatus = response.status
-                            if (response.status in REFUSAL_CODES) throw HttpStatusException(response.status)
                             if (response.status !in 200..299) throw HttpStatusException(response.status)
-                            val bytes = validateFirstMediaRange(response, expectedMimeType)
-                            declaredLength = validateAppendedRange(response, offset, want, declaredLength)
-                            bytes
-                        } else {
-                            val response = fetchRange(currentUrl, rangeHeaders, want.toInt() + 1) ?: throw NetworkChanged()
-                            responseStatus = response.status
-                            declaredLength = validateAppendedRange(response, offset, want, declaredLength)
-                            response.body!!
+                            validateFirstMediaRange(response, expectedMimeType)
                         }
+                        declaredLength = validateAppendedRange(response, offset, want, declaredLength)
+                        response.body!!
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Throwable) {
@@ -536,9 +507,6 @@ object StreamDownloadBridge {
 
     /** A ceiling so a URL that never stops returning data cannot fill the disk. */
     private const val MAX_BYTES = 200L * 1024 * 1024
-
-    /** The opening range: enough for the container header and the first frames. */
-    private const val FIRST_RANGE_BYTES = 128L * 1024
 
     /** Per range. A full range is a megabyte; one that takes this long is stuck. */
     private const val CHUNK_TIMEOUT_MS = 15_000L

@@ -3,6 +3,18 @@ package com.music.bitchord.data.innertube
 import com.music.bitchord.data.http.HttpStatusException
 import com.music.bitchord.data.http.RawHttpBytes
 
+/** Each validated response is published to the decoder in one write. */
+internal fun mediaRangeBytes(offset: Long, chunkSize: Long, declaredLength: Long?, audioPlayback: Boolean): Long {
+    val window = when {
+        // Keep the larger opening read for muxed video headers and file downloads.
+        !audioPlayback -> if (offset == 0L) 128L * 1024 else chunkSize
+        // Supply the first frames early, then build a buffer before bulk reads.
+        offset < 128L * 1024 -> 64L * 1024
+        else -> 2 * offset
+    }
+    return minOf(window, chunkSize, declaredLength?.let { it - offset } ?: chunkSize)
+}
+
 /** A response must describe the exact bytes being appended, never a full 200 body. */
 internal fun validateAppendedRange(response: RawHttpBytes, offset: Long, wanted: Long, knownTotal: Long?): Long? {
     fun requireRange(condition: Boolean, message: () -> String) { if (!condition) throw InvalidMediaRangeException(message()) }

@@ -97,12 +97,15 @@ enum PlaybackQueuePolicy {
     }
 
     static func orderList(
-        _ queue: [QueueEntry], after index: Int, automix: Bool, shuffle: Bool, scores: [Double]
+        _ queue: [QueueEntry], after index: Int, automix: Bool, shuffle: Bool, scores: @autoclosure () -> [Double]
     ) -> [QueueEntry] {
         let positions = listIndices(queue, after: index)
+        // A search radio seed has no list to rank. Reading listening history
+        // on the main thread only pays off when at least two rows can move.
+        guard positions.count > 1 else { return queue }
         let ordered: [Int]
         if automix {
-            ordered = ranked(positions, scores: scores)
+            ordered = ranked(positions, scores: scores())
         } else if shuffle {
             ordered = positions.shuffled()
         } else {
