@@ -145,23 +145,20 @@ struct AudioPipelineSheet: View {
 
     private func capturePlayback() {
         let engine = controller.engine
-        let identity = controller.current?.source ?? "unknown"
-        let recording = controller.current?.id ?? "unknown"
-        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("AudioDiagnostics", isDirectory: true)
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
         captureRunning = true
         captureMessage = nil
         Task {
             do {
+                let directory = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
+                                                            appropriateFor: nil, create: true)
+                    .appendingPathComponent("AudioDiagnostics", isDirectory: true)
+                    .appendingPathComponent(UUID().uuidString, isDirectory: true)
                 try engine.startDiagnosticCapture(directory: directory.path, seconds: 30)
                 try await Task.sleep(for: .seconds(30))
                 // The engine writes off the audio callback and acknowledges the
-                // files before this completion message is displayed.
+                // files before this completion message is displayed. Its capture
+                // metadata omits paths and URLs. Queue IDs can contain both.
                 try await Task.detached(priority: .utility) { try engine.finishDiagnosticCapture() }.value
-                let details: [String: String] = ["recording_identity": recording, "selected_source": identity]
-                let data = try JSONEncoder().encode(details)
-                try data.write(to: directory.appendingPathComponent("recording.json"), options: .atomic)
                 captureMessage = "Saved capture: \(directory.path)"
             } catch {
                 captureMessage = "Capture failed: \(error.localizedDescription)"

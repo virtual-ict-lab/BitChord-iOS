@@ -50,6 +50,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
+        if path == '/partial-identity':
+            self.send_response(206)
+            self.send_header('Content-Range', f'bytes 0-127/{len(payload)}')
+            self.send_header('Content-Length', '128')
+            self.send_header('Content-Encoding', 'identity')
+            self.end_headers()
+            self.wfile.write(payload[:128])
+            return
         data = b'#EXTM3U\n#EXT-X-TARGETDURATION:4\nsegment.aac\n' if path == '/playlist' else payload
         start, end = 0, len(data) - 1
         byte_range = self.headers.get('Range')

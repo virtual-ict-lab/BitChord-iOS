@@ -322,7 +322,7 @@ struct SignInCompletionStep: View {
 @MainActor
 enum SignInProfileLoader {
     static func request(cookie: String, fields: SignInCaptureFields) -> URLRequest? {
-        guard fields.loggedIn,
+        guard fields.loggedIn, SignInCapture.safeHeader(cookie),
               let secret = Innertube.shared.sapisidFrom(cookieHeader: cookie),
               let version = fields.clientVersion else { return nil }
         let origin = "https://music.youtube.com"
@@ -745,10 +745,10 @@ final class LoginWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, W
     private static func wouldSend(_ cookie: HTTPCookie, to url: URL) -> Bool {
         guard let host = url.host?.lowercased() else { return false }
         if cookie.isSecure, url.scheme != "https" { return false }
-        if let expiry = cookie.expiresDate, expiry < Date() { return false }
+        if let expiry = cookie.expiresDate, expiry <= Date() { return false }
         let domain = cookie.domain.lowercased()
         let hostOnly = domain.hasPrefix(".") ? String(domain.dropFirst()) : domain
-        let hostMatch = host == hostOnly || host.hasSuffix("." + hostOnly)
+        let hostMatch = host == hostOnly || (domain.hasPrefix(".") && host.hasSuffix("." + hostOnly))
         guard hostMatch else { return false }
         let path = url.path.isEmpty ? "/" : url.path
         let cookiePath = cookie.path.isEmpty ? "/" : cookie.path

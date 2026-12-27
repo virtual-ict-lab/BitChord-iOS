@@ -99,8 +99,9 @@ struct AudioSettingsPageView: View {
             }
         case .clarityMix:
             VStack(alignment: .leading, spacing: 6) {
-                Text("Clarity Mix · \(Int(controller.clarityWet * 100))%")
-                Slider(value: Binding(get: { controller.clarityWet }, set: { controller.updateClarity(wet: $0) }), in: 0...1)
+                let wet = controller.clarityWet.isFinite ? min(1, max(0, controller.clarityWet)) : 1
+                Text("Clarity Mix · \(Int((wet * 100).rounded()))%")
+                Slider(value: Binding(get: { wet }, set: { controller.updateClarity(wet: $0) }), in: 0...1)
                     .disabled(clarityUnavailable != nil)
                     .accessibilityLabel("Clarity Mix")
                 note(clarityUnavailable ?? (controller.clarityWet == 0 ? "Inactive · mix is set to zero." : readout.stageStatus("Enhanced clarity (4× exciter)")))

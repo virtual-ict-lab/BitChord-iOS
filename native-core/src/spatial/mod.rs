@@ -85,7 +85,11 @@ impl SpatialRenderer {
     }
 
     pub fn set_head_yaw(&mut self, yaw: f32) {
-        self.head_yaw = yaw.clamp(-1.0, 1.0);
+        // One invalid sensor sample would otherwise poison the smoothing
+        // accumulator and every subsequent frame, even after a valid update.
+        if yaw.is_finite() {
+            self.head_yaw = yaw.clamp(-1.0, 1.0);
+        }
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -215,6 +219,20 @@ fn read_frac(buf: &[f32], write: usize, delay: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_sensor_samples_cannot_poison_the_yaw_smoother() {
+        let mut renderer = SpatialRenderer::new(48_000);
+        renderer.set_enabled(true);
+        renderer.set_head_yaw(0.3);
+        renderer.set_head_yaw(f32::NAN);
+        assert_eq!(renderer.head_yaw, 0.3);
+        let mut pcm = [0.125; 1024];
+        renderer.process(&mut pcm);
+        renderer.set_head_yaw(-0.25);
+        renderer.process(&mut pcm);
+        assert!(pcm.iter().all(|x| x.is_finite()));
+    }
 
     #[test]
     fn disabled_is_sample_identical_passthrough() {

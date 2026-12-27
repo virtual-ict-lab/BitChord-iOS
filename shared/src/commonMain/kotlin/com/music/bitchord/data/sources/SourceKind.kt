@@ -58,7 +58,7 @@ enum class SourceKind(
      *
      * The one kind that can be added on the sources screen, and the answer to
      * "who supplies the catalogue" now that it is nobody this app ships with. An
-     * addon is a plain HTTP server — `/manifest.json`, `/search`, `/stream`, JSON
+     * addon is a web server — `/manifest.json`, `/search`, `/stream`, JSON
      * both ways — so there is no code to download and nothing to sandbox: the
      * app asks questions and reads answers.
      *
@@ -69,8 +69,8 @@ enum class SourceKind(
      */
     ADDON(
         label = "Addon",
-        detail = "An addon server you host or were given a link to. Searched and " +
-            "streamed over plain HTTP — no code is downloaded or run.",
+        detail = "Search and stream from an addon server without running its code. " +
+            "Use HTTPS for remote servers. HTTP is allowed only for local addresses.",
         labels = listOf("FLAC", "Lossless", "Hi-Res"),
         needsServer = true,
         canServeLossless = true,

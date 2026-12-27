@@ -82,7 +82,7 @@ https://raw.githubusercontent.com/virtual-ict-lab/BitChord-iOS/main/sidestore.js
 
 ### Listening
 - **YouTube Music** search, browsing and playback, with optional Google sign-in. Accounts with several YouTube channels can switch profiles in Settings.
-- **Your own music, too:** configurable sources and source modules, local music files, and WebDAV libraries.
+- **Your own music, too:** configurable sources and source modules, local music files, and WebDAV libraries. Legacy JavaScript sources require explicit approval in Sources, including after an upgrade. The index chooses scripts and future updates. Only approve a provider you trust with search terms and track IDs.
 - **Library search** filters your signed-in library and the music on your device as you type, without network requests.
 - **Downloads** for offline listening, with per-song progress, and covers kept for offline use.
 
@@ -104,7 +104,8 @@ https://raw.githubusercontent.com/virtual-ict-lab/BitChord-iOS/main/sidestore.js
 
 ### Together
 - **Listen Together**, using a compatible server that you supply.
-- **Discord Rich Presence**, and **Last.fm** or **ListenBrainz** scrobbling.
+- **Last.fm** or **ListenBrainz** scrobbling.
+- **Discord Rich Presence** starts off at each launch. The unofficial integration uses a personal account session and can share playback details, artwork and links. [Discord prohibits automated user accounts](https://support.discord.com/hc/en-us/articles/115002192352-Automated-User-Accounts-Self-Bots) and may suspend your account. Open **Settings → Account & Integrations → Discord** to review the risks. Enabling sharing requires explicit consent each time. An existing saved sign-in can be reused after consent. Saving a new one in Keychain requires a separate opt-in. Disconnecting ends sharing for this session. **Remove saved Discord sign-in** also deletes BitChord's local sign-in data. If Keychain is unavailable, unlock the device and retry. Removing local data does not revoke sessions on Discord.
 
 Features that depend on external services, sources, audio routes or optional models may behave differently as those dependencies change.
 

@@ -2,6 +2,8 @@ package com.music.bitchord.data.sources
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -88,9 +90,47 @@ class SourceRegistryInitTest {
         )
         val migrated = seeded.first { it.kind == SourceKind.CUSTOM_MODULE }
         assertEquals("https://example.invalid/index.json", migrated.baseUrl)
-        // Enabled: the listener had it working, and a source that silently
-        // arrives switched off is indistinguishable from one that was lost.
-        assertTrue(migrated.enabled)
+        assertFalse(migrated.enabled)
+        assertFalse(migrated.canExecuteModule)
+    }
+
+    @Test fun onlyExplicitApprovalOfTheCurrentIndexEnablesScripts() {
+        for (kind in listOf(SourceKind.MODULE, SourceKind.CUSTOM_MODULE)) {
+            val old = config(kind, "mine", enabled = true).copy(baseUrl = "https://index.invalid:8443/user/list?version=1")
+            assertEquals("https://index.invalid:8443", old.moduleOrigin)
+            assertFalse(old.canExecuteModule)
+            assertTrue(SourceRegistry.enabledConfigs(listOf(old)).isEmpty())
+            assertFailsWith<IllegalArgumentException> { old.toggled(true) }
+            assertFailsWith<IllegalArgumentException> { old.approvedFor("https://changed.invalid/list") }
+            assertFailsWith<IllegalArgumentException> { old.copy(baseUrlUnavailable = true).approvedFor(old.baseUrl) }
+            val approved = old.approvedFor(old.baseUrl)
+            assertEquals(listOf(approved), SourceRegistry.enabledConfigs(listOf(approved)))
+            assertFalse(approved.copy(id = "other").canExecuteModule)
+            assertFalse(approved.toggled(false).canExecuteModule)
+            assertTrue(SourceRegistry.edited(approved, old.copy(label = "new")).canExecuteModule)
+            assertFalse(SourceRegistry.edited(approved.toggled(false), old).enabled)
+            for (url in listOf("https://changed.invalid/list", old.baseUrl + "2", "https://index.invalid:8443/other")) {
+                assertFalse(approved.copy(baseUrl = url).canExecuteModule)
+                val edited = SourceRegistry.edited(approved, old.copy(baseUrl = url))
+                assertEquals(url, edited.baseUrl)
+                assertFalse(edited.enabled)
+                assertNull(edited.moduleApproval)
+            }
+        }
+    }
+
+    @Test fun savedModulesWaitForConsentWithoutChangingOtherSources() {
+        val module = config(SourceKind.CUSTOM_MODULE).copy(baseUrl = "https://trusted.invalid/list")
+        val addon = config(SourceKind.ADDON).copy(baseUrl = "https://addon.invalid")
+        val youtube = config(SourceKind.YOUTUBE)
+        val jio = config(SourceKind.JIOSAAVN, enabled = true)
+        val saved = SourceRegistry.sourcesForInit(listOf(module, addon, youtube, jio), forceJioSaavnOff = false)
+        assertEquals(module.withoutApproval(), saved.first())
+        assertEquals(listOf(addon, youtube, jio), SourceRegistry.enabledConfigs(saved))
+        assertFailsWith<IllegalArgumentException> { addon.approvedFor(addon.baseUrl) }
+        assertEquals(addon, addon.toggled(false).toggled(true))
+        val active = module.approvedFor(module.baseUrl)
+        assertEquals(active, SourceRegistry.sourcesForInit(listOf(active), forceJioSaavnOff = false).first())
     }
 
     @Test
@@ -115,14 +155,43 @@ class SourceRegistryInitTest {
     }
 
     @Test
-    fun `a trailing slash is trimmed so the duplicate check can see it`() {
+    fun `legacy directory URLs keep their script resolution base`() {
         val seeded = SourceRegistry.sourcesForInit(
             emptyList(), forceJioSaavnOff = true,
             legacyModuleIndexUrl = "  https://example.invalid/index.json/  ",
         )
         assertEquals(
-            "https://example.invalid/index.json",
+            "https://example.invalid/index.json/",
             seeded.first { it.kind == SourceKind.CUSTOM_MODULE }.baseUrl,
         )
+        val url = seeded.single { it.isModule }.baseUrl
+        val entry = SourceBridge.parseIndex("""{"modules":[{"id":"one","download":"audio.js"}]}""", url)
+        assertEquals("https://example.invalid/index.json/audio.js", entry.single().download)
+    }
+
+    @Test fun migrationPreservesTheFullSignedIndexWithoutApprovingIt() {
+        val signed = "https://index.invalid/list?revision=example/"
+        val module = SourceRegistry.sourcesForInit(emptyList(), true, signed).single { it.isModule }
+        assertEquals(signed, module.baseUrl)
+        assertEquals("https://index.invalid", module.moduleOrigin)
+        assertFalse(module.effectivelyEnabled)
+    }
+
+    @Test fun aLegacyMigrationCannotOverwriteAnExistingAddonAccount() {
+        val addon = config(SourceKind.ADDON, "migrated-module-index")
+        val seeded = SourceRegistry.sourcesForInit(
+            listOf(addon), forceJioSaavnOff = false, legacyModuleIndexUrl = "https://example.invalid/index.json",
+        )
+        assertEquals(addon, seeded.single { it.id == addon.id })
+        assertEquals(1, seeded.count { it.kind == SourceKind.CUSTOM_MODULE })
+    }
+
+    @Test fun aPendingLegacyKeySurvivesALockedLaunchButCannotResurrectADeletedModule() {
+        val locked = config(SourceKind.CUSTOM_MODULE).copy(baseUrlUnavailable = true)
+        val unlocked = locked.copy(baseUrl = "https://example.invalid/index.json", baseUrlUnavailable = false)
+        assertFalse(SourceRegistry.canClearLegacyModule(emptyList(), listOf(locked)))
+        assertFalse(SourceRegistry.canClearLegacyModule(listOf(locked), listOf(locked.copy(enabled = false))))
+        assertTrue(SourceRegistry.canClearLegacyModule(listOf(locked), listOf(unlocked)))
+        assertTrue(SourceRegistry.canClearLegacyModule(listOf(locked), emptyList()))
     }
 }

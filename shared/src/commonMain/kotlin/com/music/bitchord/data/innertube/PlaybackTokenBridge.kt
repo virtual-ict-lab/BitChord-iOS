@@ -4,7 +4,7 @@ import com.metrolist.innertubex.extraction.*
 import com.metrolist.innertubex.extraction.strategy.PoTokenProviderKind
 import com.music.bitchord.data.http.Http
 import io.ktor.client.request.*
-import io.ktor.client.statement.bodyAsText
+import com.music.bitchord.data.http.boundedText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import kotlinx.coroutines.*
@@ -54,7 +54,7 @@ object PlaybackTokenBridge {
         scope.launch {
             try {
                 val response = withTimeout(8_000) {
-                    Http.client.post("https://www.youtube.com/api/jnn/v1/" + if (botguardResponse == null) "Create" else "GenerateIT") {
+                    Http.client.preparePost("https://www.youtube.com/api/jnn/v1/" + if (botguardResponse == null) "Create" else "GenerateIT") {
                         contentType(ContentType("application", "json+protobuf"))
                         header("Accept", "application/json")
                         // Upstream uses a cookie-free challenge client; bypass the provider jar.
@@ -63,9 +63,9 @@ object PlaybackTokenBridge {
                         header("x-goog-api-key", "AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw")
                         header("x-user-agent", "grpc-web-javascript/0.1")
                         setBody(buildJsonArray { add("O43z0dpjhgX20SCx4KAo"); botguardResponse?.let { add(it) } }.toString())
-                    }.let { response ->
+                    }.execute { response ->
                         check(response.status.value == 200) { "Challenge service unavailable" }
-                        response.bodyAsText().also { check(it.length <= 2 * 1024 * 1024) }
+                        response.boundedText(2 * 1024 * 1024)
                     }
                 }
                 callback.onResult(response, null)

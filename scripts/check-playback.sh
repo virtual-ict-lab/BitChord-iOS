@@ -12,14 +12,18 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/.." && pwd)"
 
 fw="$repo/AppleApp/Frameworks/BitChordShared.xcframework/macos-arm64"
-verification_dir="$(mktemp -d)"
+verification_dir="$(mktemp -d)" || exit 2
+trap 'rm -rf -- "$verification_dir"' EXIT
 bin="$verification_dir/playback-verify"
-xcrun swiftc -O -module-cache-path /tmp/bitchord-swift-module-cache -o "$bin" \
+xcrun swiftc -O -module-cache-path "$verification_dir/modules" -o "$bin" \
   -F "$fw" -framework BitChordShared -framework WebKit \
   -Xlinker -rpath -Xlinker "$fw/BitChordShared.framework/Versions/A" \
   "$repo/AppleApp/Sources/App/YouTubeChallengeSolver.swift" \
+  "$repo/AppleApp/Sources/App/GuardedHTTP.swift" \
   "$repo/AppleApp/Sources/App/YouTubePlayerJs.swift" \
   "$repo/AppleApp/Sources/App/ApplePoTokenProvider.swift" \
   "$here/playback-verify/main.swift"
 
-exec "$bin" "$repo/AppleApp/Resources/YouTubeSolver"
+source "$repo/scripts/verification-home.sh" || exit 2
+prepare_verification_home "$verification_dir" || exit 2
+"$bin" "$repo/AppleApp/Resources/YouTubeSolver"

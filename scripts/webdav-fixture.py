@@ -15,7 +15,7 @@ deliberate awkwardnesses a share actually contains:
 
 Usage: webdav-fixture.py [port] [root]
 Credentials: listener / correct-horse
-Bound on all interfaces, because one of the cases needs two *names* for this
+Bound to loopback. One of the cases needs two *names* for this
 same server — the share is reached as `localhost`, one entry in the listing
 points at `127.0.0.1`, and the difference between those two host strings is
 the whole of the credential rule.
@@ -28,15 +28,12 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote
 
 USER, PASSWORD = "listener", "correct-horse"
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8081
-ROOT = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("WEBDAV_FIXTURE_ROOT", "/tmp/bitchord-webdav")
-
-REQUEST_LOG = os.environ.get("WEBDAV_REQUEST_LOG", "/tmp/bitchord-webdav-requests.log")
 _lock = threading.Lock()
 
 JPEG = bytes([0xFF, 0xD8, 0xFF, 0xE0]) + b"filed-cover" + bytes(200)
@@ -97,9 +94,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def record(self, note: str) -> None:
+        # Store only header presence and the synthetic host role, never values.
+        host = "alternate" if self.headers.get("Host", "").partition(":")[0] == "127.0.0.1" else "primary"
+        auth = "provided" if "Authorization" in self.headers else "anonymous"
         with _lock:
             with open(REQUEST_LOG, "a") as f:
-                f.write(f"{self.command} {self.path} {note}\n")
+                f.write(f"{self.command} {self.path} {note} {host} {auth}\n")
 
     def authorized(self) -> bool:
         header = self.headers.get("Authorization", "")
@@ -112,12 +112,14 @@ class Handler(BaseHTTPRequestHandler):
         return decoded == f"{USER}:{PASSWORD}"
 
     def deny(self) -> None:
+        self.close_connection = True
         self.send_response(401)
         self.send_header("WWW-Authenticate", 'Basic realm="bitchord"')
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def refuse(self, note: str) -> None:
+        self.close_connection = True
         self.record(note)
         self.send_response(403)
         self.send_header("Content-Length", "0")
@@ -130,6 +132,13 @@ class Handler(BaseHTTPRequestHandler):
         self.record("propfind")
         depth = self.headers.get("Depth", "1")
         path = self.translate()
+        if path is None:
+            return self.refuse("outside-root")
+        if self.headers.get("Content-Length") is not None:
+            amount = self.headers["Content-Length"]
+            if not re.fullmatch(r"[0-9]{1,8}", amount) or int(amount) > 64 * 1024:
+                return self.refuse("invalid-propfind")
+            self.rfile.read(int(amount))
         if not os.path.isdir(path):
             self.send_response(404)
             self.send_header("Content-Length", "0")
@@ -139,14 +148,16 @@ class Handler(BaseHTTPRequestHandler):
         if depth != "0":
             for name in sorted(os.listdir(path)):
                 child = os.path.join(path, name)
+                if os.path.islink(child):
+                    continue
                 entries.append(self.response_for(child, collection=os.path.isdir(child)))
         body = ("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
-                "<d:multistatus xmlns:d=\"DAV:\">\n" + "\n".join(entries) + "\n</d:multistatus>\n")
+                "<d:multistatus xmlns:d=\"DAV:\">\n" + "\n".join(entries) + "\n</d:multistatus>\n").encode("utf-8")
         self.send_response(207)
         self.send_header("Content-Type", 'application/xml; charset="utf-8"')
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body.encode())
+        self.wfile.write(body)
 
     def response_for(self, path: str, collection: bool) -> str:
         name = os.path.basename(path) or "/"
@@ -180,16 +191,23 @@ class Handler(BaseHTTPRequestHandler):
             "  </d:response>"
         )
 
-    def translate(self) -> str:
+    def translate(self):
         # A server decodes the path it is asked about; one that did not would 404 on
         # every folder with a space in its name, which is every folder.
-        return os.path.join(ROOT, unquote(self.path.split("?")[0]).lstrip("/"))
+        root = os.path.realpath(ROOT)
+        try:
+            target = os.path.realpath(os.path.join(root, unquote(self.path.split("?")[0]).lstrip("/")))
+            return target if os.path.commonpath((root, target)) == root else None
+        except (OSError, ValueError):
+            return None
 
     def do_HEAD(self):  # noqa: N802
         if not self.authorized():
             self.record("401")
             return self.deny()
         path = self.translate()
+        if path is None:
+            return self.refuse("outside-root")
         self.record("head")
         if not os.path.isfile(path):
             self.send_response(404)
@@ -204,10 +222,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized():
             self.record("401")
             return self.deny()
-        path = os.path.abspath(self.translate())
-        if os.path.commonpath([os.path.abspath(ROOT), path]) != os.path.abspath(ROOT):
+        path = self.translate()
+        if path is None:
             return self.refuse("outside-root")
         if self.headers.get("If-None-Match") == "*" and os.path.exists(path):
+            self.close_connection = True
             self.record("412")
             self.send_response(412)
             self.send_header("Content-Length", "0")
@@ -215,12 +234,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         parent = os.path.dirname(path)
         if not os.path.isdir(parent):
+            self.close_connection = True
             self.record("409")
             self.send_response(409)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        length = int(self.headers.get("Content-Length", "0"))
+        amount = self.headers.get("Content-Length", "")
+        if not re.fullmatch(r"[0-9]{1,8}", amount) or int(amount) > 8 * 1024 * 1024:
+            return self.refuse("invalid-put")
+        length = int(amount)
         body = self.rfile.read(length)
         if len(body) != length:
             self.record("short-put")
@@ -228,8 +251,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        with open(path, "wb") as output:
-            output.write(body)
+        try:
+            with open(path, "xb" if self.headers.get("If-None-Match") == "*" else "wb") as output:
+                output.write(body)
+        except FileExistsError:
+            self.record("412")
+            self.send_response(412)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.record("uploaded")
         self.send_response(201)
         self.send_header("Content-Length", "0")
@@ -240,6 +270,8 @@ class Handler(BaseHTTPRequestHandler):
             self.record("401")
             return self.deny()
         path = self.translate()
+        if path is None:
+            return self.refuse("outside-root")
         self.record("get")
         if not os.path.isfile(path):
             self.send_response(404)
@@ -277,7 +309,19 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    build_tree()
-    open(REQUEST_LOG, "w").close()
-    print(f"sha256 embedded={hashlib.sha256(EMBEDDED).hexdigest()[:16]} filed={hashlib.sha256(JPEG).hexdigest()[:16]}")
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8081
+    with tempfile.TemporaryDirectory(prefix="bitchord-dav-") as temp, \
+            ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
+        PORT = server.server_port
+        ROOT = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("WEBDAV_FIXTURE_ROOT") or os.path.join(temp, "root")
+        REQUEST_LOG = os.environ.get("WEBDAV_REQUEST_LOG") or os.path.join(temp, "requests.log")
+        if os.path.islink(ROOT):
+            raise SystemExit("Use a private fixture directory")
+        build_tree()
+        with open(REQUEST_LOG, "x"):
+            pass
+        if port_file := os.environ.get("WEBDAV_PORT_FILE"):
+            with open(port_file, "x") as out:
+                print(PORT, file=out)
+        print(f"port={PORT} sha256 embedded={hashlib.sha256(EMBEDDED).hexdigest()[:16]} filed={hashlib.sha256(JPEG).hexdigest()[:16]}", flush=True)
+        server.serve_forever()

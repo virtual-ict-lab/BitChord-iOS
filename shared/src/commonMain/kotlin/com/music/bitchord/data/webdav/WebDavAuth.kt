@@ -2,7 +2,9 @@ package com.music.bitchord.data.webdav
 
 import com.music.bitchord.data.remote.WebDavConfig
 import com.music.bitchord.data.http.CredentialPolicy
+import com.music.bitchord.data.remote.WebDavException
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.settings.WebDavConnection
 
 /**
  * Which requests may carry this device's WebDAV credential, and what it is.
@@ -33,11 +35,23 @@ import com.music.bitchord.data.settings.AppSettings
 object WebDavAuth {
 
     /** The credential for [requestUrl], or null when it is not ours to send. */
-    fun headerFor(requestUrl: String): String? {
-        val connection = AppSettings.webDavConnection
-        if (!WebDavConfig.isConfigured(connection.url)) return null
+    fun headerFor(requestUrl: String): String? = headerFor(requestUrl, AppSettings.webDavConnection)
+
+    internal fun headerFor(requestUrl: String, connection: WebDavConnection): String? {
+        if (!connection.credentialAvailable) return null
+        if (!WebDavConfig.isConfigured(connection.url) || !WebDavConfig.canSendCredentials(requestUrl)) return null
         if (!CredentialPolicy.sameOrigin(requestUrl, connection.url)) return null
         return WebDavConfig.basicAuthHeader(connection.username, connection.password)
+    }
+
+    /** A locked Keychain is not permission to try an anonymous or empty-password request. */
+    internal fun passwordFor(connection: WebDavConnection, url: String, username: String, password: String?): String {
+        if (!connection.credentialAvailable && password == null &&
+            WebDavCredentialScope.mayReuse(connection.url, connection.username, url, username)
+        ) {
+            throw WebDavException("Couldn’t update the saved WebDAV credentials. Unlock the device and try again.")
+        }
+        return WebDavCredentialScope.resolve(connection.url, connection.username, connection.password, url, username, password)
     }
 
     /** Whether a request to [requestUrl] would be given the credential. */

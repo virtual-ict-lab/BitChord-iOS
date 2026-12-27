@@ -37,7 +37,8 @@ internal object ProviderLyrics {
     private fun plain(content: String): List<LyricLineDto> {
         // A refusal that arrived as prose. Reading it as lyrics would put
         // "lyrics not found" on screen in time with the music.
-        if (content.contains(REFUSAL)) return emptyList()
+        // A timed document rejected by the parser must not surface as raw LRC.
+        if (content.contains(REFUSAL) || LrcLib.hasLineStamp(content)) return emptyList()
         return content.lineSequence()
             .map { it.trim() }
             .filter { it.isNotEmpty() }
@@ -75,7 +76,7 @@ internal object ProviderLyrics {
             val text = element.content.trim()
             // A string that is itself JSON: the second envelope.
             val nested = runCatching { lyricsJson.parseToJsonElement(text) }.getOrNull()
-            if (nested != null && nested !is JsonPrimitive) extract(nested) else text
+            if (nested != null && nested !is JsonPrimitive) extract(nested) else text.takeIf { it.isNotEmpty() }
         } else {
             null
         }
@@ -127,8 +128,8 @@ internal object ProviderLyrics {
      * wants.
      */
     private val CONTENT_KEYS = listOf(
-        "ttml", "ttmlContent", "lyrics", "lrc", "content", "text",
-        "plainLyrics", "syncedLyrics", "line", "lines", "lyric",
+        "ttml", "ttmlContent", "syncedLyrics", "lrc", "lyrics", "content", "text",
+        "plainLyrics", "line", "lines", "lyric",
         "data", "result", "response",
     )
 }

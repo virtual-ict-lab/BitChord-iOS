@@ -21,7 +21,7 @@ pub fn read_track_metadata_summary(path: &str) -> Option<TrackMetadata> {
 }
 
 fn read_track_metadata_impl(path: &str, include_artwork: bool) -> Option<TrackMetadata> {
-    let tagged = Probe::open(path)
+    let mut tagged = Probe::open(path)
         .ok()?
         .options(ParseOptions::new().read_cover_art(include_artwork))
         .read()
@@ -34,28 +34,53 @@ fn read_track_metadata_impl(path: &str, include_artwork: bool) -> Option<TrackMe
         tag.and_then(f).map(|s| s.into_owned()).unwrap_or_default()
     };
 
-    let artwork = tag
-        .filter(|_| include_artwork)
-        .map(|t| {
-            t.pictures()
-                .first()
-                .map(|picture| picture.data().to_vec())
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
-
     // "3" and "3/12" both mean the third track; a non-numeric or absent tag
     // is the same as none.
     let track_number = parse_track_number(tag.and_then(|t| t.get_string(ItemKey::TrackNumber)));
 
-    Some(TrackMetadata {
+    let mut result = TrackMetadata {
         title: text(Tag::title),
         artist: text(Tag::artist),
         album: text(Tag::album),
         duration_seconds: duration,
-        artwork,
+        artwork: Vec::new(),
         track_number,
-    })
+    };
+    if include_artwork {
+        let source = tag.map(Tag::tag_type);
+        result.artwork = source
+            .and_then(|kind| tagged.tag_mut(kind))
+            .and_then(take_cover)
+            .unwrap_or_default();
+    }
+    Some(result)
+}
+
+fn take_cover(tag: &mut Tag) -> Option<Vec<u8>> {
+    // A back cover or a file icon can precede the front cover. Move the
+    // selected artwork out of Lofty instead of cloning the full-resolution data.
+    let index = tag
+        .pictures()
+        .iter()
+        .position(|picture| {
+            picture.pic_type() == PictureType::CoverFront && !picture.data().is_empty()
+        })
+        .or_else(|| {
+            tag.pictures()
+                .iter()
+                .position(|picture| !picture.data().is_empty())
+        })?;
+    Some(tag.remove_picture(index).into_data())
+}
+
+fn cover_mime(artwork: &[u8]) -> Option<MimeType> {
+    if artwork.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some(MimeType::Jpeg)
+    } else if artwork.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(MimeType::Png)
+    } else {
+        None
+    }
 }
 
 fn parse_track_number(value: Option<&str>) -> u32 {
@@ -75,8 +100,8 @@ pub fn write_track_tags(
 ) -> bool {
     let mut tagged = match Probe::open(path).and_then(|p| p.read()) {
         Ok(t) => t,
-        Err(e) => {
-            log::warn!("tag write: open {path}: {e}");
+        Err(_) => {
+            log::warn!("tag write: could not read audio file");
             return false;
         }
     };
@@ -95,12 +120,9 @@ pub fn write_track_tags(
     if !album.is_empty() {
         tag.set_album(album.to_string());
     }
-    if !artwork.is_empty() {
-        let mime = if artwork.len() >= 3 && artwork[0] == 0xFF && artwork[1] == 0xD8 {
-            MimeType::Jpeg
-        } else {
-            MimeType::Png
-        };
+    // Downloads normalize images to JPEG or PNG. Other data must not
+    // replace an existing cover with an invalid image labeled as PNG.
+    if let Some(mime) = cover_mime(artwork) {
         let picture = Picture::unchecked(artwork.to_vec())
             .pic_type(PictureType::CoverFront)
             .mime_type(mime)
@@ -110,8 +132,8 @@ pub fn write_track_tags(
     }
     match tagged.save_to_path(path, WriteOptions::default()) {
         Ok(()) => true,
-        Err(e) => {
-            log::warn!("tag write: save {path}: {e}");
+        Err(_) => {
+            log::warn!("tag write: could not save audio file");
             false
         }
     }
@@ -176,16 +198,22 @@ pub fn read_replay_gain(path: &str) -> ReplayGain {
 }
 impl ReplayGain {
     pub fn gain_db(&self, mode: crate::LoudnessMode) -> Option<f64> {
+        // Zero or negative peak tags do not describe a usable amplitude.
+        // Filter before selecting the fallback, otherwise a zero album peak
+        // hides a valid track peak and defeats the clipping limit.
+        let valid_peak = |p: &f64| p.is_finite() && *p > 0.0;
+        let track_peak = self.track_peak.filter(valid_peak);
+        let album_peak = self.album_peak.filter(valid_peak);
         let (db, peak) = match mode {
             crate::LoudnessMode::Off => return None,
-            crate::LoudnessMode::Track => (self.track_db, self.track_peak),
-            crate::LoudnessMode::Album => (
-                self.album_db.or(self.track_db),
-                self.album_peak.or(self.track_peak),
-            ),
+            crate::LoudnessMode::Track => (self.track_db, track_peak),
+            crate::LoudnessMode::Album => match self.album_db.filter(|db| db.is_finite()) {
+                Some(db) => (Some(db), album_peak.or(track_peak)),
+                None => (self.track_db, track_peak.or(album_peak)),
+            },
         };
-        let mut db = db?.clamp(-15.0, 15.0);
-        if let Some(peak) = peak.filter(|p| *p > 0.0) {
+        let mut db = db.filter(|db| db.is_finite())?.clamp(-15.0, 15.0);
+        if let Some(peak) = peak {
             db = db.min(-0.5 - 20.0 * peak.log10());
         }
         Some(db)
@@ -195,6 +223,20 @@ impl ReplayGain {
 #[cfg(test)]
 mod track_number_tests {
     use super::*;
+
+    #[test]
+    fn front_cover_wins_over_an_earlier_back_cover() {
+        let mut tag = Tag::new(lofty::tag::TagType::Id3v2);
+        for (ty, data) in [
+            (PictureType::CoverBack, vec![1]),
+            (PictureType::CoverFront, vec![2]),
+        ] {
+            tag.push_picture(Picture::unchecked(data).pic_type(ty).build());
+        }
+        assert_eq!(take_cover(&mut tag), Some(vec![2]));
+        assert_eq!(take_cover(&mut tag), Some(vec![1]));
+        assert_eq!(take_cover(&mut tag), None);
+    }
 
     #[test]
     fn summary_preserves_metadata_without_returning_cover_bytes() {
@@ -220,6 +262,16 @@ mod track_number_tests {
         assert_eq!(summary.album, full.album);
         assert_eq!(summary.duration_seconds, full.duration_seconds);
         assert_eq!(summary.track_number, full.track_number);
+        assert!(write_track_tags(
+            path.to_str().unwrap(),
+            "Updated",
+            "Artist",
+            "Album",
+            b"bad image"
+        ));
+        let updated = read_track_metadata(path.to_str().unwrap()).unwrap();
+        assert_eq!(updated.title, "Updated");
+        assert_eq!(updated.artwork, cover);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -285,6 +337,11 @@ mod loudness_tests {
         let track = tags.gain_db(LoudnessMode::Track).unwrap();
         assert!((track - 5.520599913).abs() < 1e-6);
         assert_eq!(tags.gain_db(LoudnessMode::Album), Some(track));
+        let missing_album_gain = ReplayGain {
+            album_peak: Some(0.1),
+            ..tags.clone()
+        };
+        assert_eq!(missing_album_gain.gain_db(LoudnessMode::Album), Some(track));
         let album = ReplayGain {
             album_db: Some(-3.0),
             album_peak: Some(1.0),
@@ -292,6 +349,26 @@ mod loudness_tests {
         };
         assert_eq!(album.gain_db(LoudnessMode::Album), Some(-3.0));
     }
+    #[test]
+    fn unusable_peak_tags_do_not_mask_a_valid_fallback() {
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let tags = ReplayGain {
+                album_db: Some(6.0),
+                album_peak: Some(invalid),
+                track_peak: Some(1.0),
+                ..Default::default()
+            };
+            assert_eq!(tags.gain_db(LoudnessMode::Album), Some(-0.5));
+            let fallback = ReplayGain {
+                track_db: Some(6.0),
+                track_peak: Some(invalid),
+                album_peak: Some(1.0),
+                ..Default::default()
+            };
+            assert_eq!(fallback.gain_db(LoudnessMode::Album), Some(-0.5));
+        }
+    }
+
     #[test]
     fn measured_lufs_and_relative_loudness_have_distinct_gain_semantics() {
         let measurement = LoudnessMeasurement {

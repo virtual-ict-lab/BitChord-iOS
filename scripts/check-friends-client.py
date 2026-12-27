@@ -13,7 +13,10 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 with tempfile.TemporaryDirectory(prefix="bitchord-friends-client-") as tmp:
     work = Path(tmp)
-    app = module.Store(str(work / "social.sqlite"))
+    # Keep the test service clock fixed. This gives the client exactly one
+    # second of visibility per read, even across a wall-clock second boundary.
+    module.PRESENCE_TTL = module.INVITE_TTL = 1
+    app = module.Store(str(work / "social.sqlite"), clock=lambda: 1_900_000_000)
     server = module.Server(("127.0.0.1", 0), app)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

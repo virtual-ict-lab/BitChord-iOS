@@ -31,45 +31,50 @@ actor ArtistFacts {
         }
     }
 
-    nonisolated static var genresEnabled: Bool {
-        PlatformSettings.shared.getBoolean(key: "replay_genres", default: true)
-            && !PlatformSettings.shared.getString(key: "lastfm_api_key", default: "").isEmpty
+    private nonisolated static var genreAPIKey: String? {
+        guard PlatformSettings.shared.getBoolean(key: "replay_genres", default: true),
+              let key = PlatformSettings.shared.getSecret(key: "lastfm_api_key"), !key.isEmpty else { return nil }
+        return key
     }
+
+    nonisolated static var genresEnabled: Bool { genreAPIKey != nil }
 
     func genresFor(_ artist: String) -> [String] {
         known[Self.key(artist)] ?? []
     }
 
     func warmup(artists: [String]) async {
-        guard Self.genresEnabled else { return }
+        guard !Task.isCancelled, Self.genresEnabled else { return }
         let unique = Array(Set(artists.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }))
         for name in unique.prefix(40) {
             let k = Self.key(name)
             if let at = fetchedAt[k], Date().timeIntervalSince(at) < Self.retry { continue }
             if known[k]?.isEmpty == false { continue }
-            await fetch(name)
+            // The preference can change during a multi-artist lookup. A
+            // cancelled sleep must not send the remaining requests in a burst.
+            guard !Task.isCancelled, let apiKey = Self.genreAPIKey else { break }
+            await fetch(name, apiKey: apiKey)
+            guard !Task.isCancelled else { break }
             try? await Task.sleep(nanoseconds: 1_500_000_000)
         }
         persist()
     }
 
-    private func fetch(_ name: String) async {
-        let apiKey = PlatformSettings.shared.getString(key: "lastfm_api_key", default: "")
-        guard !apiKey.isEmpty,
-              var comps = URLComponents(string: "https://ws.audioscrobbler.com/2.0/") else { return }
+    private func fetch(_ name: String, apiKey: String) async {
+        guard var comps = URLComponents(string: "https://ws.audioscrobbler.com/2.0/") else { return }
         comps.queryItems = [
             URLQueryItem(name: "method", value: "artist.getTopTags"),
             URLQueryItem(name: "artist", value: name),
             URLQueryItem(name: "api_key", value: apiKey),
             URLQueryItem(name: "format", value: "json"),
         ]
+        // Transient failures are not a negative genre result. In particular,
+        // closing Replay offline must not suppress a lookup for two weeks.
         guard let url = comps.url,
-              let (data, _) = try? await URLSession.shared.data(from: url),
+              let data = try? await GuardedHTTP.shared.data(for: URLRequest(url: url, timeoutInterval: 15)),
+              !Task.isCancelled, Self.genreAPIKey == apiKey,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let toptags = obj["toptags"] as? [String: Any] else {
-            fetchedAt[Self.key(name)] = Date()
-            return
-        }
+              let toptags = obj["toptags"] as? [String: Any] else { return }
         let rawTags: [[String: Any]]
         if let arr = toptags["tag"] as? [[String: Any]] {
             rawTags = arr

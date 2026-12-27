@@ -10,7 +10,7 @@ actor StreamFileCache {
     static let shared = StreamFileCache()
 
     private let directory: URL?
-    private var verifiedFiles: [String: (bytes: Int64, modified: Date, hash: String)] = [:]
+    private var verifiedFiles: [String: (stamp: DiskCache.FileStamp, hash: String)] = [:]
     private var aliases: [String: [URL]]?
     private var verifiedSources: [String: (hash: String, mediaID: String)] = [:]
     private var rememberedEntries: [String: QueueEntry] = [:]
@@ -42,10 +42,19 @@ actor StreamFileCache {
     nonisolated static var qualityIdentity: String {
         let wifi = PlatformSettings.shared.getString(key: "audio_quality_wifi", default: "LOSSLESS")
         let cellular = PlatformSettings.shared.getString(key: "audio_quality_cellular", default: "MEDIUM")
-        let musicOnly = PlatformSettings.shared.getBoolean(key: "prefer_music_only", default: false)
+        let musicOnly = PlatformSettings.shared.getBoolean(key: "convert_video_to_audio", default: true)
+            && PlatformSettings.shared.getBoolean(key: "prefer_music_only", default: false)
         return "\(wifi)|\(cellular)|\(musicOnly)"
     }
     private func manifestURL(_ path: String) -> URL { URL(fileURLWithPath: path).appendingPathExtension("json") }
+    private static func readManifest(_ url: URL) -> Manifest? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let bytes = attributes[.size] as? NSNumber, bytes.int64Value > 0, bytes.int64Value <= 8 * 1024 * 1024,
+              let data = try? Data(contentsOf: url), let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
+              manifest.version == 1 else { return nil }
+        return manifest
+    }
     private func hashFile(_ path: String) -> String? {
         guard let file = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? file.close() }
@@ -64,14 +73,11 @@ actor StreamFileCache {
         guard manifest.version == 1, manifest.complete, manifest.bytes > 0,
               !FileManager.default.fileExists(atPath: path + ".failed"),
               !FileManager.default.fileExists(atPath: path + ".playback-cancelled"),
-              let attributes = try? FileManager.default.attributesOfItem(atPath: path),
-              let bytes = attributes[.size] as? NSNumber, bytes.int64Value == manifest.bytes,
-              let modified = attributes[.modificationDate] as? Date else { return false }
-        if let known = verifiedFiles[path], known.bytes == manifest.bytes,
-           known.modified == modified, known.hash == manifest.sha256 { return true }
+              let stamp = DiskCache.FileStamp(path), stamp.bytes == manifest.bytes else { return false }
+        if let known = verifiedFiles[path], known.stamp == stamp, known.hash == manifest.sha256 { return true }
         guard hashFile(path) == manifest.sha256 else { verifiedFiles[path] = nil; return false }
         if verifiedFiles.count >= 256 { verifiedFiles.removeAll(keepingCapacity: true) }
-        verifiedFiles[path] = (manifest.bytes, modified, manifest.sha256)
+        verifiedFiles[path] = (stamp, manifest.sha256)
         return true
     }
 
@@ -86,8 +92,8 @@ actor StreamFileCache {
         if aliases == nil {
             aliases = [:]
             let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-            for file in files where file.pathExtension == "json" {
-                if let data = try? Data(contentsOf: file), let manifest = try? JSONDecoder().decode(Manifest.self, from: data), manifest.recordingVerified == true, let id = manifest.playbackMediaId {
+            for file in files where file.pathExtension == "json" && Self.extensions.contains(file.deletingPathExtension().pathExtension) {
+                if let manifest = Self.readManifest(file), manifest.recordingVerified == true, let id = manifest.playbackMediaId {
                     aliases?[id, default: []].append(file.deletingPathExtension())
                 }
             }
@@ -103,18 +109,17 @@ actor StreamFileCache {
            !FileManager.default.fileExists(atPath: active.path + ".playback-cancelled"),
            !requireLossless, active.kbps <= maxKbps,
            !onlyOriginal || active.youtubeVideoId == videoId { return active.path }
-        let candidates = (onlyOriginal ? [] : aliasedFiles(for: videoId)) + Self.extensions.map { cachedURL(for: videoId, ext: $0) }
+        let candidates = (onlyOriginal ? [] : aliasedFiles(for: videoId)) + cachedURLs(for: videoId)
         for dest in candidates {
         guard !FileManager.default.fileExists(atPath: dest.path + ".failed"),
               !FileManager.default.fileExists(atPath: dest.path + ".playback-cancelled"),
-              let data = try? Data(contentsOf: manifestURL(dest.path)),
-              let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
-              manifest.version == 1, manifest.complete, manifest.codec != "unknown",
+              let manifest = Self.readManifest(manifestURL(dest.path)),
+              manifest.complete, manifest.codec != "unknown",
               manifest.recordingIdentity == videoId || (manifest.playbackMediaId == videoId && manifest.recordingVerified == true),
               !onlyOriginal || manifest.youtubeVideoId == videoId,
               (manifest.quality == Self.qualityIdentity || (allowQualityFallback && Self.compatiblePlaybackIdentity(manifest.quality, Self.qualityIdentity))),
               manifest.kbps <= maxKbps,
-              !requireLossless || ["FLAC", "ALAC", "PCM"].contains(manifest.codec),
+              !requireLossless || ["FLAC", "ALAC", "PCM", "WAV", "AIFF"].contains(manifest.codec.uppercased()),
               verified(dest.path, manifest: manifest) else { continue }
         // A legacy entry needs a fresh resolution: its quality and completion
         // cannot be established from a file extension. Keep its bytes for any
@@ -129,17 +134,40 @@ actor StreamFileCache {
     /// Downloads can adopt verified completed YouTube bytes, independent of
     /// streaming network ceilings. Substitute renditions need their own identity.
     func completedDownloadPath(videoId: String, requireLossless: Bool, minimumKbps: Int, maximumKbps: Int = Int.max) -> String? {
-        for ext in Self.extensions {
-            let dest = cachedURL(for: videoId, ext: ext)
-            guard let data = try? Data(contentsOf: manifestURL(dest.path)),
-                  let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
+        completedDownload(videoId: videoId, requireLossless: requireLossless, minimumKbps: minimumKbps, maximumKbps: maximumKbps)?.path
+    }
+
+    struct CompletedDownload: Sendable {
+        let path: String
+        let codec: String
+        let kbps: Int
+        fileprivate let stamp: DiskCache.FileStamp
+    }
+
+    func completedDownload(videoId: String, requireLossless: Bool, minimumKbps: Int, maximumKbps: Int = Int.max) -> CompletedDownload? {
+        for dest in cachedURLs(for: videoId) {
+            guard let manifest = Self.readManifest(manifestURL(dest.path)),
                   manifest.complete, manifest.recordingIdentity == videoId,
                   manifest.youtubeVideoId == videoId, manifest.kbps >= minimumKbps, manifest.kbps <= maximumKbps,
-                  !requireLossless || ["FLAC", "ALAC", "PCM"].contains(manifest.codec.uppercased()),
-                  verified(dest.path, manifest: manifest) else { continue }
-            return dest.path
+                  !requireLossless || ["FLAC", "ALAC", "PCM", "WAV", "AIFF"].contains(manifest.codec.uppercased()),
+                  verified(dest.path, manifest: manifest), let stamp = verifiedFiles[dest.path]?.stamp else { continue }
+            return CompletedDownload(path: dest.path, codec: manifest.codec, kbps: manifest.kbps, stamp: stamp)
         }
         return nil
+    }
+
+    // A job may have waited for another rendition to finish. Copy on the
+    // cache actor and never tag replacement bytes using a prior resolution.
+    func copyCompletedDownload(_ cached: CompletedDownload, to temporary: URL) throws {
+        guard DiskCache.FileStamp(cached.path) == cached.stamp,
+              !FileManager.default.fileExists(atPath: cached.path + ".failed"),
+              !FileManager.default.fileExists(atPath: cached.path + ".playback-cancelled") else { throw CocoaError(.fileReadCorruptFile) }
+        try FileManager.default.copyItem(atPath: cached.path, toPath: temporary.path)
+        guard DiskCache.FileStamp(cached.path) == cached.stamp,
+              DiskCache.FileStamp(temporary.path)?.bytes == cached.stamp.bytes else {
+            DiskCache.removeFile(temporary)
+            throw CocoaError(.fileReadCorruptFile)
+        }
     }
 
     private struct LoudnessCache: Codable {
@@ -148,9 +176,20 @@ actor StreamFileCache {
         var trackLufs: Double
         var truePeakDbtp: Double?
     }
+    // The player also measures files in the user's library. Keep derived data
+    // in the app cache so a similarly named personal file is never overwritten.
+    private var measurementsFolder: URL { folder.appendingPathComponent("measurements", isDirectory: true) }
+    private func measurementURL(_ path: String) -> URL {
+        let source = URL(fileURLWithPath: path, isDirectory: false)
+        if source.deletingLastPathComponent().path == folder.path {
+            return source.appendingPathExtension("loudness.json")
+        }
+        return measurementsFolder.appendingPathComponent(DiskCache.hashName(path)).appendingPathExtension("json")
+    }
     func measuredLoudness(at path: String) -> LoudnessMeasurement? {
-        let url = URL(fileURLWithPath: path).appendingPathExtension("loudness.json")
-        guard let data = try? Data(contentsOf: url), let entry = try? JSONDecoder().decode(LoudnessCache.self, from: data),
+        let url = measurementURL(path)
+        guard DiskCache.isDirectory(url.deletingLastPathComponent()), DiskCache.isRegularFile(url),
+              let data = try? Data(contentsOf: url), let entry = try? JSONDecoder().decode(LoudnessCache.self, from: data),
               entry.measurementVersion == "ebur128-0.1.10-stereo", entry.sourceSHA256 == hashFile(path) else { return nil }
         return LoudnessMeasurement(trackLufs: entry.trackLufs, albumLufs: nil, truePeakDbtp: entry.truePeakDbtp)
     }
@@ -158,12 +197,17 @@ actor StreamFileCache {
         guard let hash = hashFile(path) else { return }
         let entry = LoudnessCache(sourceSHA256: hash, measurementVersion: "ebur128-0.1.10-stereo", trackLufs: measurement.trackLufs, truePeakDbtp: measurement.truePeakDbtp)
         guard let data = try? JSONEncoder().encode(entry) else { return }
-        try? data.write(to: URL(fileURLWithPath: path).appendingPathExtension("loudness.json"), options: .atomic)
+        let url = measurementURL(path), directory = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        guard DiskCache.isDirectory(directory) else { return }
+        try? data.write(to: url, options: .atomic)
+        if directory.path == measurementsFolder.path { DiskCache.trimFolder(directory, limitBytes: 2 * 1024 * 1024) }
     }
 
     func metadata(at path: String) -> Manifest? {
-        if let data = try? Data(contentsOf: manifestURL(path)) {
-            return try? JSONDecoder().decode(Manifest.self, from: data)
+        let file = manifestURL(path)
+        if file.deletingLastPathComponent().path == folder.path, let manifest = Self.readManifest(file) {
+            return manifest
         }
         if let entry = inFlight.first(where: { $0.value.path == path }) {
             return Manifest(codec: "unknown", kbps: entry.value.kbps, quality: entry.value.quality, sourceIdentity: "growing", recordingIdentity: entry.key, complete: false, bytes: 0, sha256: "", youtubeVideoId: entry.value.youtubeVideoId, relativeLoudnessDb: entry.value.loudnessDb, durationSeconds: entry.value.durationSeconds)
@@ -174,7 +218,9 @@ actor StreamFileCache {
     /// The download has its first bytes. Later resolves of the same track must
     /// join this file instead of starting a second fetch at the handoff.
     func noteGrowing(videoId: String, path: String, kbps: Int = 0, quality: String? = nil, relativeLoudnessDb: Double? = nil, youtubeVideoId: String? = nil, durationSeconds: Int? = nil) {
-        guard !FileManager.default.fileExists(atPath: path + ".complete") else { return }
+        guard !FileManager.default.fileExists(atPath: path + ".complete"),
+              !FileManager.default.fileExists(atPath: path + ".failed"),
+              !FileManager.default.fileExists(atPath: path + ".playback-cancelled") else { return }
         inFlight[videoId] = (path, quality ?? Self.qualityIdentity, kbps, relativeLoudnessDb, youtubeVideoId, durationSeconds)
     }
 
@@ -186,19 +232,23 @@ actor StreamFileCache {
 
     func store(_ videoId: String, path: String, sourceIdentity: String = "unknown", codec: String = "unknown", kbps: Int = 0, quality: String? = nil, relativeLoudnessDb: Double? = nil, youtubeVideoId: String? = nil, durationSeconds: Int? = nil) {
         defer { if inFlight[videoId]?.path == path { inFlight.removeValue(forKey: videoId) } }
-        guard !FileManager.default.fileExists(atPath: path + ".failed"),
+        guard DiskCache.isRegularFile(URL(fileURLWithPath: path, isDirectory: false)),
+              !FileManager.default.fileExists(atPath: path + ".failed"),
+              !FileManager.default.fileExists(atPath: path + ".playback-cancelled"),
               !FileManager.default.fileExists(atPath: path + ".grow") || FileManager.default.fileExists(atPath: path + ".complete") else { return }
         let suppliedExtension = URL(fileURLWithPath: path).pathExtension.lowercased()
         let ext = Self.extensions.contains(suppliedExtension) ? suppliedExtension : (AudioDownloadContainer.fileExtension(at: path) ?? suppliedExtension)
-        let dest = cachedURL(for: videoId, ext: ext)
+        guard Self.extensions.contains(ext), DiskCache.isDirectory(folder) else { return }
+        guard let dest = cachedURLs(for: videoId, extensions: [ext]).first else { return }
         let fm = FileManager.default
         if dest.path != path {
             let staged = folder.appendingPathComponent(".incoming-" + UUID().uuidString)
-            defer { try? fm.removeItem(at: staged) }
             do {
+                let lease = try DiskCache.stagingLease(in: folder)
+                defer { DiskCache.removeFile(staged); try? lease.close() }
                 try fm.copyItem(atPath: path, toPath: staged.path)
-                if fm.fileExists(atPath: dest.path) { _ = try fm.replaceItemAt(dest, withItemAt: staged) }
-                else { try fm.moveItem(at: staged, to: dest) }
+                guard !fm.fileExists(atPath: path + ".failed"), !fm.fileExists(atPath: path + ".playback-cancelled") else { return }
+                try DiskCache.publishFile(staged, to: dest)
             } catch { return }
             // Leave `path` in place: the decoder may still be reading that file.
         }
@@ -211,7 +261,7 @@ actor StreamFileCache {
         let entry = rememberedEntries[playbackMediaId ?? videoId]
         let manifest = Manifest(codec: cachedCodec, kbps: kbps, quality: quality ?? Self.qualityIdentity, sourceIdentity: sourceIdentity, recordingIdentity: videoId, complete: true, bytes: bytes.int64Value, sha256: hash, youtubeVideoId: youtubeVideoId, relativeLoudnessDb: relativeLoudnessDb, durationSeconds: durationSeconds, playbackMediaId: playbackMediaId, recordingVerified: recordingVerified, entry: entry)
         guard let data = try? JSONEncoder().encode(manifest), (try? data.write(to: manifestURL(dest.path), options: .atomic)) != nil else { return }
-        inFlight.removeValue(forKey: videoId)
+        verifiedFiles[dest.path] = nil
         if let playbackMediaId { aliases?[playbackMediaId]?.removeAll { $0 == dest } }
         if let playbackMediaId, recordingVerified {
             _ = aliasedFiles(for: playbackMediaId)
@@ -231,7 +281,7 @@ actor StreamFileCache {
             rememberedEntries[expired] = nil
         }
         rememberedEntries[entry.id] = metadata
-        let candidates = aliasedFiles(for: entry.id) + Self.extensions.map { cachedURL(for: entry.id, ext: $0) }
+        let candidates = aliasedFiles(for: entry.id) + cachedURLs(for: entry.id)
         for file in Set(candidates) {
             guard var manifest = self.metadata(at: file.path), manifest.complete,
                   manifest.recordingIdentity == entry.id || (manifest.playbackMediaId == entry.id && manifest.recordingVerified == true),
@@ -264,20 +314,27 @@ actor StreamFileCache {
     }
 
     func markRecordingVerified(mediaID: String, cacheKey: String, sourcePath: String) {
-        guard !FileManager.default.fileExists(atPath: sourcePath + ".failed"), let hash = hashFile(sourcePath) else { return }
+        guard DiskCache.isRegularFile(URL(fileURLWithPath: sourcePath, isDirectory: false)),
+              !FileManager.default.fileExists(atPath: sourcePath + ".failed"),
+              !FileManager.default.fileExists(atPath: sourcePath + ".playback-cancelled"),
+              let hash = hashFile(sourcePath) else { return }
         if verifiedSources.count >= 128 { verifiedSources.removeAll(keepingCapacity: true) }
         verifiedSources[cacheKey] = (hash, mediaID)
-        let cached = cachedURL(for: cacheKey)
-        guard var manifest = metadata(at: cached.path), manifest.sha256 == hash else { return }
-        manifest.recordingVerified = true; manifest.playbackMediaId = mediaID
-        guard let data = try? JSONEncoder().encode(manifest), (try? data.write(to: manifestURL(cached.path), options: .atomic)) != nil else { return }
-        _ = aliasedFiles(for: mediaID)
-        aliases?[mediaID]?.removeAll { $0 == cached }
-        aliases?[mediaID, default: []].insert(cached, at: 0)
+        for cached in cachedURLs(for: cacheKey) {
+            guard var manifest = metadata(at: cached.path), manifest.recordingIdentity == cacheKey,
+                  manifest.sha256 == hash, verified(cached.path, manifest: manifest) else { continue }
+            manifest.recordingVerified = true; manifest.playbackMediaId = mediaID
+            guard let data = try? JSONEncoder().encode(manifest), (try? data.write(to: manifestURL(cached.path), options: .atomic)) != nil else { return }
+            _ = aliasedFiles(for: mediaID)
+            aliases?[mediaID]?.removeAll { $0 == cached }
+            aliases?[mediaID, default: []].insert(cached, at: 0)
+            return
+        }
     }
 
     func storeDuration(_ seconds: Int, at path: String) {
-        guard seconds > 0, var manifest = metadata(at: path) else { return }
+        guard seconds > 0, URL(fileURLWithPath: path, isDirectory: false).deletingLastPathComponent().path == folder.path,
+              var manifest = metadata(at: path), manifest.complete else { return }
         manifest.durationSeconds = seconds
         if let data = try? JSONEncoder().encode(manifest) { try? data.write(to: manifestURL(path), options: .atomic) }
     }
@@ -289,6 +346,9 @@ actor StreamFileCache {
         verifiedFiles.removeAll()
         aliases = nil
         verifiedSources.removeAll()
+        guard DiskCache.isDirectory(folder) else { return }
+        DiskCache.clearFolder(measurementsFolder)
+        DiskCache.reclaimStaging(in: folder)
         DiskCache.clearFolder(folder)
     }
 
@@ -319,16 +379,16 @@ actor StreamFileCache {
             at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]
         )) ?? []
         var out: [CachedEntry] = []
-        for manifestFile in urls where manifestFile.pathExtension == "json" {
-            guard let data = try? Data(contentsOf: manifestFile),
-                  let manifest = try? JSONDecoder().decode(Manifest.self, from: data),
-                  manifest.complete,
+        for manifestFile in urls where manifestFile.pathExtension == "json" && Self.extensions.contains(manifestFile.deletingPathExtension().pathExtension) {
+            guard let manifest = Self.readManifest(manifestFile), manifest.complete, manifest.bytes > 0,
                   (!manifest.recordingIdentity.contains("#") && manifest.playbackMediaId == nil) || manifest.recordingVerified == true else { continue }
             let audio = manifestFile.deletingPathExtension()
-            guard FileManager.default.fileExists(atPath: audio.path) else { continue }
             let values = try? audio.resourceValues(forKeys: Set(keys))
+            guard DiskCache.isRegularFile(audio), Int64(values?.fileSize ?? 0) == manifest.bytes,
+                  !FileManager.default.fileExists(atPath: audio.path + ".failed"),
+                  !FileManager.default.fileExists(atPath: audio.path + ".playback-cancelled") else { continue }
             out.append(CachedEntry(
-                videoId: manifest.playbackMediaId ?? manifest.youtubeVideoId ?? manifest.recordingIdentity,
+                videoId: manifest.playbackMediaId ?? manifest.recordingIdentity,
                 audioPath: audio.path, bytes: Int64(values?.fileSize ?? 0),
                 durationSeconds: manifest.durationSeconds,
                 codec: manifest.codec,
@@ -357,66 +417,67 @@ actor StreamFileCache {
     /// nobody remembers the extension of.
     func forget(videoId: String) {
         let growing = inFlight.removeValue(forKey: videoId)
-        let fm = FileManager.default
-        for file in aliasedFiles(for: videoId) {
+        guard DiskCache.isDirectory(folder) else { return }
+        let candidates = aliasedFiles(for: videoId) + cachedURLs(for: videoId)
+        for file in Set(candidates) {
+            if let manifest = Self.readManifest(manifestURL(file.path)),
+               manifest.recordingIdentity != videoId && manifest.playbackMediaId != videoId { continue }
             artworkTasks.removeValue(forKey: file.path)?.task.cancel()
+            verifiedFiles[file.path] = nil
             OfflineArtworkStore.remove(audioPath: file.path)
-            try? fm.removeItem(at: file); try? fm.removeItem(at: manifestURL(file.path))
+            DiskCache.removeFile(file)
+            DiskCache.removeFile(manifestURL(file.path))
+            DiskCache.removeFile(file.appendingPathExtension("loudness.json"))
         }
         aliases?[videoId] = nil
-        for ext in Self.extensions {
-            let url = folder.appendingPathComponent("\(Self.sanitized(videoId)).\(ext)")
-            if fm.fileExists(atPath: url.path) {
-                artworkTasks.removeValue(forKey: url.path)?.task.cancel()
-                try? fm.removeItem(at: url); try? fm.removeItem(at: manifestURL(url.path))
-                OfflineArtworkStore.remove(audioPath: url.path)
-            }
-        }
         if let growing, growing.path != folder.path {
-            try? fm.removeItem(atPath: growing.path)
+            DiskCache.removeFile(URL(fileURLWithPath: growing.path, isDirectory: false))
         }
     }
 
     func trim(keeping videoId: String? = nil, limitBytes: Int64? = nil) {
+        guard DiskCache.isDirectory(folder) else { return }
         let limit = limitBytes ?? PlatformSettings.shared.getLong(key: "audio_cache_limit_bytes", default: Self.defaultLimit)
         let files = FileManager.default
-        let urls = (try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])) ?? []
+        let contents = (try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey])) ?? []
+        let urls = contents.filter { !$0.lastPathComponent.hasPrefix(".incoming-") }
+        if urls.count != contents.count { DiskCache.reclaimStaging(in: folder, contents: contents) }
         var total = urls.reduce(Int64(0)) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
         let audio = urls.filter { Self.extensions.contains($0.pathExtension) }.sorted {
             ((try? manifestURL($0.path).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
                 < ((try? manifestURL($1.path).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
         }
         for file in audio where total > limit {
-            guard file.deletingPathExtension().lastPathComponent != videoId.map(Self.sanitized),
+            let manifest = metadata(at: file.path)
+            guard videoId == nil || manifest?.recordingIdentity != videoId,
                   !sourceHasPlaybackReaders(source: file.path) else { continue }
-            if let id = metadata(at: file.path)?.playbackMediaId {
+            if let id = manifest?.playbackMediaId {
                 aliases?[id]?.removeAll { $0 == file }
                 if aliases?[id]?.isEmpty == true { aliases?[id] = nil }
             }
             artworkTasks.removeValue(forKey: file.path)?.task.cancel()
             for part in [file, manifestURL(file.path), file.appendingPathExtension("loudness.json"), OfflineArtworkStore.coverURL(audioPath: file.path), file.appendingPathExtension("artwork.json")] {
                 let bytes = Int64((try? part.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-                if (try? files.removeItem(at: part)) != nil { total -= bytes }
+                if DiskCache.isRegularFile(part), (try? files.removeItem(at: part)) != nil { total -= bytes }
             }
             verifiedFiles[file.path] = nil
         }
     }
 
-    private func cachedURL(for videoId: String, ext: String? = nil) -> URL {
-        let safe = Self.sanitized(videoId)
-        if let ext, !ext.isEmpty {
-            return folder.appendingPathComponent("\(safe).\(ext)")
+    // Older caches collapsed ':' and '/' into '_'. Only reuse an old filename
+    // if the manifest names this recording. New names also work on case-folding volumes.
+    private func cachedURLs(for videoId: String, extensions: [String] = StreamFileCache.extensions) -> [URL] {
+        let root = folder, stem = "media-" + DiskCache.hashName(videoId)
+        let legacy = videoId.hasPrefix(".") || videoId.utf8.count > 210 || videoId.utf8.contains(0)
+            ? nil : videoId.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        return extensions.map { ext in
+            let current = root.appendingPathComponent("\(stem).\(ext)", isDirectory: false)
+            guard let legacy, !FileManager.default.fileExists(atPath: current.path) else { return current }
+            let old = root.appendingPathComponent("\(legacy).\(ext)", isDirectory: false)
+            guard FileManager.default.fileExists(atPath: old.path),
+                  Self.readManifest(manifestURL(old.path))?.recordingIdentity == videoId else { return current }
+            return old
         }
-        for e in Self.extensions {
-            let url = folder.appendingPathComponent("\(safe).\(e)")
-            if FileManager.default.fileExists(atPath: url.path) { return url }
-        }
-        return folder.appendingPathComponent("\(safe).m4a")
-    }
-
-    private static func sanitized(_ videoId: String) -> String {
-        videoId.replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: ":", with: "_")
     }
 }
 
@@ -444,7 +505,7 @@ actor CanvasFileCache {
         // the downloaded movie as a local asset.
         guard ["mp4", "m4v", "mov", "webm"].contains(ext) else { return remote }
         let dest = folder.appendingPathComponent("\(DiskCache.hashName(remote.absoluteString)).\(ext)")
-        if FileManager.default.fileExists(atPath: dest.path) {
+        if DiskCache.isRegularFile(dest) {
             DiskCache.touch(dest)
             return dest
         }
@@ -508,10 +569,11 @@ actor CanvasFileCache {
     }
 
     private func download(_ remote: URL, to dest: URL) async -> URL {
-        guard let (data, response) = try? await URLSession.shared.data(for: CanvasMediaRequest.download(remote)),
-              !data.isEmpty else { return remote }
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            PlaybackDebugLog.shared.record("animated artwork download failed HTTP \(http.statusCode) host=\(remote.host ?? "unknown")")
+        guard let (data, response) = try? await VideoRangeDelivery.fetch(CanvasMediaRequest.download(remote), limit: Int(Self.limit)),
+              !Task.isCancelled, !data.isEmpty else { return remote }
+        guard let http = response as? HTTPURLResponse else { return remote }
+        guard VideoRangeDelivery.isCompleteBody(http, count: data.count) else {
+            PlaybackDebugLog.shared.record("animated artwork download failed HTTP \(http.statusCode)")
             return remote
         }
         if let mimeType = response.mimeType?.lowercased(), mimeType.contains("mpegurl") {
@@ -519,21 +581,122 @@ actor CanvasFileCache {
         }
         if let mimeType = response.mimeType?.lowercased(),
            mimeType.contains("text/") || mimeType.contains("json") { return remote }
-        try? data.write(to: dest, options: .atomic)
+        guard DiskCache.isDirectory(folder), (try? data.write(to: dest, options: .atomic)) != nil else { return remote }
         DiskCache.trimFolder(folder, limitBytes: Self.limit)
-        return FileManager.default.fileExists(atPath: dest.path) ? dest : remote
+        return DiskCache.isRegularFile(dest) ? dest : remote
     }
 
     func invalidate(_ remote: URL) {
+        cancelDownload(remote)
         let ext = remote.pathExtension.lowercased()
         let path = folder.appendingPathComponent("\(DiskCache.hashName(remote.absoluteString)).\(ext)")
-        try? FileManager.default.removeItem(at: path)
+        DiskCache.removeFile(path)
     }
 
-    func clear() { DiskCache.clearFolder(folder) }
+    private func cancelDownload(_ remote: URL) {
+        guard let flight = inFlight.removeValue(forKey: remote) else { return }
+        flight.task?.cancel()
+        for waiter in flight.waiters.values { waiter.resume(returning: remote) }
+    }
+
+    func clear() {
+        for remote in Array(inFlight.keys) { cancelDownload(remote) }
+        DiskCache.clearFolder(folder)
+    }
 }
 
 enum DiskCache {
+    // Replacing a file can preserve both its size and modification date. The
+    // inode and change time also invalidate a previous digest after a rewrite.
+    struct FileStamp: Equatable, Sendable {
+        let bytes: Int64
+        private let device: dev_t
+        private let inode: ino_t
+        private let seconds: Int
+        private let nanoseconds: Int
+
+        init?(_ path: String) {
+            var info = stat()
+            guard !path.utf8.contains(0), lstat(path, &info) == 0,
+                  info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { return nil }
+            bytes = Int64(info.st_size)
+            device = info.st_dev
+            inode = info.st_ino
+            #if canImport(Darwin)
+            let changed = info.st_ctimespec
+            #else
+            let changed = info.st_ctim
+            #endif
+            seconds = changed.tv_sec
+            nanoseconds = changed.tv_nsec
+        }
+    }
+
+    // attributesOfItem reports a symbolic link as a link, unlike fileExists.
+    static func isRegularFile(_ url: URL) -> Bool {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeRegular
+    }
+    static func isDirectory(_ url: URL) -> Bool {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeDirectory
+    }
+    static func removeFile(_ url: URL) {
+        if isRegularFile(url) { try? FileManager.default.removeItem(at: url) }
+    }
+    // A stable, empty lock file coordinates all writers in the private folder.
+    // Tagging can replace the staged inode. Closing the lease or terminating
+    // the process releases its lock regardless of which inode holds the audio.
+    static func stagingLease(in folder: URL, cleanup: Bool = false) throws -> FileHandle {
+        guard isDirectory(folder) else { throw CocoaError(.fileWriteUnknown) }
+        let lockFile = folder.appendingPathComponent(".incoming-lease", isDirectory: false)
+        let fd = open(lockFile.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, mode_t(0o600))
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let lease = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              info.st_nlink == 1, info.st_size == 0 else { throw CocoaError(.fileWriteUnknown) }
+        guard flock(fd, cleanup ? LOCK_EX | LOCK_NB : LOCK_SH) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return lease
+    }
+    static func reclaimStaging(in folder: URL, contents: [URL]? = nil, audioExtensions: [String]? = nil,
+                               preserving indexed: Set<String> = []) {
+        guard isDirectory(folder) else { return }
+        let files = contents ?? (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        let candidates = files.filter { file in
+            let name = file.lastPathComponent
+            guard name.hasPrefix(".incoming-"), !indexed.contains(name) else { return false }
+            let stem: String
+            if let audioExtensions {
+                guard audioExtensions.contains(file.pathExtension.lowercased()) else { return false }
+                stem = file.deletingPathExtension().lastPathComponent
+            } else { stem = name }
+            let id = String(stem.dropFirst(".incoming-".count))
+            return UUID(uuidString: id)?.uuidString == id
+        }
+        guard !candidates.isEmpty, let lease = try? stagingLease(in: folder, cleanup: true) else { return }
+        defer { try? lease.close() }
+        let directory = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { return }
+        defer { _ = close(directory) }
+        for file in candidates {
+            let name = file.lastPathComponent
+            var info = stat()
+            guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_nlink == 1 else { continue }
+            _ = unlinkat(directory, name, 0)
+        }
+    }
+    /// Both paths are created in the same directory. A single rename keeps
+    /// readers on their original inode and leaves the old file intact on error.
+    static func publishFile(_ staged: URL, to destination: URL) throws {
+        guard isRegularFile(staged), !destination.path.utf8.contains(0),
+              staged.deletingLastPathComponent().path == destination.deletingLastPathComponent().path
+        else { throw CocoaError(.fileWriteInvalidFileName) }
+        guard rename(staged.path, destination.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
     static func allowLockedPlayback(_ url: URL) {
         #if os(iOS)
         try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
@@ -543,7 +706,7 @@ enum DiskCache {
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("BitChord/\(name)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if name == "audio" { allowLockedPlayback(dir) }
+        if name == "audio", isDirectory(dir) { allowLockedPlayback(dir) }
         return dir
     }
 
@@ -584,7 +747,8 @@ enum DiskCache {
     }
 
     static func clearFolder(_ folder: URL) {
+        guard isDirectory(folder) else { return }
         let urls = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-        for url in urls { try? FileManager.default.removeItem(at: url) }
+        for url in urls where !url.lastPathComponent.hasPrefix(".incoming-") { removeFile(url) }
     }
 }

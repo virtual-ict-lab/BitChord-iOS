@@ -6,7 +6,6 @@ import Foundation
     var pendingMatch: CheckedContinuation<SpotifyMatchResult, Never>?
     struct Account { var signedIn = true }
     var auth = Account()
-    var hasCookie = true
     func fetchPlaylists() async -> [SpotifyPlaylistsPayload.Item]? {
         await withCheckedContinuation { pendingList = $0 }
     }

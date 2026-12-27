@@ -10,6 +10,16 @@ import CoreGraphics
 
 enum DiskCache {
     static func cachesSubfolder(_ name: String) -> URL { FileManager.default.temporaryDirectory.appendingPathComponent(name) }
+    static func isDirectory(_ url: URL) -> Bool {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeDirectory
+    }
+    static func isRegularFile(_ url: URL) -> Bool {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeRegular
+    }
+    static func removeFile(_ url: URL) {
+        guard (try? FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeRegular else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
     static func touch(_ url: URL) {}
     static func allowLockedPlayback(_ url: URL) {}
     static func trimFolder(_ directory: URL, limitBytes: Int64) {}
@@ -197,5 +207,43 @@ private actor CDN {
         _ = await requests.data(url: onlyOriginal, headers: [:], minimumPixels: 1200)
         check(await cdn.urls.filter { $0.contains("/no-full-size=") }.count == 2,
               "the preview fallback is reused without an immediate retry")
+        try await checkArtworkPaths(root: root, audio: audio, store: store, original: original)
+    }
+
+    static func checkArtworkPaths(root: URL, audio: URL, store: OfflineArtworkStore, original: String) async throws {
+        let files = FileManager.default
+        let unrelated = root.appendingPathComponent("other")
+        let alias = root.appendingPathComponent("linked-images")
+        try files.createDirectory(at: unrelated, withIntermediateDirectories: true)
+        try files.createSymbolicLink(at: alias, withDestinationURL: unrelated)
+        let document = unrelated.appendingPathComponent("cover-personal")
+        try Data("unrelated".utf8).write(to: document)
+        let linked = OfflineArtworkStore(audioDirectories: [], imageDirectory: alias)
+        _ = await linked.cache(data: image(88), url: original, headers: [:])
+        let contents = try files.contentsOfDirectory(atPath: unrelated.path)
+        await linked.clearTransientImages()
+        precondition(contents == ["cover-personal"] && files.fileExists(atPath: document.path))
+        print("PASS clearing and storing artwork leave a linked cache directory untouched")
+
+        let song = unrelated.appendingPathComponent("song.wav")
+        let songLink = audio.appendingPathComponent("song-link.wav")
+        try Data("audio".utf8).write(to: song)
+        try files.createSymbolicLink(at: songLink, withDestinationURL: song)
+        for path in [songLink.path, alias.appendingPathComponent("song.wav").path] {
+            let saved = await store.retain(data: image(88), url: original, headers: [:], audioPath: path)
+            precondition(saved == nil && !files.fileExists(atPath: OfflineArtworkStore.coverURL(audioPath: path).path))
+        }
+        print("PASS a link cannot acquire new cover sidecars for unrelated audio")
+
+        let owner = audio.appendingPathComponent("blocked.wav")
+        try Data("owned".utf8).write(to: owner)
+        let cover = OfflineArtworkStore.coverURL(audioPath: owner.path)
+        let previous = Data("previous".utf8)
+        try previous.write(to: cover)
+        try files.createDirectory(at: owner.appendingPathExtension("artwork.json"), withIntermediateDirectories: false)
+        let saved = await store.retain(data: image(88), url: original, headers: [:], audioPath: owner.path)
+        let preserved = try Data(contentsOf: cover)
+        precondition(saved == nil && preserved == previous)
+        print("PASS an unusable metadata path preserves the previous cover")
     }
 }

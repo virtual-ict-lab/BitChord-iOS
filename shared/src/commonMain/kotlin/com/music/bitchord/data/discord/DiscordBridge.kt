@@ -6,6 +6,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
@@ -21,7 +24,19 @@ import kotlin.time.ExperimentalTime
  */
 @OptIn(ExperimentalTime::class)
 object DiscordBridge {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // Process-local only. Neither preferences nor backups can grant access.
+    private val session = MutableStateFlow<CoroutineScope?>(null)
+
+    fun isAllowed(): Boolean = session.value != null
+
+    fun beginSession() {
+        val next = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        session.getAndUpdate { next }?.cancel()
+    }
+
+    fun endSession() {
+        session.getAndUpdate { null }?.cancel()
+    }
     private val json = Json { ignoreUnknownKeys = true }
     /** Same application id as upstream so Discord keeps buttons and artwork on the card. */
     private const val APPLICATION_ID = "1411019391843172514"
@@ -30,8 +45,14 @@ object DiscordBridge {
         fun onResult(ok: Boolean, username: String?)
     }
 
+    internal fun validatedUsername(body: String): String? = runCatching {
+        (json.parseToJsonElement(body).jsonObject["username"] as? JsonPrimitive)
+            ?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+    }.getOrNull()
+
     fun validateToken(token: String, callback: TokenCallback) {
-        scope.launch {
+        val current = session.value ?: return callback.onResult(false, null)
+        current.launch {
             val user = runCatching {
                 Http.getText(
                     "https://discord.com/api/v9/users/@me",
@@ -41,15 +62,9 @@ object DiscordBridge {
                     ),
                 )
             }.getOrNull()
-            val name = user?.let {
-                runCatching {
-                    json.parseToJsonElement(it).jsonObject["username"]?.jsonPrimitive?.content
-                }.getOrNull()
-            }
-            if (name != null) {
-                AppSettings.setDiscordToken(token)
-                AppSettings.setDiscordUsername(name)
-            }
+            // Only the still-visible consenting screen may commit the result.
+            if (session.value !== current) return@launch
+            val name = user?.let(::validatedUsername)
             callback.onResult(name != null, name)
         }
     }
@@ -59,7 +74,8 @@ object DiscordBridge {
     }
 
     fun resolveArtwork(token: String, url: String, callback: ArtworkCallback) {
-        scope.launch {
+        val current = session.value ?: return callback.onResult(null, 0.0)
+        current.launch {
             val result = runCatching {
                 require(isPublicArtwork(url))
                 val response = Http.postBytes(
@@ -69,7 +85,7 @@ object DiscordBridge {
                 )
                 artworkResult(response.status, response.body?.decodeToString().orEmpty(), response.retryAfter)
             }.getOrDefault(null to 0.0)
-            callback.onResult(result.first, result.second)
+            if (session.value === current) callback.onResult(result.first, result.second)
         }
     }
 
@@ -101,10 +117,10 @@ object DiscordBridge {
         val swap = AppSettings.discordSwapTitle.value
         val detailsRaw = if (swap) artist else title
         val stateRaw = if (swap) title else artist
-        val now = Clock.System.now().toEpochMilliseconds()
-        val speedSafe = if (speed <= 0.01f) 1f else speed
-        val start = now - (positionMs / speedSafe).toLong()
-        val end = if (durationMs > 0) start + (durationMs / speedSafe).toLong() else start + 1
+        val now = Clock.System.now().toEpochMilliseconds().coerceIn(0, Long.MAX_VALUE - 1)
+        val speedSafe = speed.takeIf { it.isFinite() && it > 0.01f } ?: 1f
+        val start = now - (positionMs / speedSafe.toDouble()).toLong().coerceIn(0L, now)
+        val end = start + (durationMs / speedSafe.toDouble()).toLong().coerceIn(1L, Long.MAX_VALUE - start)
         val details = if (speedSafe != 1f) "$detailsRaw [${speedSafe}x]" else detailsRaw
         val activityName = AppSettings.discordActivityName.value.ifBlank { "BitChord" }
         val activityType = when (AppSettings.discordActivityType.value.lowercase()) {
@@ -154,19 +170,24 @@ object DiscordBridge {
             val seconds = listOfNotNull(bodySeconds, retryAfter?.toDoubleOrNull())
                 .filter { it.isFinite() && it >= 0 }.maxOrNull() ?: 60.0
             // Positive marks a rate limit to Swift, even for an immediate retry.
-            return null to seconds.coerceAtLeast(0.001)
+            return null to seconds.coerceIn(0.001, 86_400.0)
         }
         if (status !in 200..299) return null to 0.0
         val path = runCatching {
             Json.parseToJsonElement(body).jsonArray.single().jsonObject["external_asset_path"]
                 ?.jsonPrimitive?.content?.removePrefix("/")
         }.getOrNull()
-        return path?.takeIf { it.length <= 4096 && externalPath.matches(it) }?.let { "mp:$it" } to 0.0
+        return path?.takeIf {
+            it.length <= 4096 && externalPath.matches(it) &&
+                isPublicArtwork("https://" + it.substringAfter("/https/"))
+        }?.let { "mp:$it" } to 0.0
     }
 
     private val externalPath = Regex("""external/[A-Za-z0-9_-]+/https/[^\s"<>\\]+""")
+    // Only share public catalogue paths. A saved thumbnail may have a signed
+    // query, a fragment or an encoded delimiter. Fall back to a plain cover.
     private val publicArtworkUrl = Regex(
-        """https://(?:[a-z0-9-]+\.)*(?:googleusercontent\.com|ggpht\.com|ytimg\.com)/[^\s"<>]+""",
+        """https://(?:i[0-9]*\.ytimg\.com|(?:lh|yt)[0-9]+\.(?:googleusercontent\.com|ggpht\.com))/[A-Za-z0-9_/.=+~,:-]+""",
         RegexOption.IGNORE_CASE,
     )
 

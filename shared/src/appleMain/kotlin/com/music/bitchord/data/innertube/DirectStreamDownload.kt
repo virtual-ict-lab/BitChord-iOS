@@ -8,7 +8,7 @@ import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.HttpHeaders
 import io.ktor.utils.io.readAvailable
-import io.ktor.utils.io.readRemaining
+import com.music.bitchord.data.http.readBoundedPrefix
 import kotlinx.io.readByteArray
 import kotlinx.cinterop.*
 import kotlinx.coroutines.*
@@ -20,6 +20,8 @@ import platform.posix.*
  */
 @OptIn(ExperimentalForeignApi::class)
 internal object DirectStreamDownload {
+    private const val HEAD_BYTES = 4096
+
     fun create(scope: CoroutineScope, url: String, headers: Map<String, String>,
                ready: StreamDownloadBridge.DownloadCallback, done: StreamDownloadBridge.DownloadCallback): Job =
         scope.launch(start = CoroutineStart.LAZY) {
@@ -34,7 +36,7 @@ internal object DirectStreamDownload {
                 while (true) {
                     StreamDownloadBridge.awaitConnectivity()
                     try {
-                        Http.client.prepareGet(url) {
+                        val complete = Http.client.prepareGet(url) {
                             headers.forEach { (key, value) -> header(key, value) }
                             if (offset > 0) {
                                 check(validator != null) { "Source cannot safely resume without a validator" }
@@ -45,29 +47,42 @@ internal object DirectStreamDownload {
                         }.execute { response ->
                             val code = response.status.value
                             if (code !in 200..299) throw HttpStatusException(code)
-                            val length = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+                            val length = response.headers[HttpHeaders.ContentLength]?.let {
+                                it.trim().toLongOrNull()?.takeIf { size -> size in 1..MAX_DIRECT_AUDIO_BYTES }
+                                    ?: error("Invalid audio content length")
+                            }
+                            val responseEnd: Long?
                             if (offset > 0) {
-                                val range = response.headers[HttpHeaders.ContentRange]
-                                    ?.let { Regex("bytes (\\d+)-(\\d+)/(\\d+)").matchEntire(it) }
-                                check(code == 206 && range != null && range.groupValues[1].toLong() == offset &&
-                                    (total == null || range.groupValues[3].toLong() == total)) { "Source changed or ignored the resume range" }
+                                check(code == 206) { "Source ignored the resume range" }
+                                val range = mediaContentRange(response.headers[HttpHeaders.ContentRange], offset, total,
+                                    length, MAX_DIRECT_AUDIO_BYTES)
                                 val currentValidator = response.headers[HttpHeaders.ETag]?.takeUnless { it.startsWith("W/") }
                                     ?: response.headers[HttpHeaders.LastModified]
                                 check(currentValidator == validator) { "Source changed while resuming" }
+                                total = range.total
+                                responseEnd = range.end + 1
                             } else {
                                 check(code == 200) { "Source did not return a complete recording" }
                                 total = length
+                                responseEnd = length
                                 validator = response.headers[HttpHeaders.ETag]?.takeUnless { it.startsWith("W/") }
                                     ?: response.headers[HttpHeaders.LastModified]
                             }
-                            check(total == null || total!! <= 1024L * 1024 * 1024) { "Audio exceeds the cache size limit" }
                             val channel = response.bodyAsChannel()
-                            val head = channel.readRemaining(4096).readByteArray()
+                            val head = channel.readBoundedPrefix(HEAD_BYTES.toLong()).readByteArray()
+                            val firstExtension = if (path == null) containerExtension(head) else null
+                            // A short prefix means EOF. Preserve a usable prefix when
+                            // the next request can safely resume it, otherwise retry this offset.
+                            if (head.size < HEAD_BYTES && responseEnd != null && offset + head.size < responseEnd) {
+                                if (head.isEmpty() || validator == null || (path == null && firstExtension == null)) {
+                                    throw IncompleteMediaRangeException(offset)
+                                }
+                            }
                             check(head.isNotEmpty()) { "Source returned no audio" }
                             if (path == null) {
-                                val ext = containerExtension(head) ?: error("Source returned a playlist or unsupported audio")
+                                val ext = firstExtension ?: error("Source returned a playlist or unsupported audio")
                                 path = "${NSTemporaryDirectory()}/bitchord-${NSUUID().UUIDString}.$ext"
-                                NSMutableData().writeToFile("$path.grow", atomically = true)
+                                check(NSMutableData().writeToFile("$path.grow", atomically = true)) { "Cannot prepare audio cache" }
                                 total?.let { length ->
                                     val lengthFile = fopen("$path.len", "wb")
                                     if (lengthFile != null) {
@@ -76,17 +91,18 @@ internal object DirectStreamDownload {
                                         fclose(lengthFile)
                                     }
                                 }
-                                output = fopen(path!!, "wb") ?: error("Cannot create audio cache file")
+                                output = fopen(path, "wb") ?: error("Cannot create audio cache file")
                             }
                             fun append(bytes: ByteArray, count: Int) {
+                                check(offset + count <= (responseEnd ?: MAX_DIRECT_AUDIO_BYTES)) { "Audio exceeded its declared size" }
                                 bytes.usePinned { pinned ->
                                     check(fwrite(pinned.addressOf(0), 1.convert(), count.convert(), output).toLong() == count.toLong()) { "Short audio write" }
                                 }
-                                fflush(output)
+                                check(fflush(output) == 0) { "Cannot flush audio cache" }
                                 offset += count
-                                check(offset <= 1024L * 1024 * 1024 && (total == null || offset <= total!!)) { "Audio exceeded its declared size" }
                             }
                             append(head, head.size)
+                            currentCoroutineContext().ensureActive()
                             if (!announced) { announced = true; ready.onResult(path, null) }
                             val buffer = ByteArray(64 * 1024)
                             while (true) {
@@ -95,28 +111,41 @@ internal object DirectStreamDownload {
                                 if (read < 0) break
                                 if (read > 0) { append(buffer, read); failures = 0 }
                             }
-                            if (total != null && offset != total) throw Exception("Source ended before its declared length")
+                            directResponseComplete(offset, responseEnd, total)
                         }
-                        break
-                    } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (failure: Throwable) {
-                        if ((failure is IllegalStateException && failure !is HttpStatusException) ||
+                        if (complete) break
+                        failures = 0
+                    } catch (failure: Throwable) {
+                        // A request can be interrupted independently of the owning transfer.
+                        currentCoroutineContext().ensureActive()
+                        if ((offset > 0 && validator == null) || failure is InvalidMediaRangeException ||
+                            (failure is IllegalStateException && failure !is HttpStatusException && failure !is CancellationException) ||
                             (failure is HttpStatusException && failure.status in 400..499 && failure.status != 429) || ++failures > 8) throw failure
                         StreamDownloadBridge.awaitConnectivity()
                         delay(minOf(8000L, 250L shl minOf(failures - 1, 5)))
                     }
                 }
-                output?.let { fclose(it) }; output = null
+                output?.let { output = null; check(fclose(it) == 0) { "Cannot close audio cache" } }
                 currentCoroutineContext().ensureActive()
                 check(announced && offset > 0) { "Source returned no audio" }
-                NSMutableData().writeToFile("$path.complete", atomically = true)
+                check(NSMutableData().writeToFile("$path.complete", atomically = true)) { "Cannot finish audio cache" }
+                currentCoroutineContext().ensureActive()
                 done.onResult(path, null)
             } catch (failure: Throwable) {
                 path?.let {
-                    NSMutableData().writeToFile("$it.failed", atomically = true)
-                    NSMutableData().writeToFile("$it.complete", atomically = true)
+                    if (announced) {
+                        NSMutableData().writeToFile("$it.failed", atomically = true)
+                        NSMutableData().writeToFile("$it.complete", atomically = true)
+                    } else {
+                        StreamDownloadBridge.discardTransfer(it)
+                    }
                 }
-                done.onResult(null, failure.message ?: "Source transfer failed")
+                done.onResult(null, when (failure) {
+                    is CancellationException -> "Download cancelled"
+                    is HttpStatusException -> "Source transfer failed (HTTP ${failure.status})"
+                    is InvalidMediaRangeException -> failure.message
+                    else -> "Source transfer failed"
+                })
             } finally { output?.let { fclose(it) } }
         }
 

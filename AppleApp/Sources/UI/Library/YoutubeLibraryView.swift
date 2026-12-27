@@ -16,10 +16,7 @@ import UniformTypeIdentifiers
 struct YoutubeLibraryView: View {
     @Environment(AuthController.self) private var auth
     @Environment(AppModel.self) private var appModel
-    @State private var shelves: [FeedShelf] = []
-    @State private var dataGeneration: Int64?
-    @State private var loading = true
-    @State private var error: String?
+    @State private var library = SavedShelfState()
 
     var body: some View {
         Group {
@@ -30,16 +27,16 @@ struct YoutubeLibraryView: View {
                     subtitle: "Liked playlists, albums and artists live here.",
                     buttonTitle: "Sign In"
                 ) { auth.loginPresented = true }
-            } else if loading {
+            } else if library.loading || !library.isCurrent(auth) {
                 ScrollView { FeedSkeleton() }
-            } else if let error, shelves.isEmpty {
+            } else if let error = library.error, library.shelves.isEmpty {
                 EmptyStateView(
                     icon: Image(.bchLibrary),
                     title: "Library couldn't load",
                     subtitle: error,
                     buttonTitle: "Retry"
                 ) { Task { await load() } }
-            } else if shelves.isEmpty {
+            } else if library.shelves.isEmpty {
                 EmptyStateView(
                     icon: Image(.bchLibrary),
                     title: "Nothing saved yet",
@@ -50,7 +47,7 @@ struct YoutubeLibraryView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 28) {
                         ReplayHeroSection { page in appModel.openReplay(at: page) }
-                        ForEach(pinnedShelves(shelves)) { shelf in
+                        ForEach(pinnedShelves(library.shelves)) { shelf in
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
                                     Text(shelf.displayTitle).font(.title3.weight(.bold))
@@ -125,25 +122,7 @@ struct YoutubeLibraryView: View {
     }
 
     private func load(force: Bool = false) async {
-        guard auth.signedIn else {
-            loading = false
-            shelves = []
-            return
-        }
-        let generation = PageSession.generation()
-        if dataGeneration != generation { shelves = []; dataGeneration = generation }
-        loading = shelves.isEmpty
-        error = nil
-        do {
-            let result = try await InnertubeFeed.shared.library(force: force)
-            guard generation == PageSession.generation(), !Task.isCancelled else { return }
-            shelves = result
-        } catch {
-            guard generation == PageSession.generation(), !Task.isCancelled else { return }
-            AuthController.reportIfSessionExpired(error)
-            self.error = error.localizedDescription
-        }
-        loading = false
+        await library.load(auth: auth, force: force)
     }
 }
 
@@ -186,6 +165,7 @@ struct LocalM3uPlaylist: Identifiable {
     let id: String
     let name: String
     let tracks: [LocalTrack]
+    let hasMore: Bool
 }
 
 /// The tracks of one local `.m3u` playlist.
@@ -195,7 +175,8 @@ struct LocalM3uDetailView: View {
 
     var body: some View {
         List {
-            ForEach(Array(playlist.tracks.enumerated()), id: \.element.id) { index, track in
+            // Repeated paths are distinct occurrences in an M3U.
+            ForEach(Array(playlist.tracks.enumerated()), id: \.offset) { index, track in
                 SongRow(
                     entry: QueueEntry.from(track),
                     play: {

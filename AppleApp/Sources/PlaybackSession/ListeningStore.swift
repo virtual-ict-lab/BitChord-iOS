@@ -79,6 +79,7 @@ final class ListeningStore {
     static let shared = ListeningStore()
 
     private let v1Key = "listening_stats_v1"
+    private let defaults: UserDefaults
     private var currentId: String?
     private var lastSampleAt: Date?
     private var playedThisTrack: TimeInterval = 0
@@ -113,6 +114,7 @@ final class ListeningStore {
     // Accessed only on persistQueue. A delayed snapshot belongs to the library
     // that scheduled it, even if a backup has since replaced that library.
     private var diskGeneration = 0
+    private var checkedMonthOnDisk: String?
     private var lastPersistAt = Date.distantPast
     /// Filled by Replay after `ArtistFacts.warmup` so genre ranking is MainActor-cheap.
     var knownGenres: [String: [String]] = [:]
@@ -169,6 +171,15 @@ final class ListeningStore {
         var months: [StoredBucket]
     }
 
+    private struct LegacyFormat: Decodable {
+        enum Keys: String, CodingKey { case months, version }
+        let isLegacy: Bool
+        init(from decoder: Decoder) throws {
+            let keys = try decoder.container(keyedBy: Keys.self)
+            isLegacy = !keys.contains(.months) && (!keys.contains(.version) || (try? keys.decode(Int.self, forKey: .version)) == 1)
+        }
+    }
+
     private struct OpenBucket {
         var key: String
         var tracks: [String: Track] = [:]
@@ -194,15 +205,20 @@ final class ListeningStore {
         }
 
         static func from(_ stored: StoredBucket) -> OpenBucket {
-            var hours = Array(repeating: 0.0, count: 24)
-            for (i, value) in stored.hours.prefix(24).enumerated() { hours[i] = value }
+            // Earlier exports may contain just the first few hours. New samples
+            // can index any of the 24 hours, both in a month and within a day.
+            func fullDay(_ values: [Double]) -> [Double] {
+                var hours = Array(repeating: 0.0, count: 24)
+                for (i, value) in values.prefix(24).enumerated() { hours[i] = value }
+                return hours
+            }
             var artists: [String: NameEntry] = [:]
             for entry in stored.artists {
                 let lead = ListeningStore.primaryArtist(entry.name) ?? entry.name
                 let key = lead.lowercased()
                 if var existing = artists[key] {
-                    existing.ms += entry.ms
-                    existing.plays += entry.plays
+                    ListeningStore.increment(&existing.ms, by: entry.ms)
+                    ListeningStore.increment(&existing.plays, by: entry.plays)
                     if existing.art == nil { existing.art = entry.art }
                     if existing.id == nil { existing.id = entry.id }
                     artists[key] = existing
@@ -217,8 +233,8 @@ final class ListeningStore {
             for entry in stored.albums {
                 let key = ListeningStore.albumKey(entry.name, entry.sub ?? "")
                 if var existing = albums[key] {
-                    existing.ms += entry.ms
-                    existing.plays += entry.plays
+                    ListeningStore.increment(&existing.ms, by: entry.ms)
+                    ListeningStore.increment(&existing.plays, by: entry.plays)
                     if existing.art == nil { existing.art = entry.art }
                     if existing.id == nil { existing.id = entry.id }
                     albums[key] = existing
@@ -231,10 +247,10 @@ final class ListeningStore {
                 tracks: Dictionary(uniqueKeysWithValues: stored.tracks.map { ($0.id, $0) }),
                 artists: artists,
                 albums: albums,
-                hours: hours,
+                hours: fullDay(stored.hours),
                 days: stored.days,
                 dayTracks: stored.dayTracks ?? [:],
-                dayHours: stored.dayHours ?? [:]
+                dayHours: stored.dayHours?.mapValues(fullDay) ?? [:]
             )
         }
     }
@@ -247,7 +263,8 @@ final class ListeningStore {
     private static let maxTracks = 600
     private static let maxNames = 400
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         Self.recoverInterruptedRestore()
         let nowKey = Self.monthKey()
         if let stored = Self.readMonth(nowKey) {
@@ -255,7 +272,7 @@ final class ListeningStore {
         } else {
             open = OpenBucket(key: nowKey)
         }
-        let cached = UserDefaults.standard.data(forKey: v1Key).flatMap { try? JSONDecoder().decode(Bucket.self, from: $0) }
+        let cached = defaults.data(forKey: v1Key).flatMap { try? JSONDecoder().decode(Bucket.self, from: $0) }
         bucket = Self.allTimeAfterRestore(cached)
         migrateV1IfNeeded()
     }
@@ -265,6 +282,7 @@ final class ListeningStore {
         albumId: String?, artistId: String?, art: String?, duration: Double,
         at now: Date = Date()
     ) {
+        guard !id.isEmpty, Self.validMilliseconds(now.timeIntervalSince1970 * 1000) else { return }
         if id != currentId {
             currentId = id
             lastSampleAt = now
@@ -320,16 +338,26 @@ final class ListeningStore {
             if self.diskGeneration == generation {
                 self.writeMonth(snapshot.month)
                 if let data = try? JSONEncoder().encode(snapshot.bucket) {
-                    UserDefaults.standard.set(data, forKey: self.v1Key)
+                    self.defaults.set(data, forKey: self.v1Key)
                 }
             }
             DispatchQueue.main.async {
+                guard self.persistenceGeneration == generation else { return }
                 self.lastPersistAt = Date()
                 self.persistRunning = false
                 // Anything recorded while this ran still has to land.
                 self.schedulePersist()
             }
         }
+    }
+
+    /// Called after the disk writer switched to another month or restored library.
+    /// A timer belonging to the old month must neither write nor finish a new save.
+    private func resetPersistence(to generation: Int) {
+        persistenceGeneration = generation
+        pendingPersist = nil
+        persistRunning = false
+        lastPersistAt = .distantPast
     }
 
     /// All-time Replay — existing call sites keep working.
@@ -648,9 +676,92 @@ final class ListeningStore {
     static let smartHistoryChanged = Notification.Name("SmartPlaylistListeningHistoryChanged")
 
     func exportJSON() -> Data? {
-        persist()
-        let months = collected(period: .allTime)
-        return try? JSONEncoder().encode(ExportEnvelope(months: months))
+        // Replay may skip a damaged file for display. Doing that in a backup
+        // would silently replace a complete history with a partial one on restore.
+        let current = open.snapshot()
+        guard Self.validMonth(current.month), Self.valid(current) else { return nil }
+        var months = [current]
+        let folder = Self.folder
+        if LibraryFile.kind(at: folder) != .missing {
+            guard Self.hasDirectory,
+                  let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            else { return nil }
+            for file in files where file.pathExtension == "json" {
+                let key = file.deletingPathExtension().lastPathComponent
+                guard Self.validMonth(key) else { continue }
+                guard LibraryFile.kind(at: file) == .regular, let month = Self.readMonth(key) else { return nil }
+                if key != current.month { months.append(month) }
+            }
+        }
+        months.sort { $0.month < $1.month }
+        return try? JSONEncoder().encode(ExportEnvelope(months: Self.forBackup(months)))
+    }
+
+    /// WebDAV IDs can contain the original file URL, including credentials in
+    /// older libraries and temporary signatures in current listings. Sanitize
+    /// the transferred copy in both directions, leaving local playback intact.
+    private static func backupReference(_ value: String) -> String? {
+        guard value.contains("@") || value.contains("?") || value.contains("#") else { return value }
+        if value.hasPrefix("/") && !value.hasPrefix("//") { return value }
+        let start: String.Index
+        if value.hasPrefix("//") {
+            start = value.startIndex
+        } else if let scheme = value.range(of: #"(?i)https?://"#, options: .regularExpression) {
+            start = scheme.lowerBound
+        } else {
+            return value.lowercased().hasPrefix("webdav:") ? nil : value
+        }
+        if value.prefix(7).lowercased() == "webdav:", value[..<start].lowercased() != "webdav:" { return nil }
+        let raw = String(value[start...])
+        guard !raw.contains("\\"), var parts = URLComponents(string: raw),
+              let host = parts.host, !host.isEmpty, !host.contains("@") else { return nil }
+        parts.password = nil
+        parts.user = nil
+        parts.query = nil
+        parts.fragment = nil
+        guard let address = parts.string else { return nil }
+        return String(value[..<start]) + address
+    }
+
+    private static func forBackup(_ months: [StoredBucket]) -> [StoredBucket] {
+        // Signed versions can resolve to the same path. Keep distinct statistics
+        // and use one alias per original ID across all months and daily rows.
+        var reserved = Set<String>()
+        for month in months {
+            reserved.formUnion(month.tracks.lazy.map(\.id))
+            for rows in (month.dayTracks ?? [:]).values { reserved.formUnion(rows.lazy.map(\.id)) }
+        }
+        var aliases: [String: String] = [:]
+        func track(_ original: Track) -> Track {
+            var row = original
+            if let alias = aliases[original.id] {
+                row.id = alias
+            } else {
+                let clean = backupReference(original.id)
+                if clean != original.id {
+                    row.id = clean.flatMap { reserved.insert($0).inserted ? $0 : nil } ?? "unavailable:\(UUID())"
+                    aliases[original.id] = row.id
+                }
+            }
+            row.art = row.art.flatMap(backupReference)
+            row.albumId = row.albumId.flatMap(backupReference)
+            row.artistId = row.artistId.flatMap(backupReference)
+            return row
+        }
+        func name(_ original: NameEntry) -> NameEntry {
+            var row = original
+            row.art = row.art.flatMap(backupReference)
+            row.id = row.id.flatMap(backupReference)
+            return row
+        }
+        return months.map { original in
+            var month = original
+            month.tracks = original.tracks.map(track)
+            month.dayTracks = original.dayTracks?.mapValues { $0.map(track) }
+            month.artists = original.artists.map(name)
+            month.albums = original.albums.map(name)
+            return month
+        }
     }
 
     struct Backup {
@@ -660,22 +771,23 @@ final class ListeningStore {
     static func decodeBackup(_ data: Data) -> Backup? {
         let months: [StoredBucket]
         if let envelope = try? JSONDecoder().decode(ExportEnvelope.self, from: data),
-           envelope.version == 2 {
+           envelope.version == 2, !envelope.months.isEmpty {
             months = envelope.months
         } else if let legacy = try? JSONDecoder().decode([StoredBucket].self, from: data), !legacy.isEmpty {
             months = legacy
-        } else if let bucket = try? JSONDecoder().decode(Bucket.self, from: data) {
+        } else if (try? JSONDecoder().decode(LegacyFormat.self, from: data))?.isLegacy == true,
+                  let bucket = try? JSONDecoder().decode(Bucket.self, from: data), valid(bucket) {
             months = monthsFromV1(bucket)
         } else {
             return nil
         }
         var seenMonths = Set<String>()
         for month in months {
-            guard validMonth(month.month),
-                  seenMonths.insert(month.month).inserted,
-                  Set(month.tracks.map(\.id)).count == month.tracks.count else { return nil }
+            guard validMonth(month.month), valid(month), seenMonths.insert(month.month).inserted else { return nil }
         }
-        return Backup(months: months)
+        // Older archives can contain user info or signed URLs even when this
+        // version would never export them. Clean before rebuilding any mirror.
+        return Backup(months: forBackup(months))
     }
 
     func restore(_ backup: Backup, applyingPreferences: () -> Bool) -> Bool {
@@ -700,16 +812,16 @@ final class ListeningStore {
         if track.albumId == nil { track.albumId = albumId }
         if track.artistId == nil { track.artistId = artistId }
         if track.art == nil { track.art = art }
-        track.ms += playedMs
-        if countsAsPlay { track.plays += 1 }
+        Self.increment(&track.ms, by: playedMs)
+        if countsAsPlay { Self.increment(&track.plays, by: 1) }
         track.last = at.timeIntervalSince1970 * 1000
         open.tracks[id] = track
 
         if let lead = Self.primaryArtist(artist) {
             let key = lead.lowercased()
             var row = open.artists[key] ?? NameEntry(name: lead, sub: nil, art: art, id: artistId, ms: 0, plays: 0)
-            row.ms += playedMs
-            if countsAsPlay { row.plays += 1 }
+            Self.increment(&row.ms, by: playedMs)
+            if countsAsPlay { Self.increment(&row.plays, by: 1) }
             if row.id == nil { row.id = artistId }
             if row.art == nil { row.art = art }
             open.artists[key] = row
@@ -718,8 +830,8 @@ final class ListeningStore {
         if let album, !album.isEmpty {
             let key = Self.albumKey(album, artist)
             var row = open.albums[key] ?? NameEntry(name: album, sub: artist, art: art, id: albumId, ms: 0, plays: 0)
-            row.ms += playedMs
-            if countsAsPlay { row.plays += 1 }
+            Self.increment(&row.ms, by: playedMs)
+            if countsAsPlay { Self.increment(&row.plays, by: 1) }
             if row.id == nil { row.id = albumId }
             if row.art == nil { row.art = art }
             open.albums[key] = row
@@ -730,8 +842,8 @@ final class ListeningStore {
         let dayKey = Self.isoDay(at)
         var dayTracks = open.dayTracks[dayKey] ?? []
         if let index = dayTracks.firstIndex(where: { $0.id == id }) {
-            dayTracks[index].ms += playedMs
-            if countsAsPlay { dayTracks[index].plays += 1 }
+            Self.increment(&dayTracks[index].ms, by: playedMs)
+            if countsAsPlay { Self.increment(&dayTracks[index].plays, by: 1) }
             dayTracks[index].last = track.last
             dayTracks[index].title = track.title
             dayTracks[index].artist = track.artist
@@ -749,13 +861,13 @@ final class ListeningStore {
 
         let hour = listeningCalendar.component(.hour, from: at)
         if hour >= 0 && hour < 24 {
-            open.hours[hour] += playedMs
+            Self.increment(&open.hours[hour], by: playedMs)
             var dayHours = open.dayHours[dayKey] ?? Array(repeating: 0, count: 24)
-            dayHours[hour] += playedMs
+            Self.increment(&dayHours[hour], by: playedMs)
             open.dayHours[dayKey] = dayHours
         }
         let day = listeningCalendar.component(.day, from: at)
-        open.days[day, default: 0] += playedMs
+        Self.increment(&open.days[day, default: 0], by: playedMs)
         pruneOpen()
 
         // All-time v1 mirror for ReplayView until it binds period summaries.
@@ -766,8 +878,8 @@ final class ListeningStore {
         v1.title = title
         v1.artist = artist
         if let album { v1.album = album }
-        v1.ms += playedMs
-        if countsAsPlay { v1.plays += 1 }
+        Self.increment(&v1.ms, by: playedMs)
+        if countsAsPlay { Self.increment(&v1.plays, by: 1) }
         let previousMinute = v1.last.map { floor($0 / 60_000) }
         v1.last = track.last
         bucket.tracks[id] = v1
@@ -775,13 +887,19 @@ final class ListeningStore {
             NotificationCenter.default.post(name: Self.smartHistoryChanged, object: v1)
         }
         let iso = Self.isoDay(at)
-        bucket.days[iso, default: 0] += playedMs
+        Self.increment(&bucket.days[iso, default: 0], by: playedMs)
     }
 
     private func rolloverIfNeeded(_ at: Date) {
         let key = Self.monthKey(at)
         guard open.key != key else { return }
-        writeMonth(open.snapshot())
+        let previous = open.snapshot()
+        let generation = persistenceGeneration + 1
+        persistQueue.sync {
+            diskGeneration = generation
+            writeMonth(previous)
+        }
+        resetPersistence(to: generation)
         open = Self.readMonth(key).map(OpenBucket.from) ?? OpenBucket(key: key)
         pruneFolder()
     }
@@ -863,22 +981,17 @@ final class ListeningStore {
         return (rankings, charts.values.sorted { $0.month < $1.month })
     }
 
-    @discardableResult
-    private func importMonths(_ months: [StoredBucket], applyingPreferences: () -> Bool = { true }) -> Bool {
-        let files = FileManager.default
-        let live = Self.folder
-        let previous = Self.previousFolder
-        let stage = live.deletingLastPathComponent().appendingPathComponent(".listening-restore-" + UUID().uuidString)
-        let generation = persistenceGeneration + 1
-        let restoreID = UUID()
+    private static func rebuild(_ months: [StoredBucket], restoreID: UUID?) -> Bucket {
         var rebuilt = Bucket(restoreID: restoreID)
         for month in months {
             for track in month.tracks {
                 if var existing = rebuilt.tracks[track.id] {
-                    let (plays, overflow) = existing.plays.addingReportingOverflow(track.plays)
-                    guard !overflow else { return false }
-                    existing.ms += track.ms
-                    existing.plays = plays
+                    let newer = (track.last ?? 0) >= (existing.last ?? 0)
+                    let prior = newer ? existing : track
+                    if newer { existing = track }
+                    increment(&existing.ms, by: prior.ms)
+                    increment(&existing.plays, by: prior.plays)
+                    if existing.last == nil { existing.last = prior.last }
                     rebuilt.tracks[track.id] = existing
                 } else {
                     rebuilt.tracks[track.id] = track
@@ -888,23 +1001,52 @@ final class ListeningStore {
                 rebuilt.days["\(month.month)-\(String(format: "%02d", day))", default: 0] += ms
             }
         }
-        guard let allTime = try? JSONEncoder().encode(rebuilt) else { return false }
+        return rebuilt
+    }
+
+    @discardableResult
+    private func importMonths(_ months: [StoredBucket], applyingPreferences: () -> Bool = { true }) -> Bool {
+        let files = FileManager.default
+        let live = Self.folder
+        let previous = Self.previousFolder
+        let parent = live.deletingLastPathComponent()
+        let stage = parent.appendingPathComponent(".listening-restore-" + UUID().uuidString)
+        let generation = persistenceGeneration + 1
+        let restoreID = UUID()
+        let rebuilt = Self.rebuild(months, restoreID: restoreID)
+        guard Self.valid(rebuilt), let allTime = try? JSONEncoder().encode(rebuilt),
+              allTime.count <= LibraryFile.maximumArchiveBytes else { return false }
+        do {
+            try LibraryFile.ensureDirectory(parent)
+            try files.createDirectory(at: stage, withIntermediateDirectories: false)
+        } catch { return false }
         defer { try? files.removeItem(at: stage) }
         do {
-            try files.createDirectory(at: stage, withIntermediateDirectories: true)
             try allTime.write(to: stage.appendingPathComponent(restoreID.uuidString).appendingPathExtension("alltime"))
             for month in months {
-                guard Self.validMonth(month.month) else { return false }
+                guard Self.validMonth(month.month), Self.valid(month) else { return false }
                 let data = try JSONEncoder().encode(month)
+                guard data.count <= LibraryFile.maximumArchiveBytes else { return false }
                 try data.write(to: stage.appendingPathComponent(month.month + ".json"))
             }
             try persistQueue.sync {
-                try files.createDirectory(at: live, withIntermediateDirectories: true)
-                for file in try files.contentsOfDirectory(at: live, includingPropertiesForKeys: nil)
-                    where Self.restoreID(for: file) == nil && (file.pathExtension != "json" || !Self.validMonth(file.deletingPathExtension().lastPathComponent)) {
-                    try files.copyItem(at: file, to: stage.appendingPathComponent(file.lastPathComponent))
+                try LibraryFile.ensureDirectory(live)
+                // A previous backup may be the last good copy after an interrupted
+                // exchange. Never delete it to make room for another restore.
+                guard LibraryFile.kind(at: previous) == .missing else { throw CocoaError(.fileWriteFileExists) }
+                for file in try files.contentsOfDirectory(at: live, includingPropertiesForKeys: nil) {
+                    guard LibraryFile.kind(at: file) == .regular else { throw CocoaError(.fileReadUnknown) }
+                    var name = file.lastPathComponent
+                    let key = file.deletingPathExtension().lastPathComponent
+                    if file.pathExtension == "json", Self.validMonth(key) {
+                        if Self.readMonth(key) != nil { continue }
+                        name = "damaged-\(key)-\(UUID()).json"
+                    } else if let id = Self.restoreID(for: file) {
+                        if Self.readAllTime(file, id: id) != nil { continue }
+                        name = "damaged-\(key)-\(UUID()).alltime"
+                    }
+                    try files.copyItem(at: file, to: stage.appendingPathComponent(name))
                 }
-                if files.fileExists(atPath: previous.path) { try files.removeItem(at: previous) }
                 try files.moveItem(at: live, to: previous)
                 do { try files.moveItem(at: stage, to: live) }
                 catch {
@@ -912,6 +1054,7 @@ final class ListeningStore {
                     throw error
                 }
                 diskGeneration = generation
+                checkedMonthOnDisk = nil
             }
         } catch { return false }
         guard applyingPreferences() else {
@@ -924,10 +1067,14 @@ final class ListeningStore {
             }
             return false
         }
-        persistenceGeneration = generation
-        UserDefaults.standard.set(allTime, forKey: v1Key)
+        resetPersistence(to: generation)
+        defaults.set(allTime, forKey: v1Key)
         try? files.removeItem(at: previous)
         bucket = rebuilt
+        currentId = nil
+        lastSampleAt = nil
+        playedThisTrack = 0
+        playCounted = false
         let nowKey = Self.monthKey()
         open = Self.readMonth(nowKey).map(OpenBucket.from) ?? OpenBucket(key: nowKey)
         NotificationCenter.default.post(name: Self.smartHistoryChanged, object: nil)
@@ -939,28 +1086,102 @@ final class ListeningStore {
         value.range(of: #"^[0-9]{4}-(0[1-9]|1[0-2])\z"#, options: .regularExpression) != nil
     }
 
+    // Counters are added across songs, days and months, then converted to
+    // integer minutes for display. Keep even a decoded finite Double within
+    // the four-digit calendar's range, and leave headroom for Int additions.
+    private static let maximumMilliseconds = 253_402_300_800_000.0
+    private static func validMilliseconds(_ value: Double) -> Bool {
+        (0...maximumMilliseconds).contains(value)
+    }
+
+    // A valid high counter must remain readable after the next play, including
+    // duplicate names merged while loading older month formats.
+    private static func increment(_ value: inout Double, by delta: Double) {
+        value = min(maximumMilliseconds, value + delta)
+    }
+
+    private static func increment(_ value: inout Int, by delta: Int) {
+        value += min(Int(Int32.max) - value, delta)
+    }
+
+    private static func valid(_ track: Track) -> Bool {
+        !track.id.isEmpty && (0...Int(Int32.max)).contains(track.plays) && validMilliseconds(track.ms)
+            && (track.last.map(validMilliseconds) ?? true)
+    }
+
+    private static func validDay(_ key: String, month: String) -> Bool {
+        guard key.hasPrefix(month + "-"), key.utf8.count == 10,
+              let day = Int(key.suffix(2)), (1...31).contains(day) else { return false }
+        return key.hasSuffix(String(format: "%02d", day))
+    }
+
+    private static func valid(_ bucket: Bucket) -> Bool {
+        bucket.tracks.allSatisfy { $0.key == $0.value.id && valid($0.value) }
+            && bucket.days.allSatisfy { key, ms in
+                let month = String(key.prefix(7))
+                return validMonth(month) && (key == month || validDay(key, month: month)) && validMilliseconds(ms)
+            }
+    }
+
+    private static func valid(_ month: StoredBucket) -> Bool {
+        func validRows(_ rows: [Track]) -> Bool {
+            var ids = Set<String>()
+            return rows.allSatisfy { valid($0) && ids.insert($0.id).inserted }
+        }
+        func validName(_ row: NameEntry) -> Bool {
+            (0...Int(Int32.max)).contains(row.plays) && validMilliseconds(row.ms)
+        }
+        func validHours(_ hours: [Double]) -> Bool {
+            hours.count <= 24 && hours.allSatisfy(validMilliseconds)
+        }
+        return (1...2).contains(month.version) && validRows(month.tracks)
+            && month.artists.allSatisfy(validName) && month.albums.allSatisfy(validName)
+            && validHours(month.hours)
+            && month.days.allSatisfy { (1...31).contains($0.key) && validMilliseconds($0.value) }
+            && (month.dayTracks ?? [:]).allSatisfy { validDay($0.key, month: month.month) && validRows($0.value) }
+            && (month.dayHours ?? [:]).allSatisfy { validDay($0.key, month: month.month) && validHours($0.value) }
+    }
+
     private static var previousFolder: URL { folder.appendingPathExtension("previous") }
 
     private static func restoreID(for url: URL) -> UUID? {
         url.pathExtension == "alltime" ? UUID(uuidString: url.deletingPathExtension().lastPathComponent) : nil
     }
 
+    private static var hasDirectory: Bool {
+        LibraryFile.kind(at: folder.deletingLastPathComponent()) == .directory
+            && LibraryFile.kind(at: folder) == .directory
+    }
+
+    private static func readAllTime(_ file: URL, id: UUID) -> Bucket? {
+        guard let data = try? LibraryFile.readArchive(file),
+              let restored = try? JSONDecoder().decode(Bucket.self, from: data),
+              restored.restoreID == id, valid(restored) else { return nil }
+        return restored
+    }
+
     /// The preferences mirror can lag a successful directory exchange when the
     /// app is killed. Only load the staged all-time snapshot when its ID differs.
     private static func allTimeAfterRestore(_ cached: Bucket?) -> Bucket {
-        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-        guard let snapshot = files.first(where: { restoreID(for: $0) != nil }),
-              let id = restoreID(for: snapshot) else { return cached ?? Bucket() }
-        if let cached, cached.restoreID == id { return cached }
-        guard let data = try? Data(contentsOf: snapshot),
-              let restored = try? JSONDecoder().decode(Bucket.self, from: data),
-              restored.restoreID == id else { return Bucket() }
-        return restored
+        let cached = cached.flatMap { valid($0) ? $0 : nil }
+        guard hasDirectory,
+              let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        else { return cached ?? Bucket() }
+        let snapshot = files.first { restoreID(for: $0) != nil && LibraryFile.kind(at: $0) == .regular }
+        let id = snapshot.flatMap(restoreID)
+        if let cached, id == nil || cached.restoreID == id { return cached }
+        // A missing or corrupt defaults mirror must not erase playable history.
+        // Monthly data can include plays recorded since the staged snapshot.
+        let months = monthFiles().compactMap(readMonth)
+        if !months.isEmpty { return rebuild(months, restoreID: id) }
+        if let snapshot, let id, let restored = readAllTime(snapshot, id: id) { return restored }
+        return Bucket()
     }
 
     private static func recoverInterruptedRestore() {
         let files = FileManager.default
-        if !files.fileExists(atPath: folder.path), files.fileExists(atPath: previousFolder.path) {
+        if LibraryFile.kind(at: folder.deletingLastPathComponent()) == .directory,
+           LibraryFile.kind(at: folder) == .missing, LibraryFile.kind(at: previousFolder) == .directory {
             try? files.moveItem(at: previousFolder, to: folder)
         }
     }
@@ -989,26 +1210,42 @@ final class ListeningStore {
     }
 
     private func writeMonth(_ stored: StoredBucket) {
-        Self.ensureFolder()
+        guard Self.validMonth(stored.month), Self.valid(stored) else { return }
         let dest = Self.folder.appendingPathComponent("\(stored.month).json")
         guard let data = try? JSONEncoder().encode(stored) else { return }
-        try? data.write(to: dest, options: .atomic)
+        do { try LibraryFile.ensureDirectory(Self.folder.deletingLastPathComponent()) }
+        catch { return }
+        var backup: URL?
+        // Reads can fall back to an empty bucket on a damaged file. Preserve
+        // that file before the first write, including saves triggered by Replay.
+        if checkedMonthOnDisk != stored.month, Self.hasDirectory,
+           LibraryFile.kind(at: dest) == .regular, Self.readMonth(stored.month) == nil {
+            backup = Self.folder.appendingPathComponent("damaged-\(stored.month)-\(UUID()).json")
+        }
+        do {
+            try LibraryFile.writeArchive(data, to: dest, preservingOriginalAs: backup)
+            checkedMonthOnDisk = stored.month
+        } catch { return }
     }
 
     private static func readMonth(_ key: String) -> StoredBucket? {
+        guard hasDirectory, validMonth(key) else { return nil }
         let url = folder.appendingPathComponent("\(key).json")
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(StoredBucket.self, from: data)
+        guard let data = try? LibraryFile.readArchive(url),
+              let decoded = try? JSONDecoder().decode(StoredBucket.self, from: data),
+              decoded.month == key, valid(decoded) else { return nil }
+        return decoded
     }
 
     private static func monthFiles() -> [String] {
-        guard let urls = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else {
+        guard hasDirectory,
+              let urls = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else {
             return []
         }
         return urls.compactMap { url -> String? in
-            guard url.pathExtension == "json" else { return nil }
+            guard url.pathExtension == "json", LibraryFile.kind(at: url) == .regular else { return nil }
             let name = url.deletingPathExtension().lastPathComponent
-            return name.range(of: #"^\d{4}-\d{2}$"#, options: .regularExpression) != nil ? name : nil
+            return validMonth(name) ? name : nil
         }.sorted()
     }
 
@@ -1019,17 +1256,14 @@ final class ListeningStore {
         // A recent era-year such as 0008 sorts before every Gregorian file.
         // Keep unidentifiable legacy data rather than deleting it on rollover.
         let dated = keys.compactMap { key -> (String, String)? in
+            guard let raw = Self.readMonth(key) else { return nil }
             if let y = Int(key.prefix(4)), abs(y - year) < 100 { return (key, key) }
-            guard let raw = Self.readMonth(key), let last = raw.tracks.compactMap(\.last).filter({ $0.isFinite && $0 > 0 }).max() else { return nil }
+            guard let last = raw.tracks.compactMap(\.last).filter({ $0.isFinite && $0 > 0 }).max() else { return nil }
             return (key, Self.monthKey(Date(timeIntervalSince1970: last / 1000)))
         }.sorted { $0.1 < $1.1 }
         for (key, _) in dated.prefix(max(0, dated.count - Self.keepMonths)) where key != open.key {
             try? FileManager.default.removeItem(at: Self.folder.appendingPathComponent("\(key).json"))
         }
-    }
-
-    private static func ensureFolder() {
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     }
 
     #if DEBUG
@@ -1088,8 +1322,14 @@ final class ListeningStore {
     }
 
     nonisolated private static func albumKey(_ name: String, _ artist: String) -> String {
-        name.lowercased() + "\u{1F}" + artist.lowercased()
+        listeningRowID(name.lowercased(), artist.lowercased())
     }
+}
+
+/// The length keeps separators in names unambiguous. Replay uses this identity
+/// to open the tapped album even when different artists share an album title.
+private func listeningRowID(_ name: String, _ artist: String) -> String {
+    "\(name.count):\(name):\(artist)"
 }
 
 private let listeningCreditPattern = #"\s*,\s*|\s+&\s+|\s+x\s+|\s+feat\.?\s+|\s+ft\.?\s+|\s+featuring\s+"#
@@ -1106,7 +1346,7 @@ struct Ranked: Identifiable {
     /// previously dropped when the summary was built, which is why the Replay
     /// artist and album charts rendered as empty circles.
     var art: String?
-    var id: String { name }
+    var id: String { listeningRowID(name, sub ?? "") }
 
     static func precedes(_ a: Self, _ b: Self) -> Bool {
         if a.ms != b.ms { return a.ms > b.ms }

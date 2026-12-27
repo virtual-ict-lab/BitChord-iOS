@@ -2,6 +2,215 @@
 
 use super::*;
 
+/// Exercise the command handlers synchronously so no scheduling delay can
+/// move the fade across the very boundary the test is exercising.
+fn with_transition(tag: &str, phase: Phase, test: impl FnOnce(&mut MixerState, &mut Producer<f32>)) {
+    let dir = std::env::temp_dir().join(format!("bitchord-handoff-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let outgoing = dir.join("out.wav");
+    let incoming = dir.join("in.wav");
+    test_wav(&outgoing, 8.0, 440.0);
+    test_wav(&incoming, 8.0, 660.0);
+    let mut state = armed_test_state(&outgoing, &incoming, phase);
+    let (mut producer, _consumer) = rtrb::RingBuffer::new(4096);
+    test(&mut state, &mut producer);
+    drop(state);
+    std::fs::remove_file(outgoing).unwrap();
+    std::fs::remove_file(incoming).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn after_handoff_loudness_and_the_next_skip_belong_to_the_new_song() {
+    with_transition("skip", Phase::Fading, |state, ring| {
+        let events = Arc::new(RecordedEvents::default());
+        state.events = events.clone();
+        let source = state.incoming.as_ref().unwrap().info.source.clone();
+        let outgoing = state.current.as_ref().unwrap().info.source.clone();
+        handle_command(state, Command::ForSource {
+            source,
+            command: Box::new(Command::SetLoudnessMeasurement(measured(-20.0))),
+        }, ring);
+        assert!(state.current.as_ref().unwrap().measured_loudness.is_none());
+        assert!(state.incoming.as_ref().unwrap().measured_loudness.is_some());
+        let (reply, peek) = crossbeam_channel::bounded(1);
+        handle_command(state, Command::PendingTrack { reply }, ring);
+        assert!(peek.try_recv().unwrap().is_none());
+
+        // Queue the previous song again. It is still fading out on the other deck.
+        let request = SwapHarness::source(std::path::Path::new(&outgoing), "third", 96);
+        handle_command(state, Command::QueueNext { request }, ring);
+        let (reply, peek) = crossbeam_channel::bounded(1);
+        handle_command(state, Command::PendingTrack { reply }, ring);
+        assert_eq!(peek.try_recv().unwrap().unwrap().title, "third");
+        let (reply, skipped) = crossbeam_channel::bounded(1);
+        handle_command(state, Command::SkipToPending { skip_mix_enabled: true, reply }, ring);
+        assert_eq!(skipped.try_recv().unwrap().unwrap().title, "third");
+        assert_eq!(*events.handoffs.lock().unwrap(), ["third"]);
+    });
+}
+
+#[test]
+fn a_repeat_after_handoff_belongs_to_the_new_session_only() {
+    with_transition("repeat-after-handoff", Phase::Fading, |state, ring| {
+        let incoming = state.incoming.as_ref().unwrap().info.source.clone();
+        let outgoing = state.current.as_ref().unwrap().info.source.clone();
+        let mut request = SwapHarness::source(std::path::Path::new(&incoming), "in", 96);
+        request.plan.style = TransitionStyle::Gapless;
+
+        // A late plan for the fade itself must not repeat the target.
+        handle_command(state, Command::QueueNext { request: request.clone() }, ring);
+        assert!(state.pending_next.is_none());
+        handle_command(
+            state,
+            Command::ForSource {
+                source: outgoing,
+                command: Box::new(Command::QueueNext { request: request.clone() }),
+            },
+            ring,
+        );
+        assert!(state.pending_next.is_none());
+
+        // The listener selected repeat-one for the newly published track.
+        handle_command(
+            state,
+            Command::ForSource {
+                source: incoming.clone(),
+                command: Box::new(Command::QueueNext { request }),
+            },
+            ring,
+        );
+        assert!(state.session_is_incoming());
+        state.finish_transition();
+        assert_eq!(state.current.as_ref().unwrap().info.source, incoming);
+        assert_eq!(state.pending_next.as_ref().unwrap().source, incoming);
+    });
+}
+
+#[test]
+fn repeat_replaces_a_different_silent_successor() {
+    with_transition("replace-with-repeat", Phase::Arming, |state, ring| {
+        let current = state.current.as_ref().unwrap().info.source.clone();
+        let mut request = SwapHarness::source(std::path::Path::new(&current), "out", 96);
+        request.plan.style = TransitionStyle::Gapless;
+        handle_command(state, Command::QueueNext { request }, ring);
+        assert!(state.incoming.is_none() && state.transition.is_none());
+        assert_eq!(state.pending_next.as_ref().unwrap().source, current);
+    });
+}
+
+#[test]
+fn after_song_hold_does_not_adopt_an_unconfirmed_quality_swap() {
+    with_transition("hold", Phase::Fading, |state, ring| {
+        state.transition.as_mut().unwrap().swap = true;
+        let (reply, peek) = crossbeam_channel::bounded(1);
+        handle_command(state, Command::PendingTrack { reply }, ring);
+        assert!(peek.try_recv().unwrap().is_none());
+        handle_command(state, Command::HoldTrackEnd(true), ring);
+        assert_eq!(state.current.as_ref().unwrap().info.title, "out");
+        assert!(state.incoming.is_none());
+        assert!(state.transition.is_none());
+        assert_eq!(state.nerd.lock().unwrap().swap_accepted, Some(false));
+    });
+}
+
+#[test]
+fn an_unmeasurable_or_truncated_upgrade_keeps_the_playing_voice() {
+    for drained in [false, true] {
+        with_transition("invalid-swap", Phase::Fading, |state, _| {
+            state.transition.as_mut().unwrap().swap = true;
+            if drained {
+                state.swap_probe.observe_current(&[0.25, 0.5]);
+                state.swap_probe.observe_incoming(&[0.25, 0.5]);
+                state.incoming.as_mut().unwrap().finished = true;
+            }
+            state.finish_transition();
+            assert_eq!(state.current.as_ref().unwrap().info.title, "out");
+            assert_eq!(state.nerd.lock().unwrap().swap_accepted, Some(false));
+            assert!(state.transition.is_none() && state.incoming.is_none());
+        });
+    }
+}
+
+#[test]
+fn abandoned_output_rebuild_keeps_the_existing_route_and_ring() {
+    with_transition("abandoned", Phase::Fading, |state, ring| {
+        let (producer, mut replacement) = rtrb::RingBuffer::new(4096);
+        let (reply, abandoned) = crossbeam_channel::bounded(0);
+        drop(abandoned);
+        handle_command(state, Command::SetOutputFormat {
+            rate: 48_000, producer, generation: 1, acknowledged: Some(reply),
+        }, ring);
+        assert_eq!(state.device_rate, 44_100);
+        assert_eq!(state.output_generation, 0);
+        assert!(state.transition.is_some());
+        assert!(!state.flush_ring.load(Ordering::Acquire));
+        ring.push(0.25).unwrap();
+        assert!(replacement.pop().is_err());
+    });
+}
+
+#[test]
+fn changed_output_after_handoff_seeks_the_incoming_recording() {
+    with_transition("output", Phase::Fading, |state, ring| {
+        state.position_ms.store(2000, Ordering::Relaxed);
+        let (producer, _consumer) = rtrb::RingBuffer::new(4096);
+        handle_command(state, Command::SetOutputFormat {
+            rate: 48_000, producer, generation: 1, acknowledged: None,
+        }, ring);
+        let voice = state.current.as_ref().unwrap();
+        assert_eq!(voice.info.title, "in");
+        assert!((voice.decoder.position_seconds() - 2.0).abs() < 0.05);
+        assert!(state.transition.is_none() && state.incoming.is_none());
+    });
+}
+
+#[test]
+fn a_primed_successor_survives_a_route_change_and_long_pause() {
+    with_transition("primed", Phase::Arming, |state, ring| {
+        prime_voice(state.incoming.as_mut().unwrap(), 44_100);
+        let (producer, _consumer) = rtrb::RingBuffer::new(4096);
+        handle_command(state, Command::SetOutputFormat {
+            rate: 48_000, producer, generation: 1, acknowledged: None,
+        }, ring);
+        let transition = state.transition.as_mut().unwrap();
+        assert_eq!(transition.fade_frames, 4 * 48_000);
+        transition.arm_deadline = Instant::now() - Duration::from_secs(1);
+        let incoming = state.incoming.as_ref().unwrap();
+        assert!(incoming.has_primed_audio());
+        assert!(incoming.emitted_position_seconds() < 0.05);
+        state.consider_start_fade();
+        assert!(state.incoming.is_some());
+        // A source with a stale duration reaches actual EOF before its planned fade.
+        state.current.as_mut().unwrap().finished = true;
+        state.consider_start_fade();
+        assert_eq!(state.current.as_ref().unwrap().info.title, "in");
+        assert!(state.transition.is_none());
+    });
+}
+
+#[test]
+fn explicit_resume_keeps_the_last_seconds_and_failed_load_stops_the_clock() {
+    with_transition("resume", Phase::Arming, |state, ring| {
+        let path = state.current.as_ref().unwrap().info.source.clone();
+        let mut request = SwapHarness::source(std::path::Path::new(&path), "resume", 96);
+        request.start_seconds = 6.0;
+        let (reply, result) = crossbeam_channel::bounded(1);
+        handle_command(state, Command::Load { request, reply }, ring);
+        result.try_recv().unwrap().unwrap();
+        assert!(state.position_ms.load(Ordering::Relaxed).abs_diff(6000) < 50);
+        let missing = std::path::Path::new(&path).with_file_name("missing.wav");
+        let request = SwapHarness::source(&missing, "invalid", 96);
+        let (reply, result) = crossbeam_channel::bounded(1);
+        handle_command(state, Command::Load { request, reply }, ring);
+        assert!(result.try_recv().unwrap().is_err());
+        assert!(!state.playing);
+        assert_eq!(state.state, crate::PlaybackState::Stopped);
+        assert_eq!(state.position_ms.load(Ordering::Relaxed), 0);
+        assert_eq!(state.duration_ms.load(Ordering::Relaxed), 0);
+    });
+}
+
 #[test]
 fn disabling_automix_releases_its_processing_but_keeps_user_speed() {
     let path =

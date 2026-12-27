@@ -2,14 +2,13 @@ import Foundation
 import SwiftUI
 import WidgetKit
 import AppIntents
+import ImageIO
 
 // The §9 widget, snapshot-driven per the parity contract: ready-to-play
 // state with no position, prev/next availability dimmed not removed, dark
 // gradient placeholder when there is no art, single-entry timeline pushed by
 // WidgetStatePublisher. The extension never links native-core and never
 // touches the network. Tapping opens the player (deep link §9).
-
-private let groupDefaults = UserDefaults(suiteName: "group.app.bitchord.BitChord")
 
 struct MediaWidgetEntry: TimelineEntry {
     let date: Date
@@ -31,7 +30,7 @@ struct MediaWidgetEntry: TimelineEntry {
 }
 
 struct MediaWidgetProvider: TimelineProvider {
-    func placeholder(in context: Context) -> MediaWidgetEntry { snapshot() }
+    func placeholder(in context: Context) -> MediaWidgetEntry { .empty }
 
     func getSnapshot(in context: Context, completion: @escaping (MediaWidgetEntry) -> Void) {
         completion(snapshot())
@@ -44,17 +43,18 @@ struct MediaWidgetProvider: TimelineProvider {
     }
 
     private func snapshot() -> MediaWidgetEntry {
-        guard let defaults = groupDefaults, let title = defaults.string(forKey: "widget.title") else {
-            return .empty
-        }
+        guard let container = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: WidgetSnapshot.group
+        ) else { return .empty }
+        guard let state = WidgetSnapshot.read(in: container) else { return .empty }
         return MediaWidgetEntry(
             date: .now,
-            title: title,
-            artist: defaults.string(forKey: "widget.artist") ?? "",
-            playing: defaults.bool(forKey: "widget.playing"),
-            canNext: defaults.bool(forKey: "widget.canNext"),
-            canPrevious: defaults.bool(forKey: "widget.canPrevious"),
-            artwork: defaults.string(forKey: "widget.artworkPath").flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) },
+            title: state.title,
+            artist: state.artist,
+            playing: state.playing,
+            canNext: state.canNext,
+            canPrevious: state.canPrevious,
+            artwork: state.artwork,
             hasSession: true
         )
     }
@@ -131,8 +131,8 @@ struct MediaWidgetView: View {
 
     @ViewBuilder
     private var artwork: some View {
-        if let data = entry.artwork, let image = platformImage(data) {
-            Image(platform: image)
+        if let data = entry.artwork, let image = thumbnail(data) {
+            Image(decorative: image, scale: 1)
                 .resizable()
                 .scaledToFill()
         } else {
@@ -149,21 +149,19 @@ struct MediaWidgetView: View {
     }
 }
 
-#if os(macOS)
-private func platformImage(_ data: Data) -> NSImage? { NSImage(data: data) }
-private extension Image {
-    init(platform image: NSImage) { self.init(nsImage: image) }
+private func thumbnail(_ data: Data) -> CGImage? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    let options: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: 192
+    ]
+    return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
 }
-#else
-private func platformImage(_ data: Data) -> UIImage? { UIImage(data: data) }
-private extension Image {
-    init(platform image: UIImage) { self.init(uiImage: image) }
-}
-#endif
 
 struct BitChordMediaWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "BitChordMediaWidget", provider: MediaWidgetProvider()) { entry in
+        StaticConfiguration(kind: WidgetSnapshot.kind, provider: MediaWidgetProvider()) { entry in
             MediaWidgetView(entry: entry)
         }
         .configurationDisplayName("BitChord")
@@ -191,7 +189,7 @@ struct WidgetTransportIntent: AppIntent {
     init(command: String) { self.command = command }
 
     func perform() async throws -> some IntentResult {
-        UserDefaults(suiteName: "group.app.bitchord.BitChord")?.set(command, forKey: "widget.command")
+        UserDefaults(suiteName: WidgetSnapshot.group)?.set(command, forKey: "widget.command")
         return .result()
     }
 }

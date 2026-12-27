@@ -5,6 +5,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class MediaRangeTest {
@@ -55,6 +56,32 @@ class MediaRangeTest {
         assertFails { validateAppendedRange(RawHttpBytes(206, ByteArray(4), contentRange = "nonsense"), 0, 8, 100) }
     }
 
+    @Test fun aKnownLengthDoesNotIdentifyTheReturnedBytes() {
+        for (range in listOf(null, "bytes 20-27/99999999999999999999", "bytes 20-27/9223372036854775808")) {
+            assertFailsWith<InvalidMediaRangeException> {
+                validateAppendedRange(RawHttpBytes(206, ByteArray(8), contentRange = range), 20, 8, 100)
+            }
+        }
+        assertFailsWith<InvalidMediaRangeException> {
+            validateAppendedRange(RawHttpBytes(206, ByteArray(8), contentRange = "bytes 20-27/100",
+                contentLength = 9), 20, 8, 100)
+        }
+        assertFailsWith<InvalidMediaRangeException> {
+            validateAppendedRange(RawHttpBytes(206, ByteArray(8), contentRange = "bytes 0-7/209715201"), 0, 8, null)
+        }
+    }
+
+    @Test fun aResumeLearnsAndEnforcesAnInitiallyUnknownSize() {
+        val range = mediaContentRange("Bytes 10-29/30", 10, null, 20, MAX_DIRECT_AUDIO_BYTES)
+        assertEquals(30L, range.total)
+        assertEquals(20L, range.length)
+        for (header in listOf("bytes 10-9/30", "bytes 10-30/30", "bytes 10-29/1073741825")) {
+            assertFailsWith<InvalidMediaRangeException> {
+                mediaContentRange(header, 10, null, null, MAX_DIRECT_AUDIO_BYTES)
+            }
+        }
+    }
+
     @Test fun onlyTruncationOfTheRequestedRecordingCanRetryTheSameOffset() {
         assertFailsWith<IncompleteMediaRangeException> {
             validateAppendedRange(RawHttpBytes(206, ByteArray(3), "audio/mp4",
@@ -68,5 +95,38 @@ class MediaRangeTest {
             validateAppendedRange(RawHttpBytes(206, ByteArray(3), "audio/mp4",
                 contentRange = "bytes 20-27/101"), 20, 8, 100)
         }
+    }
+
+    @Test fun incompleteFirstReadDoesNotRejectTheClient() {
+        for (bytes in listOf(null, ByteArray(0), ByteArray(1024))) {
+            val response = RawHttpBytes(206, bytes, "audio/mp4", "bytes 0-8191/8192", 8192)
+            assertFailsWith<IncompleteMediaRangeException> {
+                validateStreamRange(response, 0, 8192, null, "audio/mp4")
+            }
+        }
+        // Even a short body must describe the right recording and starting byte.
+        assertFailsWith<InvalidFirstMediaRangeException> {
+            validateStreamRange(RawHttpBytes(206, ByteArray(1024), "audio/mp4",
+                "bytes 1-8191/8192"), 0, 8192, null, "audio/mp4")
+        }
+        assertFailsWith<InvalidFirstMediaRangeException> {
+            validateStreamRange(RawHttpBytes(206, ByteArray(1024), "audio/mp4",
+                "bytes 0-1023/8192"), 0, 8192, null, "audio/mp4")
+        }
+    }
+
+    @Test fun aLaterRangeStillHasToMatchTheRequestedMediaFamily() {
+        assertFailsWith<InvalidMediaRangeException> {
+            validateStreamRange(RawHttpBytes(206, ByteArray(8), "video/mp4",
+                "bytes 8192-8199/8200"), 8192, 8, 8200, "audio/mp4")
+        }
+    }
+
+    @Test fun aCappedResumeIsProgressRatherThanATruncatedResponse() {
+        assertFalse(directResponseComplete(5000, 5000, 8000))
+        assertTrue(directResponseComplete(8000, 8000, 8000))
+        assertTrue(directResponseComplete(8000, null, null))
+        assertFailsWith<IncompleteMediaRangeException> { directResponseComplete(4999, 5000, 8000) }
+        assertFailsWith<InvalidMediaRangeException> { directResponseComplete(5001, 5000, 8000) }
     }
 }

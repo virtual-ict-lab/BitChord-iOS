@@ -1,8 +1,10 @@
 package com.music.bitchord.data.sources.addon
 
 import com.music.bitchord.data.DebugLog
+import com.music.bitchord.data.http.CredentialPolicy
 import com.music.bitchord.data.http.Http
 import com.music.bitchord.data.sources.percent
+import com.music.bitchord.data.sources.sourceUrl
 import com.music.bitchord.data.sources.module.SharedCalls
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -33,11 +35,13 @@ import kotlin.time.TimeSource
  * shaped by it survive across tracks — see [SourceRegistry]'s instance map and
  * [SharedCalls] for why sharing matters.
  */
-class AddonClient(rawBaseUrl: String, refreshSource: String? = null) {
+class AddonClient internal constructor(rawBaseUrl: String, refreshSource: String?, sessions: AddonRefresh) {
+    constructor(rawBaseUrl: String, refreshSource: String? = null) : this(rawBaseUrl, refreshSource, AddonRefresh())
 
     /** Where this addon lives, with `/manifest.json` and trailing slashes off. */
     val baseUrl: String = normalizeBase(rawBaseUrl)
-    private val refreshUrl = refreshSource?.trim()?.takeIf { it.isNotEmpty() }
+    private val renewal = refreshSource?.trim()?.takeIf { it.isNotEmpty() && baseUrl.isNotBlank() }
+        ?.let { sessions.attach(baseUrl, it) }
 
     private val json = Json {
         isLenient = true
@@ -140,7 +144,7 @@ class AddonClient(rawBaseUrl: String, refreshSource: String? = null) {
             // addon whose catalogue differs by tier would otherwise answer the
             // second one with the first one's rows.
             key = keyOf(trimmed, params.toString(), identity),
-            describe = { "addon search(${redact(baseUrl)}) q=\"$trimmed\" tier=$tier" },
+            describe = { "addon search(${redact(baseUrl)}) tier=$tier" },
         ) {
             fetch<AddonSearchResponse>(endpoint(listOf("search"), params + ("q" to trimmed)))
         }.map { it.tracks }
@@ -157,6 +161,7 @@ class AddonClient(rawBaseUrl: String, refreshSource: String? = null) {
      * entirely.
      */
     suspend fun stream(trackId: String, tier: String): Result<AddonStream> {
+        if (trackId.isBlank() || trackId == "." || trackId == "..") return Result.failure(AddonNotFound())
         val params = settingsFor(tier)
         val identity = cacheIdentity().getOrElse { return Result.failure(it) }
         return streams.get(
@@ -234,7 +239,7 @@ class AddonClient(rawBaseUrl: String, refreshSource: String? = null) {
     // A refreshed lease must not reuse a stream URL cached under an older lease,
     // even when the provider returns the same base URL with a new lifetime.
     private suspend fun cacheIdentity(): Result<String> =
-        runCatching { AddonRefresh.cacheIdentity(baseUrl, refreshUrl) }.onFailure {
+        runCatching { renewal?.cacheIdentity(baseUrl) ?: baseUrl }.onFailure {
             if (it is CancellationException) throw it
         }
 
@@ -251,16 +256,19 @@ class AddonClient(rawBaseUrl: String, refreshSource: String? = null) {
         return if (query.isEmpty()) "$base/$path" else "$base/$path?$query"
     }
 
-    private suspend inline fun <reified T> fetch(url: String): Result<T> =
-        runCatching { json.decodeFromString<T>(body(url)) }
-            .onFailure { failure ->
-                if (failure is CancellationException) throw failure
-                // A miss is not worth a line. Everything else is: this is the only
-                // place that knows why an addon didn't answer.
-                if (failure !is AddonNotFound) {
-                    DebugLog.w("addon call failed ${redact(url)}: ${failure.message}")
-                }
-            }
+    private suspend inline fun <reified T> fetch(url: String): Result<T> = try {
+        Result.success(json.decodeFromString<T>(body(url)))
+    } catch (failure: CancellationException) {
+        throw failure
+    } catch (failure: Exception) {
+        if (failure !is AddonNotFound) DebugLog.w("Addon call failed ${redact(url)}", failure)
+        // Transport and JSON exceptions may contain full URLs or response bodies.
+        Result.failure(when (failure) {
+            is AddonException, is AddonUnavailable, is AddonNotFound -> failure
+            is kotlinx.serialization.SerializationException -> AddonException("Invalid addon response")
+            else -> AddonUnavailable("The addon could not be reached")
+        })
+    }
 
     /**
      * One GET, with the addon's own back-pressure honoured.
@@ -279,27 +287,32 @@ class AddonClient(rawBaseUrl: String, refreshSource: String? = null) {
      */
     private suspend fun body(url: String): String = withContext(Dispatchers.Default) {
         var attempt = 0
-        var requestUrl = AddonRefresh.rewrite(url, baseUrl, refreshUrl)
+        var requestUrl = AddonRefresh.rewrite(url, baseUrl, renewal)
         var renewed = false
         while (true) {
-            quietUntil?.let { quiet ->
-                val remaining = quiet.elapsedNow()
-                if (remaining < MAX_QUIET) delay(remaining)
+            if (!CredentialPolicy.canSendCredentials(requestUrl)) {
+                throw AddonException("Use HTTPS for remote addon servers")
             }
+            quietUntil?.let { delay(remainingQuietTime(it)) }
 
             val wait = try {
-                val response = Http.getRaw(
+                val response = Http.getBytesRaw(
                     url = requestUrl,
                     headers = mapOf("Accept" to "application/json", "User-Agent" to USER_AGENT),
+                    maxBytes = MAX_DOCUMENT_BYTES + 1,
                     timeoutMillis = CALL_TIMEOUT_MS,
                 )
+                val bytes = response.body
+                if (bytes != null && bytes.size > MAX_DOCUMENT_BYTES && response.status in 200..299) {
+                    throw AddonException("Addon response is too large")
+                }
                 when {
                     response.status in 200..299 ->
-                        return@withContext response.body?.takeIf { it.isNotBlank() }
+                        return@withContext bytes?.decodeToString()?.takeIf { it.isNotBlank() }
                             ?: throw AddonException("Empty response")
-                    !renewed && refreshUrl != null && (response.status in listOf(401, 403, 410) ||
+                    !renewed && renewal != null && (response.status in listOf(401, 403, 410) ||
                         (response.status == 404 && url.substringBefore('?').endsWith("/manifest.json"))) -> {
-                        requestUrl = AddonRefresh.rewrite(url, baseUrl, refreshUrl, rejectedUrl = requestUrl)
+                        requestUrl = AddonRefresh.rewrite(url, baseUrl, renewal, rejectedUrl = requestUrl)
                         renewed = true
                         continue
                     }
@@ -313,8 +326,7 @@ class AddonClient(rawBaseUrl: String, refreshSource: String? = null) {
                     // always correct.
                     response.status >= 500 -> throw AddonUnavailable("HTTP ${response.status}")
                     response.status != 429 -> throw AddonException("HTTP ${response.status}")
-                    attempt >= MAX_RETRIES -> throw AddonUnavailable("This addon is rate limiting BitChord")
-                    else -> retryAfter(response.body, attempt)
+                    else -> retryAfter(response.retryAfter, bytes?.takeIf { it.size <= MAX_DOCUMENT_BYTES }?.decodeToString(), attempt)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -326,22 +338,16 @@ class AddonClient(rawBaseUrl: String, refreshSource: String? = null) {
                 throw e
             }
             quietUntil = TimeSource.Monotonic.markNow() + wait
+            if (attempt >= MAX_RETRIES) throw AddonUnavailable("This addon is rate limiting BitChord")
             attempt++
         }
         @Suppress("UNREACHABLE_CODE")
         throw AddonException("unreachable")
     }
 
-    /**
-     * How long to wait after a 429.
-     *
-     * `Retry-After` is a response *header*, which the shared `Http` seam does not
-     * currently surface, so the header is not available here and the exponential
-     * backoff stands on its own. Recorded rather than worked around: the honest fix
-     * is for [Http.getRaw] to carry response headers, which every caller of a
-     * rate-limited API would then get.
-     */
-    private fun retryAfter(body: String?, attempt: Int): Duration {
+    /** Some providers report the delay in their JSON body instead of a response header. */
+    private fun retryAfter(header: String?, body: String?, attempt: Int): Duration {
+        header?.trim()?.toLongOrNull()?.let { return it.seconds.coerceIn(BACKOFF_BASE, BACKOFF_CAP) }
         body?.let { text ->
             Regex("\"retryAfter\"\\s*:\\s*([0-9.]+)", RegexOption.IGNORE_CASE)
                 .find(text)?.groupValues?.get(1)?.toDoubleOrNull()
@@ -437,11 +443,12 @@ class AddonClient(rawBaseUrl: String, refreshSource: String? = null) {
          * line traceable to an addon at all and it is not the secret.
          */
         fun redact(url: String): String {
-            val scheme = url.substringBefore("://", missingDelimiterValue = "")
-            if (scheme.isEmpty()) return "***"
-            val host = url.substringAfter("://").substringBefore('/').substringBefore('?')
-            return "$scheme://$host/***"
+            val endpoint = sourceUrl(url) ?: return "***"
+            return "${endpoint.protocol.name}://${endpoint.host}/***"
         }
+
+        internal fun remainingQuietTime(until: TimeMark): Duration =
+            (-until.elapsedNow()).coerceIn(Duration.ZERO, MAX_QUIET)
 
         /**
          * How long a manifest is trusted.
@@ -470,6 +477,7 @@ class AddonClient(rawBaseUrl: String, refreshSource: String? = null) {
         private val BACKOFF_CAP: Duration = 8.seconds
         private val MAX_QUIET: Duration = 8.seconds
         private const val CALL_TIMEOUT_MS = 20_000L
+        private const val MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
         private const val USER_AGENT = "BitChord"
 
         /**

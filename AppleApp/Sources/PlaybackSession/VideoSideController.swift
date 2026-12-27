@@ -75,6 +75,7 @@ final class VideoSideController {
 
     deinit {
         timer?.invalidate()
+        loader?.cancelAll()
         if let failedObserver {
             NotificationCenter.default.removeObserver(failedObserver)
         }
@@ -90,6 +91,9 @@ final class VideoSideController {
     /// Called by transport events so a stopped timer can resume immediately
     /// when audio starts, changes rate, or seeks.
     func clockChanged() {
+        // The paused timer is stopped. A second scrub inside the playing
+        // seek cooldown must not be lost after the first seek completes.
+        if !clock.isPlaying() { lastSeekAt = 0 }
         tick()
     }
 
@@ -101,24 +105,32 @@ final class VideoSideController {
             detach()
             return
         }
+        guard VideoRangeDelivery.allowsSource(url) else {
+            self.side = side
+            self.timeMap = nil
+            fail()
+            return
+        }
+        let changedMap = self.timeMap != timeMap
         self.timeMap = timeMap
-        if self.side?.url == side.url, state == .failed {
+        let sameSource = self.side?.url == side.url && self.side?.headers == side.headers
+        if sameSource, state == .failed {
             // Keep the failure stable after releasing its item; repeated body
             // passes must not recreate and retry the same refused rendition.
             self.side = side
             return
         }
-        if self.side?.url == side.url, player.currentItem != nil {
+        if sameSource, player.currentItem != nil {
             // Keep the current item, including a failed one: a repeated body
             // pass must not rebuild (and retry) a video that already refused.
             self.side = side
-            tick()
+            if changedMap { clockChanged() } else { tick() }
             return
         }
         tearDownItem()
         self.side = side
         state = .loading
-        load(side, url: url, segmented: true)
+        load(side, url: url, segmented: VideoRangeDelivery.publicHeaders(side.headers))
     }
 
     /// One item for the side. `segmented`: through the rendition's segment
@@ -136,16 +148,17 @@ final class VideoSideController {
         } else if let chunked = loader.assetURL {
             asset = AVURLAsset(url: chunked)
         } else {
-            asset = AVURLAsset(url: url, options: options)
+            fail()
+            return
         }
         asset.resourceLoader.setDelegate(loader, queue: loader.queue)
         self.loader = loader
         let item = AVPlayerItem(asset: asset)
         let attachedAt = CACurrentMediaTime()
         PlaybackDebugLog.shared.record(
-            "video sync: loading \(side.width ?? 0)x\(side.height ?? 0) itag \(side.itag ?? 0) via \(side.clientName) "
+            "video sync: loading \(side.width ?? 0)x\(side.height ?? 0) itag \(side.itag ?? 0) "
                 + "\(segmented ? "segmented" : "whole"), "
-                + "headers \(side.headers.keys.sorted().joined(separator: ",")), throttled=\(side.hasNParameter)"
+                + "header count \(side.headers.count), throttled=\(side.hasNParameter)"
         )
         // Install the observers before assigning the item: a cached item can be
         // ready immediately, and each callback checks item identity after hopping.
@@ -161,11 +174,10 @@ final class VideoSideController {
                     self.lastSeekAt = 0
                     self.tick()
                 case .failed:
-                    PlaybackDebugLog.shared.record(
-                        "video sync: the item failed: \(item.error.map { String(describing: $0) } ?? "no error")"
-                    )
+                    PlaybackDebugLog.shared.record("video sync: the item failed, code=\((item.error as NSError?)?.code ?? 0)")
                     if segmented {
                         self.tearDownItem()
+                        self.state = .loading
                         self.load(side, url: url, segmented: false)
                     } else {
                         self.fail()
@@ -250,9 +262,9 @@ final class VideoSideController {
             lastSeekAt = now
             let time = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
             let tolerance = CMTime(seconds: 0.05, preferredTimescale: 600)
-            player.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
+            player.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self, weak item] finished in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, let item, self.player.currentItem === item else { return }
                     self.isSeeking = false
                     if finished {
                         let took = CACurrentMediaTime() - now
@@ -307,7 +319,9 @@ final class VideoSideController {
         failedObserver = nil
         stopTimer()
         player.pause()
+        player.currentItem?.cancelPendingSeeks()
         player.replaceCurrentItem(with: nil)
+        loader?.cancelAll()
         loader = nil
         isSeeking = false
         lastSeekAt = 0

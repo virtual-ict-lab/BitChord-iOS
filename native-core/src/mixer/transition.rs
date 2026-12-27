@@ -181,10 +181,7 @@ impl MixerState {
                     }
                     transition.plan = request.plan;
                 }
-                log::info!(
-                    "retargeted armed transition to {} fade={fade_s:.1}s",
-                    voice.info.source
-                );
+                log::info!("retargeted armed transition fade={fade_s:.1}s");
                 self.incoming = Some(voice);
             }
             Err(e) => {
@@ -230,12 +227,11 @@ impl MixerState {
             if !self.warned_no_duration {
                 self.warned_no_duration = true;
                 log::warn!(
-                    "no transition can be scheduled for {:?}: neither the container nor the \
+                    "no transition can be scheduled: neither the container nor the \
                      caller knows how long it is, so there is no end to schedule against. The \
                      next track will be cut in at the end rather than mixed. Pass \
                      LoadRequest.durationSeconds, or have the planner set \
-                     TransitionPlan.outgoing_duration_seconds.",
-                    current.info.title,
+                     TransitionPlan.outgoing_duration_seconds."
                 );
             }
             return;
@@ -274,7 +270,7 @@ impl MixerState {
                 if !voice.has_primed_audio() {
                     return;
                 }
-                log::info!("armed next track: {}", request.title);
+                log::info!("armed next track");
                 self.incoming = Some(voice);
                 self.transition = Some(TransitionState {
                     phase: Phase::Arming,
@@ -291,7 +287,7 @@ impl MixerState {
             Err(e) => {
                 // Upstream gives up and lets the queue move on plainly: a
                 // missed crossfade rather than a broken one.
-                log::warn!("arm failed for {}: {e}", request.title);
+                log::warn!("arm failed: {e}");
                 self.events
                     .error(format!("could not prepare next track: {e}"));
                 self.transition = None;
@@ -375,14 +371,20 @@ impl MixerState {
         let Some(incoming) = &self.incoming else {
             return;
         };
-        if Instant::now() > t.arm_deadline {
-            // Incoming never became ready; queue moves on plainly.
-            log::warn!("arm timeout; dropping transition");
-            self.incoming = None;
-            self.transition = None;
+        if !incoming.has_primed_audio() {
+            // The deadline applies only to preparation. Pausing longer than
+            // the timeout must not discard a successor that is already ready.
+            if Instant::now() > t.arm_deadline {
+                log::warn!("arm timeout; dropping transition");
+                self.incoming = None;
+                self.transition = None;
+            }
             return;
         }
-        if !incoming.has_primed_audio() {
+        if current.finished && !current.has_primed_audio() {
+            // A stale duration hint may put the scheduled fade beyond EOF.
+            // With no outgoing samples left, hand off the primed cue now.
+            self.promote_incoming();
             return;
         }
         let fade_s = t.fade_frames as f64 / self.device_rate as f64;
@@ -421,7 +423,7 @@ impl MixerState {
         }
         voice.set_plan_rate(voice.base_plan_rate);
         let info = voice.info.clone();
-        log::info!("fade start + handoff: {}", info.title);
+        log::info!("fade start + handoff");
         self.duration_ms
             .store((info.duration_seconds * 1000.0) as u64, Ordering::Relaxed);
         // G's open point: a route or loudness-mode change between arm and
@@ -664,23 +666,16 @@ impl MixerState {
                     }
                     // Condition in-place source swap on Pearson correlation rho >= 0.85
                     // so mismatched recordings/transcodes do not cut over.
-                    if let Some(rho) = correlation {
-                        if rho < 0.85 {
-                            if let Ok(mut nerd) = self.nerd.lock() {
-                                nerd.swap_accepted = Some(false);
-                            }
-                            log::warn!(
-                                "source swap rejected: rho={rho:.4} < 0.85 \
-                                 (mismatched recording or transcode)"
-                            );
-                            self.incoming = None;
-                            if let Some(current) = &mut self.current {
-                                current.gain = 1.0;
-                                current.filter.open();
-                            }
-                            self.transition = None;
-                            return;
-                        }
+                    // A candidate can align for its first packets and still
+                    // be truncated. Never replace a usable voice with one
+                    // that has run dry, or with an unmeasurable match.
+                    let drained = self.incoming.as_ref().is_none_or(|voice| {
+                        voice.finished && !voice.has_primed_audio()
+                    });
+                    if drained || !correlation.is_some_and(|rho| rho.is_finite() && rho >= 0.85) {
+                        log::warn!("source swap rejected: drained={drained} correlation={correlation:?}");
+                        self.reject_pending_swap();
+                        return;
                     }
                 }
                 if let Some(mut incoming) = self.incoming.take() {

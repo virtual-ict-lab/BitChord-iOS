@@ -86,9 +86,9 @@ enum PlaybackLatencySignposts {
         category: "PlaybackLatency"
     )
 
-    static func record(_ name: StaticString, entryID: String, elapsed: TimeInterval) {
+    static func record(_ name: StaticString, elapsed: TimeInterval) {
         os_signpost(.event, log: log, name: name,
-                    "%{public}@ elapsed_ms=%{public}.1f", entryID as NSString, elapsed * 1_000)
+                    "elapsed_ms=%{public}.1f", elapsed * 1_000)
     }
 }
 
@@ -123,7 +123,15 @@ final class PlaybackController {
             if state == .stopped { liveSearchQueue = nil }
             // Recovery can resume without a new track/load notification.
             // The same hook reconciles activity for pause, stop and buffering.
-            if oldValue != state { publishPresence() }
+            if oldValue != state {
+                publishPresence()
+                // Waiting for the network/search, Dolby pauses and natural
+                // stops do not always produce another native state callback.
+                if state != .playing {
+                    widgetPublisher.publish(entry: current, isPlaying: false,
+                                            canNext: canPlayNext, canPrevious: canPlayPrevious)
+                }
+            }
         }
     }
     var current: QueueEntry?
@@ -258,6 +266,10 @@ final class PlaybackController {
     /// The listener paused while the track was still loading: finish the load,
     /// then sit paused at its start instead of discarding it.
     var holdAfterLoad = false
+    /// A held load or a pending audio-session reactivation is not audible.
+    @ObservationIgnored var pendingStartGeneration: UInt64?
+    /// Ordinary resumes must not start another history/scrobble session.
+    @ObservationIgnored var pendingFirstListenGeneration: UInt64?
     /// A failed source needs a new lookup even after its automatic skip window ends.
     var failedSources = PlaybackFailureHistory()
     /// Tracks stepped over in a row; bounded so a dead network does not walk
@@ -514,6 +526,7 @@ final class PlaybackController {
     var pendingAutomixPlan: TransitionPlanRec?
     var upgradeFor: String?
     @ObservationIgnored var qualityUpgradeTask: Task<Void, Never>?
+    @ObservationIgnored var qualityUpgradeJobID = UUID()
     var mixFadeUntil: Date?
 
     /// Id the engine currently has loaded — nil after a cold restore until Play.
@@ -642,6 +655,7 @@ final class PlaybackController {
         })
         #endif
         AudioRouteState.shared.refresh()
+        _ = qualityRoute.observe(kind: AudioRouteState.shared.kind, carriesLossless: AudioRouteState.shared.carriesLossless)
         syncSkipMixEnabled()
         routeObservers += AudioSessionManager.observeSpatialCapabilities { [weak self] enabled in
             Task { @MainActor in
@@ -701,6 +715,7 @@ final class PlaybackController {
                !(self.isPlaying && PartyCoordinator.shared.session.current.playback.isPlaying) { return }
             guard !self.isBuffering else { return }
             if self.isPlaying {
+                guard self.pendingStartGeneration != self.playGeneration else { return }
                 // Selecting a secondary native card can send Play while the
                 // engine is already playing. Re-anchor its actual snapshot and
                 // honor that focus request without toggling playback off.
@@ -731,7 +746,7 @@ final class PlaybackController {
             let selection = self.playGeneration
             await self.playbackStartTask?.value
             guard self.resumeGeneration == intent, self.playGeneration == selection,
-                  self.isPlaying else { throw CancellationError() }
+                  self.isPlaying, self.pendingStartGeneration != selection else { throw CancellationError() }
         }
 #endif
         nowPlaying.onPause = { [weak self] in
@@ -753,8 +768,9 @@ final class PlaybackController {
         // session was up never gets pulled, so the track played in silence.
         QualityUpgrade.forgetLastSession()
         restoreSession()
-        let token = PlatformSettings.shared.getSecret(key: "discord_token") ?? ""
-        if !token.isEmpty { DiscordGateway.shared.connect(token: token) }
+        if current == nil {
+            widgetPublisher.publish(entry: nil, isPlaying: false, canNext: false, canPrevious: false)
+        }
     }
 
     func startEngineIfNeeded() {
@@ -845,7 +861,7 @@ final class PlaybackController {
                 for event in drainTechnicalEvents() { self.debugLog.record(event) }
                 self.pollWidgetCommands()
                 #if os(iOS)
-                if self.isPlaying, !self.wasInterrupted,
+                if self.isPlaying, !self.wasInterrupted, self.pendingStartGeneration != self.playGeneration,
                    self.dolbyRenderer == nil, let loaded = self.engineLoadedId, loaded == self.current?.id {
                     let health = self.engine.outputHealth()
                     let now = ProcessInfo.processInfo.systemUptime
@@ -870,8 +886,11 @@ final class PlaybackController {
                 }
                 #endif
                 self.retryArtworkAfterNetworkChange()
+                // A resume waiting for activation cannot make progress. Do
+                // not mistake that wait for a stream failure or listening time.
+                if self.isPlaying, self.pendingStartGeneration == self.playGeneration { return }
                 self.pollStreamRecovery()
-                guard self.state == .playing else { return }
+                guard self.state == .playing, self.pendingStartGeneration != self.playGeneration else { return }
                 // Load/handoff snapshots precede the first rendered chunk. Refresh
                 // engine evidence as playback changes; do not display that stale snapshot.
                 if self.dolbyRenderer == nil {
@@ -948,6 +967,32 @@ final class PlaybackController {
         lastError = "Audio session could not activate: \(error)"
     }
 
+    @ObservationIgnored private var qualityRoute = PlaybackQualityRoute()
+    @ObservationIgnored private var routeUpgradeGeneration: (selection: UInt64, handoff: UInt64)?
+
+    /// A disconnect can pause playback before activation completes. Keep the
+    /// re-offer for the same selection until a successful activation or resume.
+    func resumeQualitySearchAfterRouteChange() {
+        guard let generation = routeUpgradeGeneration, pendingStartGeneration != playGeneration else { return }
+        routeUpgradeGeneration = nil
+        guard generation.selection == playGeneration, generation.handoff == handoffGeneration,
+              isPlaying, dolbyRenderer == nil,
+              let entry = current, engineLoadedId == entry.id,
+              AudioRouteState.shared.carriesLossless,
+              PlaybackCodecCapabilities.shared.allowLosslessSources else { return }
+        // Cancel only an old provider query. A verified swap may already have
+        // been handed to the mixer, and Bluetooth does not veto lossless sources.
+        if upgradeFor == entry.id, QualityUpgrade.isPending(entry.id) {
+            qualityUpgradeTask?.cancel()
+            // A provider may ignore cancellation. Release its slot now so
+            // the new route can start its own query without waiting for it.
+            qualityUpgradeTask = nil
+            upgradeFor = nil
+        }
+        QualityUpgrade.resetAutomaticAttemptForRoute(entry.id)
+        lookForBetterCopy(entry, codec: nerd?.codec ?? "", kbps: nerd?.kbps ?? 0)
+    }
+
     /// The output route moved under us — AirPods put down, a device connected,
     /// the route reconfigured.
     ///
@@ -965,7 +1010,12 @@ final class PlaybackController {
     private var routeRecoveryGeneration: UInt64 = 0
     private func outputRouteChanged() {
         let route = AudioRouteState.shared
-        let returnedFromBluetooth = route.previousKind.lowercased().contains("bluetooth") && route.carriesLossless
+        let returnedFromBluetooth = qualityRoute.observe(kind: route.kind, carriesLossless: route.carriesLossless)
+        if returnedFromBluetooth {
+            routeUpgradeGeneration = (playGeneration, handoffGeneration)
+        } else if !route.carriesLossless {
+            routeUpgradeGeneration = nil
+        }
         routeRecoveryGeneration &+= 1
         let recovery = routeRecoveryGeneration
         guard started, state == .playing else { return }
@@ -1007,13 +1057,10 @@ final class PlaybackController {
                             #endif
                         }
                     }
-                    if returnedFromBluetooth, let entry = self.current {
-                        QualityUpgrade.resetAutomaticAttemptForRoute(entry.id)
-                        self.lookForBetterCopy(entry, codec: self.nerd?.codec ?? "", kbps: self.nerd?.kbps ?? 0)
-                    }
+                    self.resumeQualitySearchAfterRouteChange()
                     self.nowPlaying.requestPrimaryIfPossible(reason: "route activation")
                 } catch {
-                    NSLog("[BitChord] output rebuild after route change failed: \(error)")
+                    NSLog("[BitChord] output rebuild after route change failed")
                 }
             }
         }

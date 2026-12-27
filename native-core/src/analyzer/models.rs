@@ -79,7 +79,7 @@ pub fn configure(beat_path: &str, vocal_path: &str) -> bool {
             } else {
                 match Model::load_file(beat_path) {
                     Ok(model) => {
-                        log::info!("automix: loaded beat model from {beat_path}");
+                        log::info!("automix: loaded beat model");
                         Some(model)
                     }
                     Err(err) => {
@@ -98,7 +98,7 @@ pub fn configure(beat_path: &str, vocal_path: &str) -> bool {
             } else {
                 match Model::load_file(vocal_path) {
                     Ok(model) => {
-                        log::info!("automix: loaded vocal model from {vocal_path}");
+                        log::info!("automix: loaded vocal model");
                         Some(model)
                     }
                     Err(err) => {
@@ -250,17 +250,21 @@ mod tests {
         assert_eq!(INFERENCE_THREADS.with(Cell::get), 2);
     }
 
+    fn dev_model(variable: &str, file: &str) -> Option<Model> {
+        let override_path = std::env::var_os(variable);
+        let path = override_path.as_ref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/models").join(file)
+        });
+        if override_path.is_none() && !path.exists() {
+            eprintln!("skip: {file} not present (run scripts/fetch-automix-models.sh)");
+            return None;
+        }
+        Some(Model::load_file(path).unwrap_or_else(|err| panic!("{file} should load: {err}")))
+    }
+
     #[test]
     fn load_beat_model_from_dev_cache() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/fixtures/models/beat_this.onnx"
-        );
-        if !std::path::Path::new(path).is_file() {
-            eprintln!("skip: {path} not present (run scripts/fetch-automix-models.sh)");
-            return;
-        }
-        let model = Model::load_file(path).expect("beat model should load");
+        let Some(model) = dev_model("AUTOMIX_BEAT_MODEL", "beat_this.onnx") else { return };
         assert!(!model.input_ids().is_empty());
         assert!(
             model.output_ids().len() >= 2,
@@ -292,35 +296,29 @@ mod tests {
                 None,
             )
             .expect("beat dummy infer");
-        assert!(flatten_f32(&outputs[0]).map(|v| v.len()).unwrap_or(0) >= frames);
+        for output in &outputs[..2] {
+            let logits = flatten_f32(output).expect("float beat and downbeat outputs");
+            assert!(logits.len() >= frames && logits.iter().all(|value| value.is_finite()));
+        }
     }
 
     #[test]
     fn load_vocal_model_from_dev_cache() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/fixtures/models/vocals_umxhq_int8.onnx"
-        );
-        if !std::path::Path::new(path).is_file() {
-            eprintln!("skip: {path} not present (run scripts/fetch-automix-models.sh)");
-            return;
-        }
-        match Model::load_file(path) {
-            Ok(model) => {
-                eprintln!(
-                    "vocal inputs={} outputs={} params={}",
-                    model.input_ids().len(),
-                    model.output_ids().len(),
-                    model.total_params()
-                );
-                for (i, id) in model.input_ids().iter().enumerate() {
-                    let info = model.node_info(*id).unwrap();
-                    eprintln!("  in[{i}] {:?} {:?}", info.name(), info.shape());
-                }
-            }
-            Err(err) => {
-                eprintln!("vocal model did not load ({err}); Automix continues without a mask");
-            }
-        }
+        use super::super::vocal::{BINS, CHANNELS, FIXED_FRAMES};
+        let Some(model) = dev_model("AUTOMIX_VOCALS_MODEL", "vocals_umxhq_int8.onnx") else { return };
+        assert_eq!(model.input_ids().len(), 1);
+        assert_eq!(model.output_ids().len(), 1);
+        let shape = [1, CHANNELS, BINS, FIXED_FRAMES];
+        let count = CHANNELS * BINS * FIXED_FRAMES;
+        let tensor = rten_tensor::NdTensor::from_data(shape, vec![0.01f32; count]);
+        let outputs = model.run(
+            vec![(model.input_ids()[0], tensor.into())],
+            model.output_ids(),
+            Some(run_options()),
+        ).expect("vocal dummy infer");
+        let data = flatten_f32(&outputs[0]).expect("float vocal output");
+        assert_eq!(data.len(), count);
+        assert!(data.iter().all(|value| value.is_finite()));
+        eprintln!("vocal dummy infer: {} finite values", data.len());
     }
 }

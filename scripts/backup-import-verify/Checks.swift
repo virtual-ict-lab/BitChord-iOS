@@ -52,15 +52,54 @@ enum ArtistFacts { static let genresEnabled = false }
         }
         let t = ListeningStore.Track(id: "track", title:"Title", artist:"Artist", ms:1, plays:0)
         let invalid = ["", "{", "null", "[]", "{}", #"{"prefs":1}"#, #"{"app":"other","prefs":{"a":"b"}}"#,
+            #"{"version":true,"prefs":{"theme_mode":"light"}}"#,
+            wrapper(["version":3, "months":[], "tracks":[:], "days":[:]]),
+            wrapper(["version":2, "months":[]]),
+            wrapper(["months":"damaged", "tracks":[:], "days":[:]]),
             wrapper("not history"), wrapper(["months": [month("2026-13")], "version": 2]),
             wrapper(["months": [month("2026-01"),month("2026-01")], "version": 2]),
             wrapper(["months": [month("2026-01", tracks:[t,t])], "version": 2])]
         for raw in invalid {
             check(!BitChordBackup.importText(raw), "malformed or unrecognized backup rejected")
         }
+        let hugeSetting = String(repeating: "x", count: 1_048_576)
+        check(!BitChordBackup.importText("{\"theme_mode\":\"\(hugeSetting)\"}"),
+              "over-limit preferences do not cross the settings bridge")
+        let file = sandbox.appendingPathComponent("settings.json")
+        try Data(#"{"theme_mode":"light"}"#.utf8).write(to: file)
+        let selectedLink = sandbox.appendingPathComponent("settings-link.json")
+        try files.createSymbolicLink(at: selectedLink, withDestinationURL: file)
+        check(!BitChordBackup.importFile(selectedLink), "settings importer refuses a link to a valid backup")
+        let oversized = try FileHandle(forWritingTo: file)
+        try oversized.truncate(atOffset: UInt64(BitChordBackup.maximumBytes + 1))
+        try oversized.close()
+        check(!BitChordBackup.importFile(file) && !BitChordBackup.importFile(folder),
+              "over-limit files and directories are refused before restore")
         check(settings.writes == 0 && (try? Data(contentsOf: old)) == original,
               "validation leaves preferences and monthly history intact")
         let good = wrapper(["months":[month("2026-08", tracks:[t])], "version":2])
+        let previous = folder.appendingPathExtension("previous")
+        try files.createDirectory(at: previous, withIntermediateDirectories: false)
+        let priorNote = previous.appendingPathComponent("prior.json")
+        try original.write(to: priorNote)
+        check(!BitChordBackup.importText(good) && settings.writes == 0 && (try? Data(contentsOf: priorNote)) == original,
+              "an existing rollback directory cannot be deleted to make room for another restore")
+        try files.removeItem(at: previous)
+        let savedFolder = sandbox.appendingPathComponent("saved", isDirectory: true)
+        try files.moveItem(at: folder, to: savedFolder)
+        try files.createSymbolicLink(at: folder, withDestinationURL: savedFolder)
+        check(!BitChordBackup.importText(good) && settings.writes == 0 && (try? Data(contentsOf: old)) == original,
+              "restore cannot replace a linked history directory")
+        try files.removeItem(at: folder)
+        try files.moveItem(at: savedFolder, to: folder)
+        let linkedMonth = folder.appendingPathComponent("2025-03.json")
+        try files.createSymbolicLink(at: linkedMonth, withDestinationURL: old)
+        check(!BitChordBackup.importText(good) && settings.writes == 0 && (try? Data(contentsOf: old)) == original,
+              "a linked month cannot be followed or removed by restore")
+        try files.removeItem(at: linkedMonth)
+        let damaged = folder.appendingPathComponent("2025-05.json")
+        try Data("truncated".utf8).write(to: damaged)
+        check(BitChordBackup.exportText() == nil, "a corrupted month prevents silent export of partial history")
         settings.accept = false
         check(!BitChordBackup.importText(good), "a refused settings import is reported")
         let restored = folder.appendingPathComponent("2026-08.json")
@@ -71,11 +110,15 @@ enum ArtistFacts { static let genresEnabled = false }
               "valid history and preferences are restored together")
         check(WebDavStore.shared.changes == 1 && (try? String(contentsOf: keep, encoding: .utf8)) == "test",
               "an imported share invalidates the old listing and preserves unrelated files")
-        check(BitChordBackup.importText(#"{"theme_mode":"system"}"#) && files.fileExists(atPath: restored.path),
+        let preserved = try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        check(preserved.contains { $0.lastPathComponent.hasPrefix("damaged-2025-05-") && (try? Data(contentsOf: $0)) == Data("truncated".utf8) },
+              "a damaged month survives a successful restore as a separate file")
+        try Data(#"{"theme_mode":"system"}"#.utf8).write(to: file)
+        check(BitChordBackup.importFile(file) && files.fileExists(atPath: restored.path),
               "legacy preference-only imports preserve history")
         check(BitChordBackup.importText(wrapper([String: String]())) && files.fileExists(atPath: restored.path),
               "older empty-history placeholder preserves history")
-        let exported = BitChordBackup.exportText()
+        guard let exported = BitChordBackup.exportText() else { fatalError("cannot export valid history") }
         check(exported.components(separatedBy: "replay_genres").count == 2,
               "backup exports the Replay setting once")
         let blocked = sandbox.appendingPathComponent("blocked")
@@ -111,6 +154,9 @@ enum ArtistFacts { static let genresEnabled = false }
         let oldMirror = UserDefaults.standard.data(forKey: "listening_stats_v1")
         check(BitChordBackup.importText(wrapper(["months":[month(key, tracks:[t])], "version":2])),
               "a backup can replace the open month while a save is scheduled")
+        sample(12)
+        check(listening.smartPlaylistHistory()["old-play"] == nil,
+              "a first post-restore sample does not count pre-restore listening time")
         let reopened = ListeningStore().smartPlaylistHistory()
         check(reopened["track"] != nil && reopened["old-play"] == nil,
               "an immediate relaunch uses the restored all-time history before the debounced save")

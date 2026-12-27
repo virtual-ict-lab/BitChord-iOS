@@ -10,12 +10,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.sync.Mutex
 import com.music.bitchord.data.library.LocalMusicSort
 import com.music.bitchord.data.library.LocalViewType
 import com.music.bitchord.data.lyrics.LyricsSource
 import com.music.bitchord.data.lyrics.normalizePaxSenixApiKey
 import com.music.bitchord.data.remote.WebDavConfig
+import com.music.bitchord.data.scrobbling.LastFM
 import com.music.bitchord.data.webdav.WebDavCredentialScope
+import io.ktor.http.Url
 
 /** Providers enabled for a fresh install; explicit saved choices are handled separately. */
 internal fun defaultEnabledLyricsSources(): Set<LyricsSource> =
@@ -78,7 +81,170 @@ enum class DownloadQuality(val maxKbps: Int, val keepsLossless: Boolean, val lab
     }
 }
 
-internal class WebDavConnection(val url: String, val username: String, val password: String)
+internal class WebDavConnection(val url: String, val username: String, credential: SecretRead) {
+    val credentialAvailable = credential.available
+    val password = if (credentialAvailable) credential.value.orEmpty() else ""
+    // Cache entries retain only this per-connection identity, never the credentials.
+    val artworkScope = Any()
+}
+
+/** Keep a failed read distinct from a confirmed anonymous account. The same
+ * lock covers late reads and account changes, so a retry cannot publish a
+ * replacement password against the previous server. */
+internal class WebDavSettings(
+    initialUrl: String,
+    initialUsername: String,
+    private val readCredential: () -> SecretRead,
+    private val persistUrl: (String) -> Unit,
+    private val persistUsername: (String) -> Unit,
+) {
+    private val edits = Mutex()
+    private val active = MutableStateFlow(WebDavConnection(initialUrl, initialUsername, readCredential()))
+    private val currentUrl = MutableStateFlow(initialUrl)
+    private val currentUsername = MutableStateFlow(initialUsername)
+    private val currentPassword = MutableStateFlow(active.value.password)
+    val url = currentUrl.asStateFlow()
+    val username = currentUsername.asStateFlow()
+    val password = currentPassword.asStateFlow()
+
+    val connection: WebDavConnection get() {
+        if (active.value.credentialAvailable || !edits.tryLock()) return active.value
+        return try { readIfNeeded() } finally { edits.unlock() }
+    }
+
+    private fun readIfNeeded(): WebDavConnection {
+        val previous = active.value
+        if (previous.credentialAvailable) return previous
+        val credential = readCredential()
+        if (!credential.available) return previous
+        val restored = WebDavConnection(previous.url, previous.username, credential)
+        active.value = restored
+        currentPassword.value = restored.password
+        return restored
+    }
+
+    fun save(url: String, username: String, password: String?, writeCredential: (String?) -> Boolean): Boolean {
+        if (url.isNotEmpty() && !WebDavConfig.isConfigured(url)) return false
+        val normalizedUrl = WebDavConfig.normalizeUrl(url)
+        val trimmedUsername = username.trim()
+        if (trimmedUsername.any { it.isISOControl() } || !edits.tryLock()) return false
+        try {
+            val previous = if (password == null) readIfNeeded() else active.value
+            // A blank form must not commit an unknown credential as empty, even
+            // when the Keychain becomes writable between reading and saving.
+            if (password == null && !previous.credentialAvailable) return false
+            val sameAccount = WebDavCredentialScope.mayReuse(previous.url, previous.username, normalizedUrl, trimmedUsername)
+            val replacement = password ?: if (sameAccount) null else ""
+            if (replacement != null) {
+                val detach = !sameAccount && replacement.isNotEmpty() && previous.url.isNotEmpty()
+                if (detach) persistUrl("")
+                if (!writeCredential(replacement.ifEmpty { null })) {
+                    if (detach) persistUrl(previous.url)
+                    return false
+                }
+            }
+            persistUsername(trimmedUsername)
+            persistUrl(normalizedUrl)
+            val next = WebDavConnection(normalizedUrl, trimmedUsername, SecretRead(replacement ?: previous.password, true))
+            active.value = next
+            currentPassword.value = next.password
+            currentUsername.value = next.username
+            currentUrl.value = next.url
+            return true
+        } finally {
+            edits.unlock()
+        }
+    }
+}
+
+/** A custom source's path can contain an access token. Prefer the Keychain, and
+ * erase the legacy preference only when there is a durable replacement. */
+internal fun migrateCustomSourceUrl(
+    legacy: String,
+    saved: SecretRead,
+    write: (String) -> Boolean,
+    removeLegacy: () -> Unit,
+): SecretRead {
+    if (!saved.available) return SecretRead(null, false)
+    val current = saved.value ?: legacy.trim()
+    if (legacy.isNotEmpty()) {
+        if (saved.value == null && current.isNotEmpty() && !write(current)) return SecretRead(null, false)
+        removeLegacy()
+    }
+    return SecretRead(current.ifEmpty { null }, true)
+}
+
+/** Retry a deferred migration when a source is next needed after device unlock.
+ * An explicit edit, including deletion, supersedes any pending migration. */
+internal class CustomSourceSetting(
+    private val key: String,
+    readLegacy: (String) -> String,
+    private val removeLegacy: (String) -> Unit,
+    readSecret: (String) -> SecretRead = PlatformSettings::readSecret,
+    writeSecret: (String, String?) -> Boolean = PlatformSettings::writeSecret,
+) {
+    private val credential = IntegrationCredential(
+        key,
+        read = { name ->
+            migrateCustomSourceUrl(
+                readLegacy(name), readSecret(name),
+                write = { writeSecret(name, it) },
+                removeLegacy = { removeLegacy(name) },
+            )
+        },
+        write = writeSecret,
+    )
+
+    init { credential.state } // Try to remove the legacy preference at launch.
+    val url: StateFlow<String> get() = credential.state
+    fun save(value: String): Boolean = credential.save(value) { removeLegacy(key) }
+}
+
+/**
+ * Keep the previous usable value until Keychain commits an edit. A locked
+ * first read is retried on access after the device is unlocked.
+ */
+internal class IntegrationCredential(
+    private val key: String,
+    private val read: (String) -> SecretRead = PlatformSettings::readSecret,
+    private val write: (String, String?) -> Boolean = PlatformSettings::writeSecret,
+) {
+    private val edits = Mutex()
+    private val current = MutableStateFlow("")
+    private val view = current.asStateFlow()
+    private var loaded = false
+
+    val state: StateFlow<String> get() {
+        if (!edits.tryLock()) return view
+        try {
+            if (!loaded) {
+                val result = read(key)
+                if (result.available) {
+                    current.value = result.value.orEmpty()
+                    loaded = true
+                }
+            }
+            return view
+        } finally {
+            edits.unlock()
+        }
+    }
+
+    fun save(value: String, afterCommit: (changed: Boolean) -> Unit = {}): Boolean {
+        if (!edits.tryLock()) return false
+        try {
+            val trimmed = value.trim()
+            if (!write(key, trimmed.ifEmpty { null })) return false
+            val changed = !loaded || current.value != trimmed
+            current.value = trimmed
+            loaded = true
+            afterCommit(changed)
+            return true
+        } finally {
+            edits.unlock()
+        }
+    }
+}
 
 /**
  * The signed-in account, as far as the settings tier needs to describe it.
@@ -104,6 +270,8 @@ object AppSettings {
 
     private const val KEY_LISTEN_SERVER = "listen_together_server"
     private const val KEY_LISTEN_NICKNAME = "listen_together_nickname"
+    private const val KEY_CUSTOM_SOURCE = "custom_source_url"
+    private const val KEY_ARTIST_ENDPOINT = "artist_signatures_wikimedia_url"
 
     // The same key names upstream uses, so a settings dump reads the same across ports.
     private const val KEY_WEBDAV_URL = "webdav_url"
@@ -155,10 +323,11 @@ object AppSettings {
         settings.putBoolean("skip_silence", value)
     }
 
-    private val _playbackSpeed = MutableStateFlow(settings.getFloat("playback_speed", 1.0f))
+    private fun Float.playbackRate() = takeIf { it.isFinite() }?.coerceIn(0.5f, 2.0f) ?: 1.0f
+    private val _playbackSpeed = MutableStateFlow(settings.getFloat("playback_speed", 1.0f).playbackRate())
     val playbackSpeed: StateFlow<Float> = _playbackSpeed.asStateFlow()
     fun setPlaybackSpeed(value: Float) {
-        _playbackSpeed.value = value.coerceIn(0.5f, 2.0f)
+        _playbackSpeed.value = value.playbackRate()
         settings.putFloat("playback_speed", _playbackSpeed.value)
     }
 
@@ -417,14 +586,9 @@ object AppSettings {
      * the scrobbling tokens. Readable from the settings *list* as well, so a value
      * written before the split still works.
      */
-    private val _paxSenixApiKey = MutableStateFlow(settings.getSecret("paxsenix_api_key").orEmpty())
-    val paxSenixApiKey: StateFlow<String> = _paxSenixApiKey.asStateFlow()
-
-    fun setPaxSenixApiKey(value: String) {
-        val normalized = normalizePaxSenixApiKey(value)
-        _paxSenixApiKey.value = normalized
-        settings.putSecret("paxsenix_api_key", normalized.ifEmpty { null })
-    }
+    private val _paxSenixApiKey = IntegrationCredential("paxsenix_api_key")
+    val paxSenixApiKey: StateFlow<String> get() = _paxSenixApiKey.state
+    fun setPaxSenixApiKey(value: String): Boolean = _paxSenixApiKey.save(normalizePaxSenixApiKey(value))
 
     // ---- Sources -----------------------------------------------------------
     private val _moduleIndexUrl = MutableStateFlow(settings.getString("module_index_url", ""))
@@ -434,12 +598,13 @@ object AppSettings {
         settings.putString("module_index_url", _moduleIndexUrl.value)
     }
 
-    private val _customSourceUrl = MutableStateFlow(settings.getString("custom_source_url", ""))
-    val customSourceUrl: StateFlow<String> = _customSourceUrl.asStateFlow()
-    fun setCustomSourceUrl(value: String) {
-        _customSourceUrl.value = value.trim()
-        settings.putString("custom_source_url", _customSourceUrl.value)
-    }
+    private val customSource = CustomSourceSetting(
+        key = KEY_CUSTOM_SOURCE,
+        readLegacy = { settings.getString(it, "") },
+        removeLegacy = { settings.putString(it, "") },
+    )
+    val customSourceUrl: StateFlow<String> get() = customSource.url
+    fun setCustomSourceUrl(value: String): Boolean = customSource.save(value)
 
     private val _eqGains = MutableStateFlow(settings.getString("eq_gains", "0,0,0,0,0,0,0,0,0,0"))
     val eqGains: StateFlow<String> = _eqGains.asStateFlow()
@@ -449,26 +614,27 @@ object AppSettings {
     }
 
     // ---- Scrobbling --------------------------------------------------------
-    private val _lastFmApiKey = MutableStateFlow(settings.getSecret("lastfm_api_key").orEmpty())
-    val lastFmApiKey: StateFlow<String> = _lastFmApiKey.asStateFlow()
-    fun setLastFmApiKey(value: String) {
-        _lastFmApiKey.value = value.trim()
-        settings.putSecret("lastfm_api_key", _lastFmApiKey.value.ifEmpty { null })
-    }
+    private val _lastFmApiKey = IntegrationCredential("lastfm_api_key")
+    val lastFmApiKey: StateFlow<String> get() = _lastFmApiKey.state
+    fun setLastFmApiKey(value: String): Boolean =
+        LastFM.authorization.edit { _lastFmApiKey.save(value) }
 
-    private val _lastFmSecret = MutableStateFlow(settings.getSecret("lastfm_secret").orEmpty())
-    val lastFmSecret: StateFlow<String> = _lastFmSecret.asStateFlow()
-    fun setLastFmSecret(value: String) {
-        _lastFmSecret.value = value.trim()
-        settings.putSecret("lastfm_secret", _lastFmSecret.value.ifEmpty { null })
-    }
+    private val _lastFmSecret = IntegrationCredential("lastfm_secret")
+    val lastFmSecret: StateFlow<String> get() = _lastFmSecret.state
+    fun setLastFmSecret(value: String): Boolean =
+        LastFM.authorization.edit { _lastFmSecret.save(value) }
 
-    private val _lastFmSession = MutableStateFlow(settings.getSecret("lastfm_session").orEmpty())
-    val lastFmSession: StateFlow<String> = _lastFmSession.asStateFlow()
-    fun setLastFmSession(value: String) {
-        _lastFmSession.value = value.trim()
-        settings.putSecret("lastfm_session", _lastFmSession.value.ifEmpty { null })
-    }
+    private val _lastFmSession = IntegrationCredential("lastfm_session")
+    val lastFmSession: StateFlow<String> get() = _lastFmSession.state
+    fun setLastFmSession(value: String): Boolean =
+        LastFM.authorization.edit {
+            _lastFmSession.save(value) { if (value.isBlank()) setLastFmUsername("") }
+        }
+
+    internal fun finishLastFmAuthorization(requestId: String, username: String, session: String): Boolean =
+        LastFM.authorization.finish(requestId) {
+            _lastFmEnabled.value && _lastFmSession.save(session) { setLastFmUsername(username) }
+        }
 
     private val _lastFmUsername = MutableStateFlow(settings.getString("lastfm_username", ""))
     val lastFmUsername: StateFlow<String> = _lastFmUsername.asStateFlow()
@@ -481,6 +647,7 @@ object AppSettings {
     val lastFmEnabled: StateFlow<Boolean> = _lastFmEnabled.asStateFlow()
     fun setLastFmEnabled(value: Boolean) {
         _lastFmEnabled.value = value
+        if (!value) LastFM.authorization.cancel()
         settings.putBoolean("lastfm_enabled", value)
     }
 
@@ -498,12 +665,9 @@ object AppSettings {
         settings.putBoolean("lastfm_nowplaying", value)
     }
 
-    private val _listenBrainzToken = MutableStateFlow(settings.getSecret("listenbrainz_token").orEmpty())
-    val listenBrainzToken: StateFlow<String> = _listenBrainzToken.asStateFlow()
-    fun setListenBrainzToken(value: String) {
-        _listenBrainzToken.value = value.trim()
-        settings.putSecret("listenbrainz_token", _listenBrainzToken.value.ifEmpty { null })
-    }
+    private val _listenBrainzToken = IntegrationCredential("listenbrainz_token")
+    val listenBrainzToken: StateFlow<String> get() = _listenBrainzToken.state
+    fun setListenBrainzToken(value: String): Boolean = _listenBrainzToken.save(value)
 
     private val _listenBrainzEnabled = MutableStateFlow(settings.getBoolean("listenbrainz_enabled", false))
     val listenBrainzEnabled: StateFlow<Boolean> = _listenBrainzEnabled.asStateFlow()
@@ -512,37 +676,8 @@ object AppSettings {
         settings.putBoolean("listenbrainz_enabled", value)
     }
 
-    // ---- Discord -----------------------------------------------------------
-    /**
-     * Read from the secret tier, not the settings list.
-     *
-     * A Discord token is a bearer credential: anything holding it can post as
-     * the listener. In the settings list it was plain text in `NSUserDefaults`,
-     * which means it travelled in every iCloud backup and sat in the preferences
-     * plist — where `exportPrefsJson` is careful to leave it out, but which is
-     * still readable by anything with the container.
-     */
-    private val _discordToken = MutableStateFlow(settings.getSecret("discord_token").orEmpty())
-    val discordToken: StateFlow<String> = _discordToken.asStateFlow()
-    fun setDiscordToken(value: String) {
-        _discordToken.value = value.trim()
-        settings.putSecret("discord_token", _discordToken.value.ifEmpty { null })
-    }
-
-    private val _discordUsername = MutableStateFlow(settings.getString("discord_username", ""))
-    val discordUsername: StateFlow<String> = _discordUsername.asStateFlow()
-    fun setDiscordUsername(value: String) {
-        _discordUsername.value = value.trim()
-        settings.putString("discord_username", _discordUsername.value)
-    }
-
-    private val _discordRpcEnabled = MutableStateFlow(settings.getBoolean("discord_rpc_enabled", true))
-    val discordRpcEnabled: StateFlow<Boolean> = _discordRpcEnabled.asStateFlow()
-    fun setDiscordRpcEnabled(value: Boolean) {
-        _discordRpcEnabled.value = value
-        settings.putBoolean("discord_rpc_enabled", value)
-    }
-
+    // Display-only fields for legacy card formatting. No Discord credentials,
+    // identity or connection setting are loaded or accepted from backups.
     private val _discordStatus = MutableStateFlow(settings.getString("discord_status", "online"))
     val discordStatus: StateFlow<String> = _discordStatus.asStateFlow()
     fun setDiscordStatus(value: String) {
@@ -613,27 +748,6 @@ object AppSettings {
         settings.putBoolean("discord_button_2_visible", value)
     }
 
-    private val _discordInfoDismissed = MutableStateFlow(settings.getBoolean("discord_info_dismissed", false))
-    val discordInfoDismissed: StateFlow<Boolean> = _discordInfoDismissed.asStateFlow()
-    fun setDiscordInfoDismissed(value: Boolean) {
-        _discordInfoDismissed.value = value
-        settings.putBoolean("discord_info_dismissed", value)
-    }
-
-    private val _discordName = MutableStateFlow(settings.getString("discord_name", ""))
-    val discordName: StateFlow<String> = _discordName.asStateFlow()
-    fun setDiscordName(value: String) {
-        _discordName.value = value.trim()
-        settings.putString("discord_name", _discordName.value)
-    }
-
-    private val _discordAvatar = MutableStateFlow(settings.getString("discord_avatar", ""))
-    val discordAvatar: StateFlow<String> = _discordAvatar.asStateFlow()
-    fun setDiscordAvatar(value: String) {
-        _discordAvatar.value = value.trim()
-        settings.putString("discord_avatar", _discordAvatar.value)
-    }
-
     private val _scrobbleMinDuration = MutableStateFlow(settings.getInt("scrobble_min_duration", 30))
     val scrobbleMinDuration: StateFlow<Int> = _scrobbleMinDuration.asStateFlow()
     fun setScrobbleMinDuration(value: Int) {
@@ -641,10 +755,11 @@ object AppSettings {
         settings.putInt("scrobble_min_duration", _scrobbleMinDuration.value)
     }
 
-    private val _scrobbleDelayPercent = MutableStateFlow(settings.getFloat("scrobble_delay_percent", 0.5f))
+    private fun Float.scrobbleFraction() = takeIf { it.isFinite() }?.coerceIn(0.25f, 0.9f) ?: 0.5f
+    private val _scrobbleDelayPercent = MutableStateFlow(settings.getFloat("scrobble_delay_percent", 0.5f).scrobbleFraction())
     val scrobbleDelayPercent: StateFlow<Float> = _scrobbleDelayPercent.asStateFlow()
     fun setScrobbleDelayPercent(value: Float) {
-        _scrobbleDelayPercent.value = value.coerceIn(0.25f, 0.9f)
+        _scrobbleDelayPercent.value = value.scrobbleFraction()
         settings.putFloat("scrobble_delay_percent", _scrobbleDelayPercent.value)
     }
 
@@ -655,11 +770,17 @@ object AppSettings {
         settings.putInt("scrobble_delay_seconds", _scrobbleDelaySeconds.value)
     }
 
-    private val _pinnedPlaylists = MutableStateFlow(settings.getString("pinned_playlists", ""))
+    private fun normalizedPins(value: String): String = value.splitToSequence(',')
+        .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        .take(MAX_PINNED_PLAYLISTS).joinToString(",")
+
+    private val _pinnedPlaylists = MutableStateFlow(settings.getString("pinned_playlists", "").let { raw ->
+        normalizedPins(raw).also { if (it != raw) settings.putString("pinned_playlists", it) }
+    })
     val pinnedPlaylists: StateFlow<String> = _pinnedPlaylists.asStateFlow()
     fun setPinnedPlaylists(value: String) {
-        _pinnedPlaylists.value = value
-        settings.putString("pinned_playlists", value)
+        _pinnedPlaylists.value = normalizedPins(value)
+        settings.putString("pinned_playlists", _pinnedPlaylists.value)
     }
 
     /**
@@ -667,6 +788,7 @@ object AppSettings {
      * Pinning past [MAX_PINNED_PLAYLISTS] is refused rather than evicting.
      */
     fun togglePinnedPlaylist(browseId: String): Boolean {
+        if (browseId.isBlank() || ',' in browseId || browseId != browseId.trim()) return false
         val ids = _pinnedPlaylists.value.split(',').map { it.trim() }.filter { it.isNotEmpty() }
         val updated = when {
             browseId in ids -> ids - browseId
@@ -677,11 +799,10 @@ object AppSettings {
         return browseId in updated
     }
 
-    private val _spotifySpdc = MutableStateFlow(settings.getSecret("spotify_spdc_token").orEmpty())
-    val spotifySpdc: StateFlow<String> = _spotifySpdc.asStateFlow()
-    fun setSpotifySpdc(value: String) {
-        _spotifySpdc.value = value.trim()
-        settings.putSecret("spotify_spdc_token", _spotifySpdc.value.ifEmpty { null })
+    private val _spotifySpdc = IntegrationCredential("spotify_spdc_token")
+    val spotifySpdc: StateFlow<String> get() = _spotifySpdc.state
+    fun setSpotifySpdc(value: String): Boolean = _spotifySpdc.save(value) { changed ->
+        if (changed) com.music.bitchord.data.canvas.SpotifyToken.clearSession()
     }
 
     private val _jiosaavnEnabled = MutableStateFlow(settings.getBoolean("jiosaavn_enabled", true))
@@ -735,7 +856,7 @@ object AppSettings {
     )
     val outputPcmMode: StateFlow<String> = _outputPcmMode.asStateFlow()
     fun setOutputPcmMode(value: String) {
-        val mode = if (value == "FLOAT_32") value else "PCM_16"
+        val mode = if (value == "FLOAT_32" || value == "PCM_24") "FLOAT_32" else "PCM_16"
         _outputPcmMode.value = mode
         settings.putString("output_pcm_mode", mode)
     }
@@ -832,13 +953,37 @@ object AppSettings {
         settings.putBoolean("artist_signatures_enabled", value)
     }
 
-    /** Optional Wikimedia URL override; empty uses the app's default endpoint. */
-    private val _artistSignaturesWikimediaUrl = MutableStateFlow(settings.getString("artist_signatures_wikimedia_url", ""))
+    /** Public Wikimedia-compatible endpoints can carry API options, but never
+     * credentials. This preference is also copied into plain JSON backups. */
+    fun validArtistSignatureEndpoint(value: String): Boolean {
+        val url = value.trim()
+        if (url.isEmpty()) return true
+        if (!WebDavConfig.isResourceUrl(url)) return false
+        return runCatching {
+            Url(url).parameters.names().none { name ->
+                val key = name.lowercase().filter { it.isLetterOrDigit() }
+                key in setOf("key", "auth", "authorization", "password", "passwd", "session", "sessionid", "sig") ||
+                    key.endsWith("token") || key.endsWith("apikey") || key.endsWith("secret") ||
+                    key.endsWith("signature") || key.endsWith("credential")
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun readArtistEndpoint(): String {
+        val stored = settings.getString(KEY_ARTIST_ENDPOINT, "").trim()
+        if (validArtistSignatureEndpoint(stored)) return stored
+        // Clearing the override would otherwise redirect lookups to Commons.
+        setArtistSignaturesEnabled(false)
+        settings.putString(KEY_ARTIST_ENDPOINT, "")
+        return ""
+    }
+    private val _artistSignaturesWikimediaUrl = MutableStateFlow(readArtistEndpoint())
     val artistSignaturesWikimediaUrl: StateFlow<String> = _artistSignaturesWikimediaUrl.asStateFlow()
     fun setArtistSignaturesWikimediaUrl(value: String) {
         val clean = value.trim()
+        if (!validArtistSignatureEndpoint(clean)) return
         _artistSignaturesWikimediaUrl.value = clean
-        settings.putString("artist_signatures_wikimedia_url", clean)
+        settings.putString(KEY_ARTIST_ENDPOINT, clean)
     }
 
     const val DEFAULT_UPGRADE_LENGTH_SLACK_SECONDS = 3
@@ -1026,19 +1171,29 @@ object AppSettings {
      * `//` between two of its own path segments, which some servers treat as a
      * different folder.
      */
-    private val _webDavUrl = MutableStateFlow(
-        WebDavConfig.normalizeUrl(settings.getString(KEY_WEBDAV_URL, "")),
+    private fun readWebDavUrl(): String {
+        val raw = settings.getString(KEY_WEBDAV_URL, "")
+        if (raw.isEmpty()) return ""
+        if (WebDavConfig.isConfigured(raw)) return WebDavConfig.normalizeUrl(raw)
+        // Older builds could store credentials in the URL. Disable that share
+        // rather than silently reinterpreting the URL as a different endpoint.
+        settings.putString(KEY_WEBDAV_URL, "")
+        return ""
+    }
+    private val webDav = WebDavSettings(
+        initialUrl = readWebDavUrl(),
+        initialUsername = settings.getString(KEY_WEBDAV_USERNAME, ""),
+        readCredential = { settings.readSecret(KEY_WEBDAV_PASSWORD) },
+        persistUrl = { settings.putString(KEY_WEBDAV_URL, it) },
+        persistUsername = { settings.putString(KEY_WEBDAV_USERNAME, it) },
     )
-    val webDavUrl: StateFlow<String> = _webDavUrl.asStateFlow()
-
-    private val _webDavUsername = MutableStateFlow(settings.getString(KEY_WEBDAV_USERNAME, ""))
-    val webDavUsername: StateFlow<String> = _webDavUsername.asStateFlow()
-
-    private val _webDavPassword = MutableStateFlow(settings.getSecret(KEY_WEBDAV_PASSWORD).orEmpty())
-    val webDavPassword: StateFlow<String> = _webDavPassword.asStateFlow()
-
-    private val activeWebDav = MutableStateFlow(WebDavConnection(webDavUrl.value, webDavUsername.value, webDavPassword.value))
-    internal val webDavConnection: WebDavConnection get() = activeWebDav.value
+    val webDavUrl: StateFlow<String> = webDav.url
+    val webDavUsername: StateFlow<String> = webDav.username
+    val webDavPassword: StateFlow<String> get() {
+        webDav.connection // Retry a previously unavailable read.
+        return webDav.password
+    }
+    internal val webDavConnection: WebDavConnection get() = webDav.connection
 
     fun setWebDavUrl(value: String) {
         saveWebDav(value, webDavConnection.username, null)
@@ -1054,30 +1209,7 @@ object AppSettings {
         username: String,
         password: String?,
         writeCredential: (String?) -> Boolean = { settings.writeSecret(KEY_WEBDAV_PASSWORD, it) },
-    ): Boolean {
-        val previous = webDavConnection
-        val normalizedUrl = WebDavConfig.normalizeUrl(url)
-        val trimmedUsername = username.trim()
-        val sameAccount = WebDavCredentialScope.mayReuse(previous.url, previous.username, normalizedUrl, trimmedUsername)
-        val replacement = password ?: if (sameAccount) null else ""
-        if (replacement != null) {
-            // Keep the old URL inactive while attaching another account's credential.
-            val detach = !sameAccount && replacement.isNotEmpty() && previous.url.isNotEmpty()
-            if (detach) settings.putString(KEY_WEBDAV_URL, "")
-            if (!writeCredential(replacement.ifEmpty { null })) {
-                if (detach) settings.putString(KEY_WEBDAV_URL, previous.url)
-                return false
-            }
-        }
-        settings.putString(KEY_WEBDAV_USERNAME, trimmedUsername)
-        settings.putString(KEY_WEBDAV_URL, normalizedUrl)
-        val connection = WebDavConnection(normalizedUrl, trimmedUsername, replacement ?: previous.password)
-        activeWebDav.value = connection
-        _webDavPassword.value = connection.password
-        _webDavUsername.value = connection.username
-        _webDavUrl.value = connection.url
-        return true
-    }
+    ): Boolean = webDav.save(url, username, password, writeCredential)
 
     /**
      * Whether there is anything to dial.
@@ -1085,7 +1217,7 @@ object AppSettings {
      * The library reads as empty when this is false rather than refusing to open, so
      * the check belongs here and not in every caller.
      */
-    fun isWebDavConfigured(): Boolean = WebDavConfig.isConfigured(_webDavUrl.value)
+    fun isWebDavConfigured(): Boolean = WebDavConfig.isConfigured(webDavUrl.value)
 
     /** Forgets the share and its credential together, so neither is left half-set. */
     fun clearWebDav(): Boolean = saveWebDav("", "", "")
@@ -1108,11 +1240,10 @@ object AppSettings {
     private val SECRET_KEYS = setOf(
         "discord_token", "lastfm_session", "lastfm_secret", "lastfm_api_key",
         "listenbrainz_token", "spotify_spdc_token", "paxsenix_api_key",
-        KEY_WEBDAV_PASSWORD,
+        KEY_WEBDAV_PASSWORD, KEY_CUSTOM_SOURCE,
     )
 
-    fun exportPrefsJson(): String {
-        val keys = listOf(
+    private val backupKeys = setOf(
             "crossfade_seconds", "smart_fade_enabled", "spatial_audio", "autoplay",
             "skip_silence", "trim_edge_silence", "skip_non_music", "playback_speed", "audio_quality_wifi", "audio_quality_cellular",
             "download_quality", "wifi_only_downloads", "show_nerd_stats", "animated_canvas",
@@ -1120,7 +1251,7 @@ object AppSettings {
             "full_bleed_artwork", "synced_lyrics", "dolby_atmos", "lyrics_blur", "translation_language", "convert_video_to_audio", "swipe_to_play_next",
             "dont_repeat_suggestions", "hide_volume_bar", "lyrics_sources", "lyrics_source_order",
             KEY_UPGRADE_LENGTH_SLACK_SECONDS, "loudness_off_on_speaker", "hide_status_bar_in_player",
-            "show_queue_history", "stop_music_on_close", "artist_signatures_enabled", "artist_signatures_wikimedia_url",
+            "show_queue_history", "stop_music_on_close", "artist_signatures_enabled", KEY_ARTIST_ENDPOINT,
             "audio_cache_limit_bytes",
             "eq_gains", "pinned_playlists", "jiosaavn_enabled", "stop_when_backgrounded",
             "prioritize_syllable_sync", "replay_genres", "scrobble_min_duration", "scrobble_delay_percent",
@@ -1129,18 +1260,23 @@ object AppSettings {
             "automix_performance", "high_performance_mode", "performance_refresh_rate",
             "export_downloads", "hide_song_status", "prefer_music_only", "smart_version_alignment",
             "filter_non_music_audio", "legacy_mesh_gradient", "scrobble_primary_artist",
-            "discord_rpc_enabled", "discord_status",
+            "discord_status",
             "discord_activity_type", "discord_activity_name", "discord_swap_title",
             "discord_use_details", "discord_advanced_mode", "discord_button_1_text",
             "discord_button_1_visible", "discord_button_2_text", "discord_button_2_visible",
-            "discord_info_dismissed", "discord_name", "discord_avatar",
             // The share's address and account, and not its password: moving a
             // configuration to a new machine should not mean re-typing where the
             // library is, and should certainly not mean handing over a credential.
             KEY_WEBDAV_URL, KEY_WEBDAV_USERNAME,
-        )
-        val parts = keys.map { key ->
+    )
+
+    fun exportPrefsJson(): String {
+        val share = webDavConnection
+        val parts = backupKeys.map { key ->
             val value = when (key) {
+                KEY_WEBDAV_URL -> share.url
+                KEY_WEBDAV_USERNAME -> share.username.takeIf { share.url.isNotEmpty() }.orEmpty()
+                KEY_ARTIST_ENDPOINT -> artistSignaturesWikimediaUrl.value
                 "lyrics_blur", "dolby_atmos" -> settings.getBoolean(key, true).toString()
                 "crossfade_seconds" -> settings.getInt(key, crossfadeSeconds.value).toString()
                 "scrobble_min_duration" -> settings.getInt(key, scrobbleMinDuration.value).toString()
@@ -1149,26 +1285,28 @@ object AppSettings {
                 KEY_UPGRADE_LENGTH_SLACK_SECONDS ->
                     settings.getInt(key, DEFAULT_UPGRADE_LENGTH_SLACK_SECONDS).toString()
                 "audio_cache_limit_bytes" -> settings.getLong(key, DEFAULT_CACHE_LIMIT_BYTES).toString()
-                "clarity_wet" -> settings.getFloat(key, clarityTuning.value.wet).toString()
-                "scrobble_delay_percent" -> settings.getFloat(key, scrobbleDelayPercent.value).toString()
-                "playback_speed" -> settings.getFloat(key, playbackSpeed.value).toString()
+                "clarity_wet" -> settings.getFloat(key, clarityTuning.value.wet).let { wet ->
+                    (wet.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 1f).toString()
+                }
+                "scrobble_delay_percent" -> scrobbleDelayPercent.value.toString()
+                "playback_speed" -> playbackSpeed.value.toString()
                 "smart_fade_enabled", "spatial_audio", "autoplay", "skip_silence", "trim_edge_silence", "skip_non_music",
                 "wifi_only_downloads", "show_nerd_stats", "animated_canvas", "canvas_over_cellular",
                 "prioritize_spotify_canvas",
                 "reduce_dynamic_blur", "reduce_animation", "full_bleed_artwork", "synced_lyrics",
                 "convert_video_to_audio", "swipe_to_play_next", "dont_repeat_suggestions",
                 "hide_volume_bar", "jiosaavn_enabled", "stop_when_backgrounded",
-                "prioritize_syllable_sync", "replay_genres", "discord_rpc_enabled", "discord_swap_title",
+                "prioritize_syllable_sync", "replay_genres", "discord_swap_title",
                 "prefer_usb_dac", "loudness_normalization", "high_performance_mode",
                 "loudness_off_on_speaker", "hide_status_bar_in_player", "show_queue_history", "stop_music_on_close", "artist_signatures_enabled",
                 "export_downloads", "hide_song_status", "prefer_music_only", "smart_version_alignment",
                 "filter_non_music_audio", "legacy_mesh_gradient",
-                "discord_use_details", "discord_advanced_mode", "discord_info_dismissed",
+                "discord_use_details", "discord_advanced_mode",
                 "discord_button_1_visible", "discord_button_2_visible",
                 -> when (key) {
                     "smart_fade_enabled", "autoplay", "wifi_only_downloads", "animated_canvas",
                     "full_bleed_artwork", "synced_lyrics", "convert_video_to_audio", "jiosaavn_enabled",
-                    "prioritize_syllable_sync", "replay_genres", "discord_rpc_enabled", "smart_version_alignment",
+                    "prioritize_syllable_sync", "replay_genres", "smart_version_alignment",
                     "filter_non_music_audio", "discord_button_1_visible", "discord_button_2_visible" ->
                         settings.getBoolean(key, true).toString()
                     "loudness_normalization" -> settings.getBoolean(key, loudnessNormalization.value).toString()
@@ -1176,9 +1314,9 @@ object AppSettings {
                     "artist_signatures_enabled" -> settings.getBoolean(key, true).toString()
                     else -> settings.getBoolean(key, false).toString()
                 }
-                "audio_quality_wifi" -> settings.getString(key, audioQualityWifi.value.name)
-                "audio_quality_cellular" -> settings.getString(key, audioQualityCellular.value.name)
-                "download_quality" -> settings.getString(key, downloadQuality.value.name)
+                "audio_quality_wifi" -> audioQualityWifi.value.name
+                "audio_quality_cellular" -> audioQualityCellular.value.name
+                "download_quality" -> downloadQuality.value.name
                 "lyrics_sources" -> settings.getString(key, lyricsSources.value)
                 "lyrics_source_order" -> settings.getString(key, lyricsSourceOrder.value)
                 "theme_mode" -> settings.getString(key, themeMode.value)
@@ -1186,7 +1324,7 @@ object AppSettings {
                 "output_pcm_mode" -> settings.getString(key, outputPcmMode.value)
                 "sound_mode" -> settings.getString(key, soundMode.value.name)
                 "clarity_preset" -> settings.getString(key, clarityTuning.value.preset.name)
-                "clarity_trims" -> settings.getString(key, clarityTuning.value.trimsDb.joinToString(","))
+                "clarity_trims" -> clarityTuning.value.trimsDb.joinToString(",")
                 "loudness_mode" -> settings.getString(key, loudnessMode.value.name)
                 "automix_performance" -> settings.getString(key, automixPerformanceMode.value)
                 "scrobble_primary_artist" -> settings.getString(key, scrobblePrimaryArtist.value)
@@ -1202,12 +1340,47 @@ object AppSettings {
     fun importPrefsJson(raw: String): Boolean =
         restorePrefsJson(raw) { settings.writeSecret(KEY_WEBDAV_PASSWORD, null) }
 
+    // Validate the whole document before the first mutation, including detaching
+    // the previous WebDAV password. Older releases exported scalars as strings.
+    private fun validBackupValue(key: String, element: JsonPrimitive): Boolean {
+        val value = element.content
+        return when (key) {
+            KEY_WEBDAV_URL -> element.isString && (value.isEmpty() || WebDavConfig.isConfigured(value))
+            KEY_WEBDAV_USERNAME -> element.isString && value.none { it.isISOControl() }
+            KEY_ARTIST_ENDPOINT -> element.isString && validArtistSignatureEndpoint(value)
+            "crossfade_seconds", "scrobble_min_duration", "scrobble_delay_seconds",
+            "performance_refresh_rate", KEY_UPGRADE_LENGTH_SLACK_SECONDS -> value.toIntOrNull() != null
+            "audio_cache_limit_bytes" -> value.toLongOrNull() != null
+            "playback_speed", "scrobble_delay_percent", "clarity_wet" -> value.toFloatOrNull()?.isFinite() == true
+            "clarity_trims" -> element.isString && value.split(',', limit = 9).let { trims ->
+                trims.size == 8 && trims.all { it.toFloatOrNull()?.isFinite() == true }
+            }
+            "audio_quality_wifi", "audio_quality_cellular" -> element.isString &&
+                (value.isBlank() || AudioQuality.entries.any { it.name.equals(value, ignoreCase = true) })
+            "download_quality" -> element.isString &&
+                (value.isBlank() || DownloadQuality.entries.any { it.name.equals(value, ignoreCase = true) })
+            "theme_mode", "translation_language", "lyrics_sources", "lyrics_source_order",
+            "eq_gains", "pinned_playlists", "sound_mode",
+            "clarity_preset", "loudness_mode", "output_pcm_mode", "automix_performance",
+            "scrobble_primary_artist", "discord_status", "discord_activity_type", "discord_activity_name",
+            "discord_button_1_text", "discord_button_2_text" -> element.isString
+            else -> value.toBooleanStrictOrNull() != null
+        }
+    }
+
     internal fun restorePrefsJson(raw: String, forgetWebDavPassword: () -> Boolean): Boolean {
+        // Preferences are a flat record. The much larger listening history
+        // belongs to the surrounding document and is decoded separately.
+        if (raw.length > 1_048_576) return false
         val obj = try {
             Json.parseToJsonElement(raw) as? JsonObject
         } catch (_: IllegalArgumentException) {
             null
         } ?: return false
+        val fields = obj.filter { (key, value) -> key in backupKeys && key !in SECRET_KEYS && value !is JsonNull }
+        if (fields.isEmpty() || fields.any { (key, value) ->
+                value !is JsonPrimitive || !validBackupValue(key, value)
+            }) return false
         // A restore can target a different share even when the backup contains only
         // a username. Detach the old secret before changing any preferences.
         val previous = webDavConnection
@@ -1216,8 +1389,7 @@ object AppSettings {
         if (url != previous.url || username != previous.username) {
             if (!saveWebDav(url, username, null) { forgetWebDavPassword() }) return false
         }
-        obj.forEach { (key, element) ->
-            if (key in SECRET_KEYS || element is JsonNull) return@forEach
+        fields.forEach { (key, element) ->
             val value = (element as? JsonPrimitive)?.content ?: return@forEach
             when (key) {
                 "crossfade_seconds" -> setCrossfadeSeconds(value.toIntOrNull() ?: 0)
@@ -1268,14 +1440,15 @@ object AppSettings {
                 "clarity_preset" -> setClarityTuning(_clarityTuning.value.copy(preset=ClarityPreset.entries.firstOrNull { it.name==value } ?: ClarityPreset.REFERENCE))
                 "clarity_wet" -> setClarityTuning(_clarityTuning.value.copy(wet=value.toFloatOrNull() ?: 1f))
                 "clarity_trims" -> setClarityTuning(_clarityTuning.value.copy(trimsDb=value.split(",").map { it.toFloatOrNull() ?: 0f }))
-                "loudness_normalization" -> setLoudnessNormalization(value.toBoolean())
+                // The explicit mode supersedes the legacy Boolean, regardless of JSON key order.
+                "loudness_normalization" -> if ("loudness_mode" !in fields) setLoudnessNormalization(value.toBoolean())
                 "loudness_off_on_speaker" -> setLoudnessOffOnSpeaker(value.toBoolean())
                 KEY_UPGRADE_LENGTH_SLACK_SECONDS -> setUpgradeLengthSlackSeconds(value.toIntOrNull() ?: DEFAULT_UPGRADE_LENGTH_SLACK_SECONDS)
                 "hide_status_bar_in_player" -> setHideStatusBarInPlayer(value.toBoolean())
                 "show_queue_history" -> setShowQueueHistory(value.toBoolean())
                 "stop_music_on_close" -> setStopMusicOnClose(value.toBoolean())
                 "artist_signatures_enabled" -> setArtistSignaturesEnabled(value.toBoolean())
-                "artist_signatures_wikimedia_url" -> setArtistSignaturesWikimediaUrl(value)
+                KEY_ARTIST_ENDPOINT -> setArtistSignaturesWikimediaUrl(value)
                 "automix_performance" -> setAutomixPerformanceMode(value)
                 "high_performance_mode" -> setHighPerformanceMode(value.toBoolean())
                 "performance_refresh_rate" -> setPerformanceRefreshRate(value.toIntOrNull() ?: 60)
@@ -1286,7 +1459,6 @@ object AppSettings {
                 "filter_non_music_audio" -> setFilterNonMusicAudio(value.toBoolean())
                 "legacy_mesh_gradient" -> setLegacyMeshGradient(value.toBoolean())
                 "scrobble_primary_artist" -> setScrobblePrimaryArtist(value)
-                "discord_rpc_enabled" -> setDiscordRpcEnabled(value.toBoolean())
                 "discord_status" -> setDiscordStatus(value)
                 "discord_activity_type" -> setDiscordActivityType(value)
                 "discord_activity_name" -> setDiscordActivityName(value)
@@ -1297,9 +1469,6 @@ object AppSettings {
                 "discord_button_1_visible" -> setDiscordButton1Visible(value.toBoolean())
                 "discord_button_2_text" -> setDiscordButton2Text(value)
                 "discord_button_2_visible" -> setDiscordButton2Visible(value.toBoolean())
-                "discord_info_dismissed" -> setDiscordInfoDismissed(value.toBoolean())
-                "discord_name" -> setDiscordName(value)
-                "discord_avatar" -> setDiscordAvatar(value)
                 // `KEY_WEBDAV_PASSWORD` is absent on purpose: [SECRET_KEYS] has already
                 // refused the chunk, and a `when` that listed it would be a lie about
                 // that. The password on a restored machine has to be typed again.
@@ -1437,7 +1606,7 @@ object AppSettings {
     private fun parseLyricsSources(raw: String): Set<LyricsSource> {
         if (raw.isBlank()) return emptySet()
         if (raw == OLD_LYRICS_DEFAULT) return defaultEnabledLyricsSources()
-        return raw.split(",").mapNotNull { LyricsSource.fromName(it) }.toSet()
+        return raw.splitToSequence(',').mapNotNull { LyricsSource.fromName(it) }.toSet()
     }
 
     /**
@@ -1451,7 +1620,7 @@ object AppSettings {
      */
     private fun parseLyricsSourceOrder(raw: String): List<LyricsSource> {
         if (raw.isBlank() || raw == OLD_LYRICS_DEFAULT) return LyricsSource.entries
-        val saved = raw.split(",").mapNotNull { LyricsSource.fromName(it) }
+        val saved = raw.splitToSequence(',').mapNotNull { LyricsSource.fromName(it) }.distinct().toList()
         return saved + LyricsSource.entries.filter { it !in saved }
     }
 }

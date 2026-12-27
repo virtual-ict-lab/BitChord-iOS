@@ -6,6 +6,7 @@ import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.InstallId
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.darwin.Darwin
+import io.ktor.client.plugins.HttpTimeout
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The one place a Listen Together session is owned.
@@ -76,7 +78,21 @@ object PartyCoordinator {
     private val scope = CoroutineScope(SupervisorJob())
 
     /** One client, not one per call: each would bring its own connection pool. */
-    private val client = HttpClient(Darwin)
+    private val client = HttpClient(Darwin) {
+        // Party servers are independently configured. Keep account cookies out
+        // and require the preview, membership and leave requests to stay put.
+        followRedirects = false
+        engine {
+            configureSession {
+                HTTPShouldSetCookies = false
+                HTTPCookieStorage = null
+                URLCache = null
+            }
+        }
+        install(HttpTimeout) {
+            requestTimeoutMillis = ServerSelection.DEFAULT_SERVER_TIMEOUT_MS
+        }
+    }
 
     private val api = PartyClient(scope = scope, client = client, localNowMs = { localNowMs() })
 
@@ -132,6 +148,7 @@ object PartyCoordinator {
      */
     private val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
+    private var activeCalls = 0
 
     /** The last thing that went wrong, for a screen to show rather than a spinner. */
     private val _lastError = MutableStateFlow<String?>(null)
@@ -189,25 +206,23 @@ object PartyCoordinator {
         }
     }
 
-    /** Test the selected address. A custom server is never redirected to the public one. */
-    suspend fun resolveServer() {
-        val entered = configuredServer()
+    /** Probe the draft address without changing the saved preference or the active room. */
+    suspend fun testServer(address: String): ServerChoice {
+        val entered = address.trim()
         val builtIn = if (entered.isEmpty()) BuildDefaults.LISTEN_TOGETHER_SERVER else ""
-        _busy.value = true
-        publish()
-        try {
-            val choice = ServerSelection.resolve(entered, builtIn) { base, timeoutMs ->
-                api.probe(base, timeoutMs)
-            }
-            _server.value = choice
-            // Keep an empty preference following the build default. Canonicalize
-            // only a custom address that is still selected when the probe returns.
-            if (entered.isNotEmpty() && choice.base.isNotEmpty() && configuredServer() == entered) {
-                AppSettings.setListenTogetherServer(choice.base)
-            }
-        } finally {
-            _busy.value = false
-            publish()
+        return ServerSelection.resolve(entered, builtIn) { base, timeoutMs -> api.probe(base, timeoutMs) }
+    }
+
+    /** Test the selected address. A custom server is never redirected to the public one. */
+    suspend fun resolveServer() = whileBusy {
+        val entered = configuredServer()
+        val choice = testServer(entered)
+        if (configuredServer() != entered) return@whileBusy
+        _server.value = choice
+        // Keep an empty preference following the build default. Canonicalize
+        // only a custom address that is still selected when the probe returns.
+        if (entered.isNotEmpty() && choice.base.isNotEmpty() && configuredServer() == entered) {
+            AppSettings.setListenTogetherServer(choice.base)
         }
     }
 
@@ -234,11 +249,11 @@ object PartyCoordinator {
      * @throws PartyException if the server refuses, or cannot be reached
      */
     @Throws(PartyException::class, CancellationException::class)
-    suspend fun create(nickname: String, autoplay: Boolean): PartyMembership = changeMembership(switching = true) {
+    suspend fun create(nickname: String, autoplay: Boolean, maxMembers: Int = 5): PartyMembership = changeMembership(switching = true) {
         call {
             val identity = identity(nickname)
             val serverBase = base()
-            val result = api.create(serverBase, identity.userId, identity.deviceId, identity.displayName, identity.avatarUrl, autoplay)
+            val result = api.create(serverBase, identity.userId, identity.deviceId, identity.displayName, identity.avatarUrl, autoplay, maxMembers)
             leaveForSwitch()
             attachMembership(result, serverBase)
             result
@@ -248,20 +263,40 @@ object PartyCoordinator {
     /**
      * Join an existing party by its code.
      *
-     * Leave the current room before joining the requested one. An unreachable
-     * old server must not prevent switching to the new room.
+     * Keep the current room until the new one accepts this device.
      */
     @Throws(PartyException::class, CancellationException::class)
-    suspend fun join(code: String, nickname: String): PartyMembership = changeMembership(switching = true) {
-        call { joinRoom(code, nickname, base()) }
+    suspend fun join(code: String, nickname: String, expectedServer: String? = null): PartyMembership = changeMembership(switching = true) {
+        call {
+            // A code is scoped to one server. Re-check inside the membership
+            // lock in case another window changed the address after preview.
+            val selected = base()
+            if (expectedServer != null && ServerUrl.parseAndNormalize(expectedServer).normalizedOrNull != selected) {
+                throw PartyException(400, "bad_invite", "That is not a party invite.")
+            }
+            joinRoom(code, nickname, selected)
+        }
     }
 
-    private suspend fun joinRoom(code: String, nickname: String, serverBase: String): PartyMembership {
-        leaveForSwitch()
+    private suspend fun joinRoom(code: String, nickname: String, serverBase: String, rememberServer: Boolean = false): PartyMembership {
+        val requested = code.trim()
+        val previousServer = configuredServer()
+        val current = membership
+        // Reopening the current invite must not give up the host's slot.
+        if (current != null && _session.serverBase == serverBase && api.sameCode(current.code, requested)) {
+            return current
+        }
         val identity = identity(nickname)
+        val started = localNowMs()
         val result = api.join(
-            serverBase, code.trim().uppercase(), identity.userId, identity.deviceId, identity.displayName, identity.avatarUrl,
+            serverBase, requested, identity.userId, identity.deviceId, identity.displayName, identity.avatarUrl,
         )
+        val latency = (localNowMs() - started).coerceAtLeast(0)
+        leaveForSwitch()
+        if (rememberServer && configuredServer() == previousServer && serverBase != base()) {
+            AppSettings.setListenTogetherServer(serverBase)
+            _server.value = ServerChoice(serverBase, ServerConnection.CustomOnline(latency))
+        }
         attachMembership(result, serverBase)
         return result
     }
@@ -270,9 +305,8 @@ object PartyCoordinator {
      * Join from an invite link, using the server it names when it names one.
      *
      * The link's server wins over everything else, including the address the listener
-     * has configured, and including the built-in one: a link is somebody telling this
-     * device where their party is. A link naming an address that cannot be parsed
-     * falls through to the configured server rather than failing the join outright.
+     * has configured, and including the built-in one. An invalid explicit server
+     * never falls back to a different room with the same code.
      */
     @Throws(PartyException::class, CancellationException::class)
     suspend fun joinInvite(link: String, nickname: String): PartyMembership = changeMembership(switching = true) {
@@ -283,11 +317,7 @@ object PartyCoordinator {
             customServer = configuredServer(),
             idleServer = base(),
         )
-        if (target.isNotEmpty()) {
-            AppSettings.setListenTogetherServer(target)
-            _server.value = ServerChoice(target, ServerConnection.Checking)
-        }
-        call { joinRoom(invite.code, nickname, target) }
+        call { joinRoom(invite.code, nickname, target, rememberServer = invite.serverUrl != null) }
     }
 
     /**
@@ -301,8 +331,7 @@ object PartyCoordinator {
      */
     @Throws(PartyException::class, CancellationException::class)
     suspend fun preview(code: String, server: String?): PartyPreview = call {
-        val inviteBase = ServerUrl.parseAndNormalize(server.orEmpty()).normalizedOrNull?.takeIf { it.isNotEmpty() }
-        api.preview(inviteBase ?: base(), code.trim().uppercase())
+        api.preview(server ?: base(), code.trim())
     }
 
     /**
@@ -321,7 +350,7 @@ object PartyCoordinator {
     private suspend fun leaveForSwitch() {
         if (membership == null) return
         try {
-            leaveCurrentRoom()
+            withTimeoutOrNull(ServerSelection.HEALTH_TIMEOUT_MS) { leaveCurrentRoom() }
         } catch (_: PartyException) {
             // Local teardown already happened. The old server expires the slot.
         }
@@ -374,7 +403,11 @@ object PartyCoordinator {
     }
 
     private fun onFrame(json: String) {
-        val frame = PartyFrameCodec.decode(json) ?: return
+        val decoded = PartyFrameCodec.decode(json) ?: return
+        val frame = if (decoded is PartyFrame.Welcome && !api.matchesWelcome(membership ?: return, decoded)) {
+            // Do not adopt controls or a queue from a different membership.
+            PartyFrame.Bye(reason = "That is not a party invite.")
+        } else decoded
         if (frame is PartyFrame.Pong) {
             _session.recordPong(frame.clientMs, frame.serverMs, localNowMs())
         }
@@ -386,6 +419,7 @@ object PartyCoordinator {
             // a session that has ended, and keeping it would leave a credential lying
             // around for a party this device is no longer in.
             membership = null
+            PartySocketBridge.stop()
         }
         publish()
     }
@@ -410,9 +444,7 @@ object PartyCoordinator {
      * this is what the app *shows*, not what makes it true.
      */
     private fun send(frame: PartyOutgoing): Boolean {
-        val state = _session.current
-        if (!state.inParty || state.connection != PartyConnection.LIVE) return false
-        if (frame !is PartyOutgoing.Ping && frame !is PartyOutgoing.Report && !state.canControl) return false
+        if (!_session.current.canSend(frame)) return false
         return PartySocketBridge.sendRaw(PartyOutgoingCodec.encode(frame))
     }
 
@@ -506,10 +538,8 @@ object PartyCoordinator {
      * Membership changes acquire the same mutex before calling this, so a
      * response cannot overtake another join or leave.
      */
-    private suspend inline fun <T> call(crossinline block: suspend () -> T): T {
-        _busy.value = true
-        publish()
-        return try {
+    private suspend inline fun <T> call(crossinline block: suspend () -> T): T = whileBusy {
+        try {
             val value = block()
             _lastError.value = null
             value
@@ -522,11 +552,24 @@ object PartyCoordinator {
             val failure = PartyException.transport(e)
             _lastError.value = failure.message
             throw failure
-        } finally {
-            _busy.value = false
-            publish()
         }
     }
+
+    // A preview may finish after its sheet was dismissed while another
+    // window is still joining. Only the last completion can re-enable actions.
+    private suspend inline fun <T> whileBusy(crossinline block: suspend () -> T): T =
+        withContext(Dispatchers.Main.immediate) {
+            activeCalls++
+            _busy.value = true
+            publish()
+            try {
+                block()
+            } finally {
+                activeCalls--
+                _busy.value = activeCalls > 0
+                publish()
+            }
+        }
 
     /** Hand the current state to whoever is listening. */
     private fun publish() {

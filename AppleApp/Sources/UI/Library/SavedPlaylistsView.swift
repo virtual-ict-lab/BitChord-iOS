@@ -6,6 +6,48 @@ import UIKit
 #endif
 import BitChordShared
 import UniformTypeIdentifiers
+import Observation
+
+/// Each screen owns its most recent read. Other screens can still share the
+/// network request without a superseded read changing this screen's state.
+@MainActor @Observable
+final class SavedShelfState {
+    private(set) var shelves: [FeedShelf] = []
+    private(set) var loading = true
+    private(set) var error: String?
+    private var epoch: Int?
+    private var generation: Int64?
+    private var request = UUID()
+
+    func isCurrent(_ auth: AuthController) -> Bool {
+        auth.signedIn && epoch == auth.sessionEpoch && generation == PageSession.generation()
+    }
+
+    func load(auth: AuthController, force: Bool = false) async {
+        guard !Task.isCancelled else { return }
+        let id = UUID()
+        request = id
+        error = nil
+        if !isCurrent(auth) { shelves = [] }
+        epoch = auth.sessionEpoch
+        generation = PageSession.generation()
+        guard auth.signedIn else {
+            loading = false
+            return
+        }
+        loading = shelves.isEmpty
+        defer { if request == id { loading = false } }
+        do {
+            let result = try await InnertubeFeed.shared.library(force: force)
+            guard request == id, isCurrent(auth), !Task.isCancelled else { return }
+            shelves = result
+        } catch {
+            guard request == id, isCurrent(auth), !Task.isCancelled else { return }
+            AuthController.reportIfSessionExpired(error)
+            self.error = error.localizedDescription
+        }
+    }
+}
 
 /// A saved-collections grid straight from one signed-in library shelf
 /// (Subscriptions, Podcasts). Cards navigate to their detail pages like
@@ -15,13 +57,10 @@ struct SavedShelfView: View {
     var title = "Subscriptions"
     var emptySubtitle: LocalizedStringKey = "Channels you subscribe to show up here."
     @Environment(AuthController.self) private var auth
-    @State private var shelves: [FeedShelf] = []
-    @State private var dataGeneration: Int64?
-    @State private var loading = true
-    @State private var error: String?
+    @State private var library = SavedShelfState()
 
     private var items: [ShelfCard] {
-        libraryShelf(titled: shelfName, in: shelves)?.items ?? []
+        libraryShelf(titled: shelfName, in: library.shelves)?.items ?? []
     }
 
     var body: some View {
@@ -33,9 +72,9 @@ struct SavedShelfView: View {
                     subtitle: emptySubtitle,
                     buttonTitle: "Sign In"
                 ) { auth.loginPresented = true }
-            } else if loading {
+            } else if library.loading || !library.isCurrent(auth) {
                 ScrollView { FeedSkeleton() }
-            } else if let error, items.isEmpty {
+            } else if let error = library.error, items.isEmpty {
                 EmptyStateView(
                     icon: Image(.bchLibrary),
                     title: "\(title) couldn't load",
@@ -76,25 +115,7 @@ struct SavedShelfView: View {
     }
 
     private func load(force: Bool = false) async {
-        guard auth.signedIn else {
-            loading = false
-            shelves = []
-            return
-        }
-        let generation = PageSession.generation()
-        if dataGeneration != generation { shelves = []; dataGeneration = generation }
-        loading = shelves.isEmpty
-        error = nil
-        do {
-            let result = try await InnertubeFeed.shared.library(force: force)
-            guard generation == PageSession.generation(), !Task.isCancelled else { return }
-            shelves = result
-        } catch {
-            guard generation == PageSession.generation(), !Task.isCancelled else { return }
-            AuthController.reportIfSessionExpired(error)
-            self.error = error.localizedDescription
-        }
-        loading = false
+        await library.load(auth: auth, force: force)
     }
 }
 
@@ -106,23 +127,21 @@ struct SavedPlaylistsView: View {
     var hostsWindowControls: Bool = false
     @Environment(AuthController.self) private var auth
     @Environment(AppModel.self) private var appModel
-    @State private var shelves: [FeedShelf] = []
-    @State private var dataGeneration: Int64?
-    @State private var loading = true
-    @State private var error: String?
+    @State private var library = SavedShelfState()
     @State private var showSpotifyImport = false
     // The file import, moved here from the old LocalPlaylistsView: the same
     // CSV/TSV/M3U flow, next to the Spotify link import it complements.
     @State private var showImportPicker = false
     @State private var importDraft: PlaylistImportDraft?
-    @State private var matchingImport = false
+    @State private var importTask: Task<Void, Never>?
     @State private var showImportMessage = false
     @State private var importMessage = ""
     @State private var local = LocalLibrary.shared
     @State private var m3uPlaylists: [LocalM3uPlaylist] = []
+    @State private var m3uScanID = UUID()
 
     private var items: [ShelfCard] {
-        libraryShelf(titled: "playlists", in: shelves)?.items ?? []
+        libraryShelf(titled: "playlists", in: library.shelves)?.items ?? []
     }
 
     /// Playlists kept on this device — Spotify imports saved locally, file
@@ -135,9 +154,10 @@ struct SavedPlaylistsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             SmartPlaylistsLink().padding(.horizontal, 24).padding(.vertical, 8)
-            if loading && auth.signedIn {
+            if auth.signedIn && (library.loading || !library.isCurrent(auth)) {
                 ScrollView { FeedSkeleton() }
-            } else if let error, items.isEmpty, devicePlaylists.isEmpty {
+            } else if auth.signedIn, let error = library.error, items.isEmpty,
+                      devicePlaylists.isEmpty, m3uPlaylists.isEmpty {
                 EmptyStateView(
                     icon: Image(.bchLibrary),
                     title: "Playlists couldn't load",
@@ -168,7 +188,7 @@ struct SavedPlaylistsView: View {
                 }
                 .refreshable {
                     await load(force: true)
-                    rescanM3u()
+                    await rescanM3u()
                 }
             }
         }
@@ -215,7 +235,7 @@ struct SavedPlaylistsView: View {
             }
         }
         .overlay {
-            if matchingImport {
+            if importTask != nil {
                 ZStack {
                     Color.black.opacity(0.12).ignoresSafeArea()
                     ProgressView("Matching playlist tracks…")
@@ -230,9 +250,11 @@ struct SavedPlaylistsView: View {
             Text(importMessage)
         }
         .task(id: auth.sessionEpoch) { await load() }
+        .task(id: local.tracks) { await rescanM3u() }
+        .onDisappear { cancelImport() }
+        .onChange(of: auth.sessionEpoch) { _, _ in cancelImport() }
         .onAppear {
             local.restoreViewPreferences()
-            rescanM3u()
             // The Mac's File menu switches to this page and asks for an import; the
             // request can already be pending when the page appears.
             openPendingImport()
@@ -319,7 +341,7 @@ struct SavedPlaylistsView: View {
                                 .foregroundStyle(.secondary)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(playlist.name).lineLimit(1)
-                                Text(verbatim: locale.songCountLabel(playlist.tracks.count))
+                                Text(verbatim: locale.songCountLabel(playlist.tracks.count, hasMore: playlist.hasMore))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -353,101 +375,106 @@ struct SavedPlaylistsView: View {
     }
 
     private func load(force: Bool = false) async {
-        guard auth.signedIn else {
-            loading = false
-            shelves = []
-            return
-        }
-        let generation = PageSession.generation()
-        if dataGeneration != generation { shelves = []; dataGeneration = generation }
-        loading = shelves.isEmpty
-        error = nil
-        do {
-            let result = try await InnertubeFeed.shared.library(force: force)
-            guard generation == PageSession.generation(), !Task.isCancelled else { return }
-            shelves = result
-        } catch {
-            guard generation == PageSession.generation(), !Task.isCancelled else { return }
-            AuthController.reportIfSessionExpired(error)
-            self.error = error.localizedDescription
-        }
-        loading = false
+        await library.load(auth: auth, force: force)
     }
 
     /// Reads the picked CSV/TSV/M3U, matches its rows to YouTube Music and
     /// hands the draft to the review sheet — the old LocalPlaylistsView's
     /// flow, which nothing else reached.
     private func prepareImport(_ result: Result<[URL], Error>) {
+        guard importTask == nil else { return }
         switch result {
         case .failure(let importError):
             importMessage = importError.localizedDescription
             showImportMessage = true
         case .success(let urls):
             guard let url = urls.first else { return }
-            let access = url.startAccessingSecurityScopedResource()
-            defer { if access { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let parsed = try PlaylistFileImport.parse(data: Data(contentsOf: url), filename: url.lastPathComponent)
-                Task {
-                    matchingImport = true
-                    defer { matchingImport = false }
+            importTask = Task {
+                defer { if !Task.isCancelled { importTask = nil } }
+                do {
+                    let parsed = try await Task.detached(priority: .userInitiated) {
+                        let access = url.startAccessingSecurityScopedResource()
+                        defer { if access { url.stopAccessingSecurityScopedResource() } }
+                        let data = try PlaylistFileReader.read(url)
+                        return try PlaylistFileImport.parse(data: data, filename: url.lastPathComponent)
+                    }.value
+                    try Task.checkCancellation()
                     let matched = await PlaylistFileImport.match(parsed)
+                    try Task.checkCancellation()
                     importDraft = matched
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    importMessage = error.localizedDescription
+                    showImportMessage = true
                 }
-            } catch {
-                importMessage = error.localizedDescription
-                showImportMessage = true
             }
         }
     }
 
-    private func rescanM3u() {
-        m3uPlaylists = Self.m3uPlaylists(tracks: local.tracks)
+    private func cancelImport() {
+        importTask?.cancel()
+        importTask = nil
+    }
+
+    private func rescanM3u() async {
+        let request = UUID()
+        m3uScanID = request
+        let tracks = local.tracks
+        guard !tracks.isEmpty, let folder = Self.libraryFolder(), folder.isFileURL else {
+            m3uPlaylists = []
+            return
+        }
+        let scan = Task.detached(priority: .utility) { Self.m3uPlaylists(in: folder, tracks: tracks) }
+        let result = await withTaskCancellationHandler(operation: { await scan.value }, onCancel: { scan.cancel() })
+        guard !Task.isCancelled, request == m3uScanID else { return }
+        m3uPlaylists = result
     }
 
     /// Reads `.m3u`/`.m3u8` files from the scanned folder and resolves their
     /// entries against the scanned tracks by absolute path, then by filename.
-    private static func m3uPlaylists(tracks: [LocalTrack]) -> [LocalM3uPlaylist] {
-        guard let folder = libraryFolder() else { return [] }
+    nonisolated private static func m3uPlaylists(in folder: URL, tracks: [LocalTrack]) -> [LocalM3uPlaylist] {
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
             at: folder,
             includingPropertiesForKeys: [.isRegularFileKey],
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) else { return [] }
-        let m3uURLs = enumerator.compactMap { $0 as? URL }.filter {
-            ["m3u", "m3u8"].contains($0.pathExtension.lowercased())
-        }
         let byPath = Dictionary(tracks.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
         let byName = Dictionary(
             tracks.map { (URL(fileURLWithPath: $0.path).lastPathComponent.lowercased(), $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        return m3uURLs.compactMap { url in
-            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        var playlists = [LocalM3uPlaylist]()
+        for case let url as URL in enumerator {
+            if Task.isCancelled { return [] }
+            guard ["m3u", "m3u8"].contains(url.pathExtension.lowercased()),
+                  let data = try? PlaylistFileReader.read(url),
+                  let text = String(data: data, encoding: .utf8) else { continue }
             let base = url.deletingLastPathComponent()
             var resolved: [LocalTrack] = []
-            for line in text.components(separatedBy: .newlines) {
+            var hasMore = false
+            text.enumerateLines { line, stop in
+                if Task.isCancelled { stop = true; return }
                 let entry = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !entry.isEmpty, !entry.hasPrefix("#") else { continue }
+                guard !entry.isEmpty, !entry.hasPrefix("#") else { return }
                 let candidate: URL = entry.hasPrefix("/")
                     ? URL(fileURLWithPath: entry)
                     : base.appendingPathComponent(entry)
                 let standardized = candidate.standardized.path
-                if let track = byPath[standardized] ?? byPath[candidate.path] {
-                    resolved.append(track)
-                } else if let track = byName[candidate.lastPathComponent.lowercased()] {
-                    resolved.append(track)
-                }
+                guard let track = byPath[standardized] ?? byPath[candidate.path]
+                    ?? byName[candidate.lastPathComponent.lowercased()] else { return }
+                if resolved.count >= 100_000 { hasMore = true; stop = true; return }
+                resolved.append(track)
             }
-            guard !resolved.isEmpty else { return nil }
-            return LocalM3uPlaylist(
+            guard !resolved.isEmpty else { continue }
+            playlists.append(LocalM3uPlaylist(
                 id: url.path,
                 name: url.deletingPathExtension().lastPathComponent,
-                tracks: resolved
-            )
+                tracks: resolved,
+                hasMore: hasMore
+            ))
         }
-        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        return playlists.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
     /// The scanned folder, resolved from the persisted bookmark — the same

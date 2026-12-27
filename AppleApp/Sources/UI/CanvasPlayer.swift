@@ -190,22 +190,25 @@ final class CanvasVideoView: PlatformCanvasView {
         // Install observers before assigning the item: cached clips may become
         // ready immediately. Each callback checks item identity after hopping.
         sizeObserver = item.observe(\.presentationSize, options: [.initial, .new]) { [weak self] item, _ in
-            let size = item.presentationSize
             Task { @MainActor [weak self] in
-                guard let self, self.player.currentItem === item, size.height > 0 else { return }
+                guard let self, self.player.currentItem === item else { return }
+                let size = item.presentationSize
+                guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return }
                 self.clipAspect = size.width / size.height
                 self.configuration?.onAspect(self.clipAspect)
                 self.layoutVideo()
+                // A cached clip can signal its first frame before its size.
+                self.revealIfReady()
             }
         }
-        statusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+        statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             guard item.status == .failed else { return }
             Task { @MainActor [weak self] in
                 guard self?.player.currentItem === item else { return }
                 self?.useFallback()
             }
         }
-        readyObserver = playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
+        readyObserver = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
             guard layer.isReadyForDisplay else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.player.currentItem === item else { return }
@@ -265,15 +268,17 @@ final class CanvasVideoView: PlatformCanvasView {
     }
 
     private func useFallback() {
-        let error = player.currentItem?.error?.localizedDescription ?? "unknown playback error"
-        NSLog("[BitChord] animated artwork video failed at %@: %@",
-              currentURL?.host ?? "local cache", error)
+        #if DEBUG
+        let code = (player.currentItem?.error as NSError?)?.code ?? 0
+        NSLog("[BitChord] animated artwork video failed (code %ld)", code)
+        #endif
         configuration?.onRendered(false)
         playerLayer.opacity = 0
         if !triedCachedRemoteRetry, let remote = cachedRemoteRetryURL {
             triedCachedRemoteRetry = true
-            NSLog("[BitChord] downloading animated artwork again from %@ after cached playback failed",
-                  remote.host ?? "remote host")
+            #if DEBUG
+            NSLog("[BitChord] retrying animated artwork after cached playback failed")
+            #endif
             // Some clip hosts ignore Range requests. AVPlayer cannot stream
             // their MP4s, but it can decode a complete cached download.
             generation += 1

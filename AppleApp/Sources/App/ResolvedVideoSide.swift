@@ -22,7 +22,7 @@ struct ResolvedVideoSide: Sendable {
 
     var hasVideoURL: Bool { !(url ?? "").isEmpty }
     var aspectRatio: Double? {
-        guard let width, let height, height > 0 else { return nil }
+        guard let width, let height, width > 0, height > 0 else { return nil }
         return Double(width) / Double(height)
     }
     /// A square picture is an art track, not a music video (upstream's
@@ -45,7 +45,7 @@ struct ResolvedVideoSide: Sendable {
     }
     var kbpsPerMegapixel: Double? {
         guard let bitrate, let width, let height, width > 0, height > 0 else { return nil }
-        return Double(bitrate) / 1000 / (Double(width * height) / 1_000_000)
+        return Double(bitrate) / 1000 / (Double(width) * Double(height) / 1_000_000)
     }
     var isAuthoritativeMusicVideo: Bool {
         musicVideoType == "MUSIC_VIDEO_TYPE_OMV"

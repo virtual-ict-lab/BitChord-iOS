@@ -26,7 +26,8 @@ actor SponsorBlockStore {
         }.sorted { $0.start < $1.start }
     }
     func segments(videoId: String) async -> [NonMusicSegment] {
-        guard videoId.range(of: "^[A-Za-z0-9_-]{11}$", options: .regularExpression) != nil else { return [] }
+        guard videoId.utf8.count == 11,
+              videoId.range(of: "^[A-Za-z0-9_-]{11}$", options: .regularExpression) != nil else { return [] }
         if let cached = known[videoId], cached.expires > Date() { return cached.segments }
         if let task = inFlight[videoId] { return await task.value }
         let task = Task<[NonMusicSegment], Never> {
@@ -34,12 +35,13 @@ actor SponsorBlockStore {
                 var components = URLComponents(string: "https://sponsor.ajay.app/api/skipSegments")!
                 components.queryItems = [URLQueryItem(name: "videoID", value: videoId), URLQueryItem(name: "categories", value: "[\"music_offtopic\"]")]
                 var request = URLRequest(url: components.url!); request.timeoutInterval = 6
-                let (data, response) = try await URLSession.shared.data(for: request)
-                guard let response = response as? HTTPURLResponse else { return [] }
-                if response.statusCode == 404 { self.remember(videoId, segments: []); return [] }
-                guard response.statusCode == 200 else { return [] }
-                let result = Self.parse(data); self.remember(videoId, segments: result); return result
-            } catch { PlaybackDebugLog.shared.record("SponsorBlock unavailable: \(error)"); return [] }
+                let response = try await GuardedHTTP.shared.document(
+                    for: request, maxBytes: 512 * 1024, accepting: [200, 404]
+                )
+                let result = response.status == 404 ? [] : Self.parse(response.data)
+                self.remember(videoId, segments: result)
+                return result
+            } catch { PlaybackDebugLog.shared.record("SponsorBlock unavailable"); return [] }
         }
         inFlight[videoId] = task
         let result = await task.value; inFlight[videoId] = nil

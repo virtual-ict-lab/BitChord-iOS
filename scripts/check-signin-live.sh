@@ -17,12 +17,10 @@ cd "$(dirname "$0")/.."
 ROOT="$PWD"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 FW="$ROOT/AppleApp/Frameworks/BitChordShared.xcframework/macos-arm64"
-CHECK_DIR="${TMPDIR:-/tmp}/bitchord-signin-live-check"
+CHECK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bitchord-signin-live-check.XXXXXXXX")" || exit 2
+trap 'rm -rf -- "$CHECK_DIR"' EXIT
 
-rm -rf "$CHECK_DIR"
-mkdir -p "$CHECK_DIR"
-
-xcrun swiftc -O -o "$CHECK_DIR/check" \
+xcrun swiftc -O \
   -sdk "$(xcrun --show-sdk-path --sdk macosx)" \
   -target arm64-apple-macos15.0 \
   -swift-version 5 \
@@ -31,4 +29,6 @@ xcrun swiftc -O -o "$CHECK_DIR/check" \
   "$ROOT/AppleApp/Sources/UI/SignInUserAgent.swift" \
   "$HERE/signin-live-verify/main.swift" || exit 2
 
+source "$ROOT/scripts/verification-home.sh" || exit 2
+prepare_verification_home "$CHECK_DIR" || exit 2
 "$CHECK_DIR/check"

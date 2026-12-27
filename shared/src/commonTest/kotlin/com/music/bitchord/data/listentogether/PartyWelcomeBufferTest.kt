@@ -68,6 +68,29 @@ class PartyWelcomeBufferTest {
         assertTrue(live.hostOnlyControl)
     }
 
+    @Test fun earlyAutoplayAndHostUpdatesKeepIndependentTimestamps() {
+        fun open(playbackAt: Int, membersAt: Int): PartySession {
+            val buffer = PartyWelcomeBuffer()
+            buffer.collect("""{"type":"state","serverMs":$playbackAt,"playback":{
+                "seq":11,"queueSeq":7,"autoplayEnabled":true}}""")
+            buffer.collect("""{"type":"members","serverMs":$membersAt,"hostOnlyControl":true,
+                "members":[{"memberId":"me","isHost":true}]}""")
+            return PartySession().apply {
+                begin("https://party.example", "ABC123")
+                apply(assertIs<PartyFrame.Welcome>(PartyFrameCodec.decode(buffer.welcome(welcome)!!)))
+            }
+        }
+        for (playbackFirst in listOf(true, false)) {
+            val session = if (playbackFirst) open(1100, 1300) else open(1300, 1100)
+            assertTrue(session.current.isHost)
+            assertTrue(session.current.playback.autoplayEnabled)
+            session.apply(PartyFrame.State(session.current.playback.copy(autoplayEnabled = false), serverMs = 1200))
+            session.apply(PartyFrame.Members(listOf(PartyMember("me")), hostOnlyControl = true, serverMs = 1200))
+            assertEquals(!playbackFirst, session.current.playback.autoplayEnabled)
+            assertEquals(playbackFirst, session.current.isHost)
+        }
+    }
+
     @Test fun aNewConnectionDoesNotInheritBufferedDataOrAcceptAMalformedWelcome() {
         val old = PartyWelcomeBuffer()
         old.collect(queue)
@@ -75,5 +98,13 @@ class PartyWelcomeBufferTest {
         val fresh = PartyWelcomeBuffer()
         assertEquals(welcome, fresh.welcome(welcome))
         assertEquals(8L, assertIs<PartyFrame.Welcome>(PartyFrameCodec.decode(old.welcome(welcome)!!)).party.queue.seq)
+    }
+
+    @Test fun aNewerRemovalCannotRestoreTheOldRoleWhenWelcomeArrives() {
+        val buffer = PartyWelcomeBuffer()
+        buffer.collect("""{"type":"members","serverMs":1200,"members":[]}""")
+        assertNull(buffer.welcome(welcome))
+        buffer.collect("""{"type":"members","serverMs":1300,"members":[{"memberId":"me"}]}""")
+        assertIs<PartyFrame.Welcome>(PartyFrameCodec.decode(buffer.welcome(welcome)!!))
     }
 }

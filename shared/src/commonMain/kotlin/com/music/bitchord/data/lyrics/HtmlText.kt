@@ -78,7 +78,7 @@ internal object HtmlText {
                 if (match.value.trimStart().startsWith("</")) {
                     depth--
                     if (depth == 0) return html.substring(index, match.range.first)
-                } else {
+                } else if (!match.value.endsWith("/>")) {
                     depth++
                 }
             }
@@ -111,10 +111,12 @@ internal object HtmlText {
             val closing = match.groupValues[1] == "/"
             val name = match.groupValues[2].lowercase()
             val attributes = match.groupValues[3]
+            val empty = attributes.trimEnd().endsWith('/') || name in VOID_TAGS
 
             // A script or style body is code, not words, and reading it would put
             // JavaScript on screen in time with the music.
             if (name in CODE_TAGS) {
+                if (!closing && empty) continue
                 if (skipping == null && !closing) {
                     skipping = name
                     skipDepth = 1
@@ -126,11 +128,13 @@ internal object HtmlText {
             }
 
             if (skipping != null) {
+                if (!closing && empty) continue
                 if (name == skipping) skipDepth += if (closing) -1 else 1
                 if (skipDepth <= 0) skipping = null
                 continue
             }
             if (!closing && skipWhen(attributes)) {
+                if (empty) continue
                 skipping = name
                 skipDepth = 1
                 continue
@@ -184,7 +188,7 @@ internal object HtmlText {
                 continue
             }
             val code = value.substring(digitsFrom, end).toIntOrNull(16.takeIf { hex } ?: 10)
-            if (code == null || code !in 1..0x10FFFF) {
+            if (code == null || code !in 1..0x10FFFF || code in 0xD800..0xDFFF) {
                 out.append(ch)
                 index++
                 continue
@@ -214,6 +218,11 @@ internal object HtmlText {
 
     /** Elements whose content is code rather than text. */
     private val CODE_TAGS = setOf("script", "style", "noscript", "template")
+
+    private val VOID_TAGS = setOf(
+        "area", "base", "br", "col", "embed", "hr", "img", "input",
+        "link", "meta", "param", "source", "track", "wbr",
+    )
 
     /** Tags that imply a line break when they open or close. */
     val DEFAULT_BLOCK_TAGS = setOf(

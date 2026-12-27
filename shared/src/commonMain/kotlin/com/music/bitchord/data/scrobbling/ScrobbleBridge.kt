@@ -17,24 +17,49 @@ object ScrobbleBridge {
     }
 
     fun lastFmAuthUrl(callback: AuthCallback) {
+        val attempt = if (AppSettings.lastFmEnabled.value) LastFM.authorization.begin() else null
+        if (attempt == null) {
+            callback.onResult(false, "Last.fm authorization was cancelled.")
+            return
+        }
         scope.launch {
             val token = LastFM.getToken()
             if (token == null) {
+                LastFM.authorization.cancel(attempt)
                 callback.onResult(false, "Need a Last.fm API key and secret in Settings.")
+            } else if (LastFM.authorization.issued(attempt, token)) {
+                // Swift holds only the browser URL and a local attempt id.
+                callback.onResult(true, LastFM.authUrl(token) + "\n$attempt")
             } else {
-                callback.onResult(true, LastFM.authUrl(token) + "\n$token")
+                callback.onResult(false, "Last.fm authorization was cancelled.")
             }
         }
     }
 
-    fun lastFmComplete(token: String, callback: AuthCallback) {
+    fun lastFmAuthorizationPending(requestId: String): Boolean =
+        AppSettings.lastFmEnabled.value && LastFM.authorization.providerToken(requestId) != null
+
+    fun cancelLastFmAuthorization(requestId: String) = LastFM.authorization.cancel(requestId)
+
+    fun lastFmSignedIn(): Boolean = AppSettings.lastFmSession.value.isNotEmpty()
+
+    fun lastFmComplete(requestId: String, callback: AuthCallback) {
         scope.launch {
+            val token = LastFM.authorization.providerToken(requestId)
+            if (token == null || !AppSettings.lastFmEnabled.value) {
+                callback.onResult(false, "Last.fm authorization was cancelled.")
+                return@launch
+            }
             val session = LastFM.getSession(token)
-            if (session == null) {
+            if (session == null || session.first.isBlank() || session.second.isBlank()) {
+                LastFM.authorization.cancel(requestId)
                 callback.onResult(false, "Last.fm didn't return a session. Authorise the token first.")
+            } else if (!lastFmAuthorizationPending(requestId)) {
+                callback.onResult(false, "Last.fm authorization was cancelled.")
+            } else if (!AppSettings.finishLastFmAuthorization(requestId, session.first, session.second)) {
+                LastFM.authorization.cancel(requestId)
+                callback.onResult(false, "Could not save the Last.fm session in Keychain. Please try again.")
             } else {
-                AppSettings.setLastFmUsername(session.first)
-                AppSettings.setLastFmSession(session.second)
                 callback.onResult(true, session.first)
             }
         }

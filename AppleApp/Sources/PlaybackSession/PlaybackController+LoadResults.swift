@@ -32,13 +32,14 @@ extension PlaybackController {
         entry: QueueEntry,
         info: TrackInfoRec,
         startAt: Double = 0,
-        headers: [String: String]
+        headers: [String: String],
+        held: Bool = false
     ) {
         loadBackgroundTime.end()
         if var pending = pendingPlaybackLatency, pending.entryID == entry.id {
             let firstBufferAt = ProcessInfo.processInfo.systemUptime
             PlaybackLatencySignposts.record(
-                "first-buffer", entryID: entry.id,
+                "first-buffer",
                 elapsed: firstBufferAt - pending.startedAt
             )
             pending.firstBufferAt = firstBufferAt
@@ -67,7 +68,7 @@ extension PlaybackController {
         lastError = nil
         failedSources.didPlay(entry.id)
         automaticSkips = 0
-        state = .playing
+        finishLoadedTransport(held: held, restoredStream: restoredStream)
         persistSession()
         refreshArtwork(entry, sourcePath: info.source)
         fetchLyrics(for: entry)
@@ -77,27 +78,15 @@ extension PlaybackController {
         nerd = dolbyRenderer?.nerd ?? engine.nerdStats()
         try? engine.setBitPerfectEnabled(enabled: effectiveBitPerfectOutput)
         racingLossless = QualityUpgrade.isRacing(entry.id)
-        if !restoredStream {
-            scrobbleArmed = false
-            scrobbleSent = false
-            if let id = historyVideoID {
-                QueueBuilderBridge.shared.rememberPlayed(videoId: id)
-                PlaybackTrackerBridge.shared.onPlaying(videoId: id)
-            }
-            publishPresence()
-            ScrobbleBridge.shared.nowPlaying(
-                artist: scrobbleArtist(for: entry), title: entry.title, album: entry.albumName,
-                durationSec: Swift.Int32(info.durationSeconds), positionMs: Swift.Int64(0)
-            )
-        }
         nowPlaying.update(
             id: entry.id, title: entry.title, artist: entry.artist,
             duration: duration, artworkData: entry.artworkData,
             thumbnailUrl: entry.thumbnailUrl, isPlaying: isPlaying, position: position
         )
-        nowPlaying.playbackDidStart()
-        widgetPublisher.publish(entry: entry, isPlaying: true,
-                                canNext: canPlayNext, canPrevious: canPlayPrevious)
+        if !held {
+            nowPlaying.playbackDidStart()
+            resumeQualitySearchAfterRouteChange()
+        }
         if dolbyRenderer == nil { lookForBetterCopy(entry, codec: info.codec, kbps: info.kbps) }
         let output = engine.outputDevice()
         let sourceKind: String
@@ -128,6 +117,55 @@ extension PlaybackController {
         scheduleSequencing()
     }
 
+    /// Decoding a paused selection must not register a listen or publish it to
+    /// other services. A retry of the active stream keeps its existing session.
+    func finishLoadedTransport(held: Bool, restoredStream: Bool) {
+        holdAfterLoad = false
+        pendingFirstListenGeneration = restoredStream ? nil : playGeneration
+        pendingStartGeneration = pendingFirstListenGeneration
+        if !restoredStream {
+            scrobbleArmed = false
+            scrobbleSent = false
+        }
+        state = held ? .paused : .playing
+        if held {
+            VideoPlayback.shared.transportClockChanged()
+        } else {
+            reportPlaybackStartIfNeeded()
+        }
+    }
+
+    /// Reflect Play immediately so a second tap can cancel, but keep every
+    /// resume private until the audio session and output have both started.
+    func beginLoadedResume() {
+        resumeGeneration &+= 1
+        pendingStartGeneration = playGeneration
+        state = .playing
+    }
+
+    func canCompleteLoadedResume(intent: UInt64, selection: UInt64) -> Bool {
+        guard resumeGeneration == intent, playGeneration == selection,
+              pendingStartGeneration == selection, isPlaying, let current else { return false }
+        return engineLoadedId == current.id
+    }
+
+    func reportPlaybackStartIfNeeded() {
+        guard pendingStartGeneration == playGeneration, isPlaying,
+              let entry = current, entry.id == engineLoadedId else { return }
+        pendingStartGeneration = nil
+        publishPresence()
+        guard pendingFirstListenGeneration == playGeneration else { return }
+        pendingFirstListenGeneration = nil
+        if let id = historyVideoID {
+            QueueBuilderBridge.shared.rememberPlayed(videoId: id)
+            PlaybackTrackerBridge.shared.onPlaying(videoId: id)
+        }
+        ScrobbleBridge.shared.nowPlaying(
+            artist: scrobbleArtist(for: entry), title: entry.title, album: entry.albumName,
+            durationSec: Int32(QueueEntry.playbackSeconds(duration)), positionMs: 0
+        )
+    }
+
     /// Legacy cached WebM files can lack both container and saved duration.
     /// Repair metadata after playback starts, without delaying cached/offline audio.
     private func repairMissingDuration(entry: QueueEntry, info: TrackInfoRec) {
@@ -137,13 +175,14 @@ extension PlaybackController {
         durationRepairTask?.cancel()
         durationRepairTask = Task { [weak self] in
             guard let stream = try? await InnertubeStreamResolver.shared.resolve(videoId: videoId, maxKbps: ceiling),
-                  let seconds = stream.durationSeconds, seconds > 0, !Task.isCancelled,
+                  let seconds = stream.durationSeconds, seconds > 0,
+                  QueueEntry.supportedDuration.contains(Double(seconds)), !Task.isCancelled,
                   let self, self.playGeneration == generation, self.engineLoadedId == entry.id,
                   self.loadedSourcePath == info.source, let current = self.current else { return }
             self.duration = Double(seconds)
             self.nowPlaying.update(id: current.id, title: current.title, artist: current.artist,
                 duration: self.duration, artworkData: current.artworkData, thumbnailUrl: current.thumbnailUrl,
-                isPlaying: self.isPlaying, position: self.position)
+                isPlaying: self.isPlaying && self.pendingStartGeneration != generation, position: self.position)
             self.nowPlaying.updateCommands(canNext: self.nextEntry != nil, canPrevious: true, canSeek: true)
             self.publishSmartWindow()
             await StreamFileCache.shared.storeDuration(seconds, at: info.source)
@@ -170,7 +209,7 @@ extension PlaybackController {
            let next = nextPlayableIndex(after: playingIndex) {
             automaticSkips += 1
             PlaybackDebugLog.shared.record(
-                "could not play \(entry.title) (\(error.localizedDescription)); moving on to \(queue[next].title)",
+                "could not play queue entry at \(playingIndex); moving on to \(next)",
                 about: entry.id
             )
             loadCurrent(next, refreshAutoplay: true, automatic: true)
@@ -207,6 +246,10 @@ extension PlaybackController {
     /// arms a gapless loop of the current file.
     /// Repeat-one *with* Automix arms a self-mix into the same track.
     func syncEngineQueueNext() {
+        // Queue edits and gapless handoffs need not change transport state
+        // or fetch a cover. Publish the new row and controls independently.
+        widgetPublisher.publish(entry: current, isPlaying: isPlaying && pendingStartGeneration != playGeneration,
+                                canNext: canPlayNext, canPrevious: canPlayPrevious)
         nextPreparationTask?.cancel()
         nextPreparationTask = nil
         guard !sleepAfterTrack else { return }
@@ -336,7 +379,7 @@ extension PlaybackController {
                         self.lookForBetterCopy(
                             next,
                             codec: outcome.source.format.codec ?? "",
-                            kbps: Swift.UInt32(outcome.source.kbps)
+                            kbps: PlayingSourceQuality.advertisedBitrate(outcome.source.kbps)
                         )
                     }
                 }
@@ -389,8 +432,7 @@ extension PlaybackController {
                 }
                 if automix {
                     NSLog(
-                        "[BitChord] automix queued %@%@ with an immediate %.1fs overlap",
-                        next.title,
+                        "[BitChord] automix queued successor%@ with an immediate %.1fs overlap",
                         selfMix ? " (self-mix)" : "",
                         safetyPlan?.fadeSeconds ?? 0
                     )
@@ -510,17 +552,16 @@ extension PlaybackController {
                     if delivered {
                         let shown = Self.displayAutomixReason(plan.reason)
                         NSLog(
-                            "[BitChord] automix plan %d for %@%@: %@, cue %.2fs, fade %.2fs, end %.1fs — %@",
-                            attempt, next.title, selfMix ? " (self-mix)" : "",
+                            "[BitChord] automix plan %d%@: %@, cue %.2fs, fade %.2fs, end %.1fs",
+                            attempt, selfMix ? " (self-mix)" : "",
                             String(describing: plan.style),
-                            plan.cueSeconds, plan.fadeSeconds, plan.transitionEndSeconds,
-                            shown
+                            plan.cueSeconds, plan.fadeSeconds, plan.transitionEndSeconds
                         )
                         // The transition log Automix never had: which technique each
                         // pair got and why, persisted with the rest of the playback
                         // record so "it only ever fades" can be counted, not argued.
                         PlaybackDebugLog.shared.record(
-                            "automix \(Self.tierName(plan)) [plan \(attempt)] → \(next.title): "
+                            "automix \(Self.tierName(plan)) [plan \(attempt)] "
                                 + String(format: "cue %.1fs, window %.1fs, end %.1fs. ", plan.cueSeconds, plan.fadeSeconds, plan.transitionEndSeconds)
                                 + (shown.isEmpty ? "no reason given" : shown),
                             about: nextId
@@ -546,7 +587,7 @@ extension PlaybackController {
                 await MainActor.run { [weak self] in
                     guard let self, self.playGeneration == generation,
                           self.queueNextRevision == revision else { return }
-                    PlaybackDebugLog.shared.record("next-track preparation failed: \(error.localizedDescription)", about: nextId)
+                    PlaybackDebugLog.shared.record("next-track preparation failed, code=\((error as NSError).code)", about: nextId)
                     // A speculative lookup can fail long before playback.
                     // Keep the row next and make the actual load resolve it afresh.
                     self.recordSourceFailure(nextId, reason: .preparation)

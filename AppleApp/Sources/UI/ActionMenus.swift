@@ -620,11 +620,13 @@ struct PlaylistPickerPresenter: ViewModifier {
 struct PlaylistPickerView: View {
     let request: PlaylistPickerRequest
     @Environment(\.dismiss) private var dismiss
+    @Environment(AuthController.self) private var auth
     @State private var playlists: [UserPlaylistDTO] = []
     @State private var title = ""
     @State private var privacy = "PRIVATE"
     @State private var unresolvedNames = [String]()
     @State private var showingPartialResult = false
+    @State private var creationFailed = false
     @State private var listGeneration: Int64?
     /// Several at once (upstream v1.8): tick the playlists, then Add.
     @State private var selected: Set<String> = []
@@ -640,17 +642,8 @@ struct PlaylistPickerView: View {
                         Text("Unlisted").tag("UNLISTED")
                         Text("Public").tag("PUBLIC")
                     }
-                    Button("Create") {
-                        Task {
-                            _ = await LibraryActions.createPlaylist(
-                                title: title,
-                                privacy: privacy,
-                                videoId: request.videoId.isEmpty ? nil : request.videoId
-                            )
-                            dismiss()
-                        }
-                    }
-                    .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty)
+                    Button("Create") { createPlaylist() }
+                        .disabled(listGeneration == nil || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 Section {
                     ForEach(playlists) { list in
@@ -703,14 +696,37 @@ struct PlaylistPickerView: View {
             } message: {
                 Text("Still selected: \(unresolvedNames.joined(separator: ", ")). Tap Add to check these playlists again. Unconfirmed requests will not be sent twice.")
             }
+            .alert("Couldn’t confirm playlist creation. Check your library before trying again.", isPresented: $creationFailed) {
+                Button("OK", role: .cancel) {}
+            }
+            .onChange(of: auth.sessionEpoch) { _, _ in dismiss() }
             .task {
-                listGeneration = PageSession.generation()
-                playlists = await LibraryActions.userPlaylists()
+                let generation = PageSession.generation()
+                listGeneration = generation
+                let result = await LibraryActions.userPlaylists()
+                guard !Task.isCancelled, generation == PageSession.generation() else { return }
+                playlists = result
             }
         }
         #if os(macOS)
         .frame(minWidth: 420, minHeight: 480)
         #endif
+    }
+
+    private func createPlaylist() {
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !adding, !name.isEmpty, let generation = listGeneration else { return }
+        guard auth.signedIn, generation == PageSession.generation() else { dismiss(); return }
+        adding = true
+        Task {
+            defer { adding = false }
+            guard generation == PageSession.generation() else { dismiss(); return }
+            let result = await LibraryActions.createPlaylist(
+                title: name, privacy: privacy, videoId: request.videoId.isEmpty ? nil : request.videoId
+            )
+            guard generation == PageSession.generation() else { dismiss(); return }
+            if result == nil { creationFailed = true } else { dismiss() }
+        }
     }
 
     private func addToSelected() {
@@ -922,12 +938,7 @@ struct TrackLogSheet: View {
     /// videoId, a queue move the entry id — and matching one would drop the
     /// other's half of the story.
     private var lines: [String] {
-        let dump = PlaybackDebugLog.shared.dump()
-        guard !dump.isEmpty else { return [] }
-        let needles = [entry.videoId, entry.id].compactMap { $0 }.filter { !$0.isEmpty }
-        return dump.split(separator: "\n").map(String.init).filter { line in
-            needles.contains { line.contains($0) }
-        }
+        PlaybackDebugLog.shared.messages(about: [entry.videoId, entry.id].compactMap { $0 })
     }
 }
 
@@ -940,7 +951,7 @@ struct TrackLogSheet: View {
 /// in the shared `CanvasBridge`, which reads these same keys — so these rows
 /// steer the selection logic rather than duplicating it.
 struct SpotifyCanvasSettingsView: View {
-    @State private var cookie = PlatformSettings.shared.getString(key: "spotify_spdc_token", default: "")
+    @State private var cookie = PlatformSettings.shared.getSecret(key: "spotify_spdc_token") ?? ""
     @State private var autoHide = PlatformSettings.shared.getBoolean(key: "canvas_autohide", default: false)
     @State private var prioritizeSpotify = PlatformSettings.shared.getBoolean(key: "prioritize_spotify_canvas", default: false)
 
@@ -959,14 +970,13 @@ struct SpotifyCanvasSettingsView: View {
     var body: some View {
         Form {
             Section {
-                SecureField("sp_dc cookie", text: $cookie)
-                    #if os(iOS)
-                    .textContentType(.password)
-                    #endif
+                IntegrationCredentialField(title: "sp_dc cookie", value: $cookie) {
+                    AppSettings.shared.setSpotifySpdc(value: $0)
+                }
             } header: {
                 Text("Spotify Cookie")
             } footer: {
-                Text("Paste the sp_dc cookie from an open Spotify web session. BitChord uses it only to look up looping motion art. Leave blank to skip.")
+                Text("The optional sp_dc cookie lets BitChord look up looping motion art and access your Spotify playlists for import. Leave blank to skip.")
             }
             Section {
                 Toggle("Auto-hide motion art", isOn: $autoHide)
@@ -980,7 +990,6 @@ struct SpotifyCanvasSettingsView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .onChange(of: cookie) { _, value in AppSettings.shared.setSpotifySpdc(value: value) }
         .onChange(of: autoHide) { _, value in PlatformSettings.shared.putBoolean(key: "canvas_autohide", value: value) }
         .onChange(of: prioritizeSpotify) { _, value in PlatformSettings.shared.putBoolean(key: "prioritize_spotify_canvas", value: value) }
     }

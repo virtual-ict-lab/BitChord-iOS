@@ -256,6 +256,18 @@ class PartyProtocolTest {
     }
 
     @Test
+    fun aBrokenBroadcastCannotReplaceTheQueueMembershipOrClock() {
+        for (text in listOf(
+            """{"type":"state"}""", """{"type":"members"}""", """{"type":"queue"}""",
+            """{"type":"pong","clientMs":1}""", """{"type":"pong","serverMs":1}""",
+            """{"type":"pong","serverMs":100,"clientMs":-1}""",
+            """{"type":"state","playback":{"positionMs":9223372036854775807}}""",
+            """{"type":"queue","queue":{"items":[{"videoId":""}]}}""",
+            """{"type":"members","members":[{"memberId":"a"},{"memberId":"a"}]}""",
+        )) assertNull(PartyFrameCodec.decode(text), text)
+    }
+
+    @Test
     fun `an unknown field in a known frame is tolerated`() {
         // The server is free to add a field without breaking every client in the
         // field, and this client is not the only one talking to it.

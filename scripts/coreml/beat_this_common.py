@@ -3,23 +3,25 @@
 Pinned upstream, checkpoint verification, the two source-level patches the
 converter needs, and the app-side chunking / peak-picking logic used by the
 parity script.  Nothing here vendored: the model package is fetched at a
-pinned git commit into a cache directory and patched in memory where possible
-(the Python 3.9 ``from __future__`` shim is the one source edit).
+pinned git commit into a cache directory and patched in memory.
 """
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import math
 import os
-import shutil
+import platform
 import subprocess
 import sys
-import urllib.request
+import tempfile
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn as nn
+from verified_download import download_verified, sha256_file
 
 SOURCE_REPO = "https://github.com/CPJKU/beat_this.git"
 # v1.1.0 (the version the app's export was built from); pinned by commit, not tag.
@@ -37,37 +39,46 @@ DEFAULT_CACHE = Path(
 )
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+def require_prediction_runtime() -> None:
+    """Both scripts run predict() on an iOS 18 / macOS 15 ML Program."""
+    major = platform.mac_ver()[0].partition(".")[0]
+    if not major.isdecimal() or int(major) < 15:
+        raise SystemExit("Core ML prediction for the iOS 18 target requires macOS 15 or later")
 
 
-def download_verified(url: str, destination: Path, sha256: str, size: int) -> Path:
-    """Download once, verify the pinned bytes, then atomically publish."""
-    destination = Path(destination)
-    if destination.exists() and destination.stat().st_size == size:
-        if sha256_file(destination) == sha256:
-            return destination
-        destination.unlink()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    partial = destination.with_suffix(destination.suffix + ".part")
-    if partial.exists():
-        partial.unlink()
-    print(f"downloading {url}", flush=True)
-    with urllib.request.urlopen(url, timeout=120) as response, open(partial, "wb") as out:
-        shutil.copyfileobj(response, out, length=1 << 20)
-    if partial.stat().st_size != size:
-        raise RuntimeError(
-            f"checkpoint size {partial.stat().st_size} != pinned {size}; refusing to continue"
-        )
-    got = sha256_file(partial)
-    if got != sha256:
-        raise RuntimeError(f"checkpoint SHA-256 {got} != pinned {sha256}; refusing to continue")
-    os.replace(partial, destination)
-    return destination
+def validate_coreml_model(model) -> None:
+    """Check the exact feature contract consumed by BeatThisCoreML.swift."""
+    description = model.get_spec().description
+    for kind, features, names, shape in (
+        ("input", description.input, {"spectrogram"}, (1, TARGET_FRAMES, 128)),
+        ("output", description.output, {"beat", "downbeat"}, (1, TARGET_FRAMES)),
+    ):
+        if len(features) != len(names) or {f.name for f in features} != names:
+            raise ValueError(f"unexpected Core ML {kind} names: {[f.name for f in features]}")
+        for feature in features:
+            array = feature.type.multiArrayType
+            # Core ML can omit symbolic output shapes. Check the actual arrays
+            # in predict_coreml even when all dimensions were declared.
+            if int(array.dataType) != 65568 or (
+                (kind == "input" or array.shape) and tuple(array.shape) != shape
+            ):
+                raise ValueError(f"expected {feature.name} to be float32 {shape}")
+
+
+def predict_coreml(model, spectrogram):
+    if spectrogram.shape != (1, TARGET_FRAMES, 128) or spectrogram.dtype != np.float32:
+        raise ValueError("unexpected spectrogram shape or dtype")
+    if not np.isfinite(spectrogram).all():
+        raise ValueError("non-finite spectrogram")
+    outputs = model.predict({"spectrogram": spectrogram})
+    if set(outputs) != {"beat", "downbeat"}:
+        raise ValueError("unexpected Core ML output names")
+    for name, values in outputs.items():
+        if values.shape != (1, TARGET_FRAMES) or values.dtype != np.float32:
+            raise ValueError(f"unexpected {name} shape or dtype")
+        if not np.isfinite(values).all():
+            raise ValueError(f"non-finite {name} logits")
+    return outputs
 
 
 def ensure_checkpoint(cache_dir: Path, checkpoint: Path | None = None) -> Path:
@@ -83,62 +94,47 @@ def ensure_checkpoint(cache_dir: Path, checkpoint: Path | None = None) -> Path:
     )
 
 
+def _verify_source(repo: Path) -> None:
+    # Never import a modified checkout, or remove an unrelated directory in
+    # a user-selected cache. The commit alone does not describe a working tree.
+    error = f"{repo} is not a clean checkout of {SOURCE_COMMIT}. Choose a fresh --cache-dir."
+    if repo.is_symlink() or (repo / ".git").is_symlink() or not (repo / ".git").is_dir():
+        raise RuntimeError(error)
+    git = ["git", "-C", str(repo)]
+    head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    if head != SOURCE_COMMIT or subprocess.check_output(
+        [*git, "status", "--porcelain", "--untracked-files=all"]
+    ):
+        raise RuntimeError(error)
+
+
 def ensure_source(cache_dir: Path) -> Path:
-    """Fetch CPJKU/beat_this at SOURCE_COMMIT into a reusable cache checkout."""
+    """Publish a complete checkout, leaving any existing cache untouched."""
     repo = Path(cache_dir) / "beat_this-src"
-    git_dir = repo / ".git"
-    if git_dir.is_dir():
-        try:
-            head = subprocess.check_output(
-                ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
-            ).strip()
-        except subprocess.CalledProcessError:
-            head = ""
-        if head == SOURCE_COMMIT:
-            return repo
-    if repo.exists():
-        shutil.rmtree(repo)
-    repo.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    subprocess.run(
-        ["git", "-C", str(repo), "remote", "add", "origin", SOURCE_REPO], check=True
-    )
-    subprocess.run(
-        ["git", "-C", str(repo), "fetch", "-q", "--depth", "1", "origin", SOURCE_COMMIT],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(repo), "checkout", "-q", "--detach", "FETCH_HEAD"], check=True
-    )
-    head = subprocess.check_output(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
-    ).strip()
-    if head != SOURCE_COMMIT:
-        raise RuntimeError(f"fetched {head}, expected {SOURCE_COMMIT}")
+    if not repo.exists() and not repo.is_symlink():
+        repo.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=repo.parent) as scratch:
+            staging = Path(scratch) / "src"
+            subprocess.run(["git", "init", "-q", str(staging)], check=True)
+            git = ["git", "-C", str(staging)]
+            subprocess.run([*git, "remote", "add", "origin", SOURCE_REPO], check=True)
+            subprocess.run(
+                [*git, "fetch", "-q", "--depth", "1", "origin", SOURCE_COMMIT], check=True
+            )
+            subprocess.run([*git, "checkout", "-q", "--detach", SOURCE_COMMIT], check=True)
+            _verify_source(staging)
+            try:
+                staging.rename(repo)
+            except OSError:
+                if not repo.exists():
+                    raise
+                # A second conversion may have completed its checkout first.
+    _verify_source(repo)
     return repo
-
-
-def add_python39_annotations(repo: Path) -> None:
-    """Prepend the future import on Python 3.9.
-
-    Upstream uses PEP 604 annotations (``int | None``) that Python 3.9 cannot
-    evaluate at class-definition time.  The import makes them strings and is a
-    no-op on 3.10+.  Inserted at the very top: a module docstring is still a
-    string expression, and the future import remains valid.
-    """
-    if sys.version_info >= (3, 10):
-        return
-    package = Path(repo) / "beat_this"
-    for path in sorted(package.rglob("*.py")):
-        text = path.read_text()
-        if "from __future__ import annotations" in text:
-            continue
-        path.write_text("from __future__ import annotations\n" + text)
 
 
 def import_beat_this(cache_dir: Path):
     repo = ensure_source(Path(cache_dir))
-    add_python39_annotations(repo)
     repo_str = str(repo)
     if repo_str not in sys.path:
         sys.path.insert(0, repo_str)
@@ -212,7 +208,16 @@ class BeatThisWrapper(nn.Module):
 def load_patched_model(checkpoint: Path, cache_dir: Path, patch_rms: bool = True):
     patch_rotary()
     load_model = import_beat_this(Path(cache_dir))
-    model = load_model(str(checkpoint)).eval()
+    # Reading by path again inside the pinned upstream loader would allow a
+    # cache replacement between verification and torch.load. That loader also
+    # retries missing paths as remote checkpoint names. Pass the exact bytes
+    # checked here as the seekable file object accepted by torch.load.
+    with Path(checkpoint).open("rb") as source:
+        data = source.read(CHECKPOINT_SIZE + 1)
+    if len(data) != CHECKPOINT_SIZE or hashlib.sha256(data).hexdigest() != CHECKPOINT_SHA256:
+        raise RuntimeError("checkpoint changed before model loading")
+    with io.BytesIO(data) as verified:
+        model = load_model(verified).eval()
     disable_rotary_cache(model)
     if patch_rms:
         patch_rmsnorm(model)
@@ -231,6 +236,8 @@ def read_mel(path: Path) -> np.ndarray:
     values = np.frombuffer(raw[4:], dtype="<f4")
     if values.size != frames * 128:
         raise ValueError(f"{path}: {values.size} floats for {frames} frames")
+    if not np.isfinite(values).all():
+        raise ValueError(f"{path}: non-finite spectrogram")
     return values.reshape(frames, 128).copy()
 
 
@@ -308,7 +315,8 @@ def pick_peaks(logits: np.ndarray):
             index += 1
             count += 1.0
             mean += (peaks[index] - mean) / count
-        deduped.append(int(round(mean)))
+        # Rust f64::round rounds nonnegative half ties up (Python ties to even).
+        deduped.append(int(mean + 0.5))
         index += 1
 
     spaced = []
@@ -376,13 +384,35 @@ def tempo_from_beats(beats) -> float:
 
 def snr_db(reference: np.ndarray, test: np.ndarray) -> float:
     reference = np.asarray(reference, dtype=np.float64)
-    error = reference - np.asarray(test, dtype=np.float64)
+    test = np.asarray(test, dtype=np.float64)
+    if reference.shape != test.shape or not reference.size:
+        raise ValueError("parity requires matching, non-empty arrays")
+    if not np.isfinite(reference).all() or not np.isfinite(test).all():
+        raise ValueError("non-finite logits in parity check")
+    error = reference - test
     signal = float(np.sum(reference * reference))
     noise = float(np.sum(error * error))
     if noise == 0.0:
         return float("inf")
+    if signal == 0.0:
+        return float("-inf")
     return float(10.0 * np.log10(signal / max(noise, 1e-300)))
 
 
-def write_json(path: Path, payload) -> None:
-    Path(path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+def write_json(path: Path, payload) -> str:
+    # Identical chunk plans can produce zero error and infinite SNR. JSON
+    # has no infinity literal, so use strings for those two SNR values only.
+    def encode(item):
+        if isinstance(item, dict):
+            return {
+                key: ("Infinity" if value > 0 else "-Infinity")
+                if key == "snr_db" and math.isinf(value) else encode(value)
+                for key, value in item.items()
+            }
+        if isinstance(item, (list, tuple)):
+            return [encode(value) for value in item]
+        return item
+
+    text = json.dumps(encode(payload), indent=2, sort_keys=True, allow_nan=False)
+    Path(path).write_text(text + "\n", encoding="utf-8")
+    return text

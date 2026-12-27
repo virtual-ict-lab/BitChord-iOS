@@ -18,10 +18,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-CHECK_DIR="${TMPDIR:-/tmp}/bitchord-player-layout-check"
-
-rm -rf "$CHECK_DIR"
-mkdir -p "$CHECK_DIR"
+CHECK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bitchord-player-layout-check.XXXXXXXX")" || exit 2
+trap 'rm -rf -- "$CHECK_DIR"' EXIT
 
 xcrun swiftc \
   -sdk "$(xcrun --show-sdk-path --sdk macosx)" \

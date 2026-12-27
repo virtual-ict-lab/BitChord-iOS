@@ -14,4 +14,6 @@ xcrun swiftc -O -parse-as-library -module-cache-path "$work/modules" -o "$work/v
  "$repo/AppleApp/Sources/PlaybackSession/VideoRangeDelivery.swift" \
  "$repo/AppleApp/Sources/PlaybackSession/VideoAudioDownloader.swift" \
  "$repo/scripts/compute-video-verify/main.swift"
+source "$repo/scripts/verification-home.sh" || exit 2
+prepare_verification_home "$work" || exit 2
 "$work/verify"

@@ -6,6 +6,7 @@ import com.music.bitchord.data.model.Song
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -30,15 +31,17 @@ import kotlinx.serialization.json.longOrNull
  */
 class JioSaavnSource internal constructor(
     override val config: SourceConfig,
+    private val isCurrent: (JioSaavnSource) -> Boolean,
     private val transport: (suspend (String, Map<String, String>) -> String)?,
 ) : MusicSource, ConfigBacked {
-    constructor(config: SourceConfig) : this(config, null)
+    constructor(config: SourceConfig) : this(config, SourceRegistry::isCurrentJioSaavn, null)
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
     override val configId: String get() = config.id
     override val kind: SourceKind get() = config.kind
     override val displayName: String get() = config.kind.label
+    private fun permitted(): Boolean = config.kind == SourceKind.JIOSAAVN && config.enabled && isCurrent(this)
 
     /**
      * Reachable, and serving rows.
@@ -49,8 +52,8 @@ class JioSaavnSource internal constructor(
      */
     override suspend fun health(): SourceHealth = runCatching { searchRows(HEALTH_QUERY, 1) }
         .fold(
-            onSuccess = { SourceHealth.Ok("Reachable") },
-            onFailure = { SourceHealth.Unreachable(it.message ?: "Unreachable") },
+            onSuccess = { if (permitted()) SourceHealth.Ok("Reachable") else SourceHealth.Rejected("Source disabled") },
+            onFailure = { SourceHealth.Unreachable("Unreachable") },
         )
 
     /**
@@ -70,14 +73,14 @@ class JioSaavnSource internal constructor(
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return emptyList()
         val rows = runCatching { searchRows(trimmed, limit.coerceAtLeast(MIN_FETCH)) }
-            .onFailure { DebugLog.w("JioSaavn search failed: ${it.message}") }
+            .onFailure { DebugLog.w("JioSaavn search failed", it) }
             .getOrNull() ?: return emptyList()
         return rows
             .sortedWith(
                 compareByDescending<JioSaavnRow> { it.explicit }
                     .thenByDescending { it.durationSec ?: 0 }
             )
-            .take(limit)
+            .take(limit.coerceAtLeast(0))
             .map { it.toSong(config.id) }
     }
 
@@ -91,14 +94,14 @@ class JioSaavnSource internal constructor(
      */
     override suspend fun stream(trackId: String, request: StreamRequest): SourceStream? {
         val song = runCatching { fetchSong(trackId) }
-            .onFailure { DebugLog.d("JioSaavn song failed: ${it.message}") }
+            .onFailure { DebugLog.w("JioSaavn song failed", it) }
             .getOrNull() ?: return null
         val cap = request.kbpsCeiling
         val bitrate = listOf(320, 160, 96, 48).firstOrNull { cap == null || it <= cap } ?: return null
         val encrypted = song.encryptedMediaUrl ?: return null
         val response = api("song.generateAuthToken", mapOf("url" to encrypted, "bitrate" to bitrate.toString()))
         val url = (response as? JsonObject)?.str("auth_url")
-            ?.takeIf { it.startsWith("https://") } ?: return null
+            ?.takeIf { sourceUrl(it, httpsOnly = true) != null } ?: return null
         return SourceStream(
             url = url,
             // JioSaavn serves AAC in an MP4 container, so the container is what
@@ -113,6 +116,8 @@ class JioSaavnSource internal constructor(
     // ── Transport ─────────────────────────────────────────────────────────
 
     private suspend fun api(call: String, args: Map<String, String>): JsonElement {
+        // A source can be turned off between the catalogue and media requests.
+        if (!permitted()) return JsonNull
         val body = transport?.invoke(call, args) ?: Http.getText(
             url = API,
             query = mapOf("__call" to call, "_format" to "json", "_marker" to "0",
@@ -120,7 +125,7 @@ class JioSaavnSource internal constructor(
             headers = mapOf("Accept" to "application/json", "User-Agent" to "Mozilla/5.0"),
             timeoutMillis = 12_000,
         )
-        return json.parseToJsonElement(body)
+        return if (permitted()) json.parseToJsonElement(body) else JsonNull
     }
 
     private suspend fun searchRows(query: String, limit: Int): List<JioSaavnRow> =
@@ -169,7 +174,7 @@ class JioSaavnSource internal constructor(
             year = year,
             explicit = explicit,
             durationSec = durationSec,
-            artworkUrl = artwork,
+            artworkUrl = artwork?.takeIf { sourceUrl(it, httpsOnly = true) != null },
             encryptedMediaUrl = info.str("encrypted_media_url"),
         )
     }

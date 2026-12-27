@@ -20,6 +20,7 @@ extension PlaybackController {
     func startSleep(minutes: Int) { armSleep(seconds: Double(max(0, minutes)) * 60) }
 
     func armSleep(seconds: Double) {
+        guard seconds.isFinite, seconds >= 0, seconds <= Double(Int32.max) else { return }
         cancelSleep()
         let deadline = ContinuousClock.now.advanced(by: .seconds(max(0, seconds)))
         sleepDeadline = deadline; sleepSecondsRemaining = Int(seconds.rounded(.up))
@@ -38,6 +39,7 @@ extension PlaybackController {
                         guard let self, self.sleepDeadline == deadline else { return }
                         self.sleepDeadline = nil; self.sleepSecondsRemaining = nil; self.sleepTask = nil
                         self.pausePlayback(releaseAudioSession: true)
+                        self.dolbyRenderer?.volume = self.targetOutputGain
                         self.debugLog.record("sleep deadline expired; output paused and gain restored")
                     }
                     return
@@ -63,7 +65,10 @@ extension PlaybackController {
     func startSleepAfterTrack() {
         cancelSleep()
         sleepAfterTrack = true
+        nextPreparationTask?.cancel()
+        nextPreparationTask = nil
         queueNextRevision &+= 1
+        loadSubmissionGate.setQueueRevision(queueNextRevision)
         try? engine.holdTrackEnd(hold: true)
         debugLog.record("sleep armed after effective track end")
     }
@@ -94,7 +99,27 @@ extension PlaybackController {
 
     func clearUpcoming() {
         discardLiveSearch()
-        guard playingIndex + 1 < queue.count else { return }
+        // Cancel every producer of the old tail, including a pending first
+        // page and radio rows temporarily hidden by Repeat All.
+        autoplayRefresh.invalidate()
+        repeatAllStash = []
+        repeatAllStashSeed = nil
+        if !playbackContextEntries.isEmpty || playbackContextContinuation != nil {
+            contextContinuationTask?.cancel()
+            contextContinuationTask = nil
+            contextWindowGeneration &+= 1
+            playbackContextContinuation = nil
+            playbackContextEntries = []
+            // Previous may still need rows before the rolling window. The
+            // detail page now owns pagination again.
+            contextWindowEntries = Array(contextWindowEntries.prefix(contextWindowBaseIndex))
+            contextWindowCursor = contextWindowEntries.count
+            playbackContextRevision &+= 1
+        }
+        guard playingIndex + 1 < queue.count else {
+            persistSession()
+            return
+        }
         let removed = queue[(playingIndex + 1)...]
         removed.forEach { QualityUpgrade.forget($0.id) }
         queue.removeSubrange((playingIndex + 1)...)
@@ -155,18 +180,47 @@ extension PlaybackController {
         engine.setSkipMixEnabled(enabled: enabled)
     }
 
-    func authoriseLastFm() {
+    func authoriseLastFm(completion: @escaping @MainActor (String?) -> Void) {
         ScrobbleBridge.shared.lastFmAuthUrl(callback: AuthAdapter { ok, message in
-            guard ok, let message else { return }
-            let parts = message.split(separator: "\n", maxSplits: 1).map(String.init)
-            guard parts.count == 2, let url = URL(string: parts[0]) else { return }
-            #if os(macOS)
-            NSWorkspace.shared.open(url)
-            #else
-            UIApplication.shared.open(url)
-            #endif
-            DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
-                ScrobbleBridge.shared.lastFmComplete(token: parts[1], callback: AuthAdapter { _, _ in })
+            // Kotlin callbacks arrive on a worker. Opening a browser and
+            // updating the settings screen both belong to the main actor.
+            Task { @MainActor in
+                let bridge = ScrobbleBridge.shared
+                let failed = "Could not authorise Last.fm. Please try again."
+                guard ok, let message else { completion(message ?? failed); return }
+                let parts = message.split(separator: "\n", maxSplits: 1).map(String.init)
+                guard parts.count == 2, let url = URL(string: parts[0]),
+                      bridge.lastFmAuthorizationPending(requestId: parts[1]) else {
+                    completion(failed)
+                    return
+                }
+                let requestID = parts[1]
+                #if os(macOS)
+                let opened = NSWorkspace.shared.open(url)
+                #else
+                let opened = await UIApplication.shared.open(url)
+                #endif
+                guard opened else {
+                    bridge.cancelLastFmAuthorization(requestId: requestID)
+                    completion(failed)
+                    return
+                }
+                try? await Task.sleep(for: .seconds(8))
+                // The browser may still be asking for approval. Do not spend
+                // the session request until the listener returns to the app.
+                #if os(macOS)
+                if !NSApplication.shared.isActive {
+                    for await _ in NotificationCenter.default.notifications(named: NSApplication.didBecomeActiveNotification) { break }
+                }
+                #else
+                if UIApplication.shared.applicationState != .active {
+                    for await _ in NotificationCenter.default.notifications(named: UIApplication.didBecomeActiveNotification) { break }
+                }
+                #endif
+                guard bridge.lastFmAuthorizationPending(requestId: requestID) else { completion(failed); return }
+                bridge.lastFmComplete(requestId: requestID, callback: AuthAdapter { ok, result in
+                    Task { @MainActor in completion(ok ? nil : result ?? failed) }
+                })
             }
         })
     }

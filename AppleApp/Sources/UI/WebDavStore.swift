@@ -72,7 +72,7 @@ final class WebDavStore {
     /// A short description of the share for a settings row: the address, and the
     /// account on it when there is one.
     var subtitle: String {
-        guard !url.isEmpty else { return "Not set up" }
+        guard isConfigured else { return "Not set up" }
         return username.isEmpty ? url : "\(url) · \(username)"
     }
 
@@ -139,6 +139,7 @@ final class WebDavStore {
     func resetListing() {
         configurationRevision += 1
         activeListing = nil
+        if !uploadingEntryIDs.isEmpty { Self.uploadTransport.cancelAll() }
         state = isConfigured ? .loading : .notConfigured
         albums = []
         trackCount = 0
@@ -170,11 +171,12 @@ final class WebDavStore {
     ) async throws -> String {
         let revision = expectedConfiguration ?? configurationRevision
         guard revision == configurationRevision else { throw WebDavUploadError.shareChanged }
-        guard isConfigured, !path.hasPrefix("http://"), !path.hasPrefix("https://") else {
+        guard uploadAvailable, path.hasPrefix("/") else {
             throw WebDavUploadError.notAvailable
         }
         let fileURL = URL(fileURLWithPath: path)
-        guard FileManager.default.isReadableFile(atPath: fileURL.path) else {
+        guard FileManager.default.isReadableFile(atPath: fileURL.path),
+              (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
             throw WebDavUploadError.unreadable
         }
         let ext = fileURL.pathExtension.lowercased()
@@ -199,21 +201,27 @@ final class WebDavStore {
             request.setValue(Self.mimeType(for: ext), forHTTPHeaderField: "Content-Type")
             if let authorization = bridge.uploadAuthorizationHeader(fileUrl: target.absoluteString) {
                 request.setValue(authorization, forHTTPHeaderField: "Authorization")
+            } else if !bridge.credentialsAvailable() || !username.isEmpty || hasPassword {
+                throw WebDavUploadError.notAvailable
             }
 
-            let response: URLResponse
+            let status: Int
             do {
-                (_, response) = try await URLSession.shared.upload(for: request, fromFile: fileURL)
+                status = try await Self.uploadTransport.status(for: request, fromFile: fileURL)
             } catch {
+                try Task.checkCancellation()
+                guard revision == configurationRevision else { throw WebDavUploadError.shareChanged }
                 throw WebDavUploadError.unreachable
             }
-            guard let http = response as? HTTPURLResponse else { throw WebDavUploadError.unreachable }
-            if http.statusCode == 412 { continue }
-            guard (200..<300).contains(http.statusCode) else {
-                throw WebDavUploadError.refused(http.statusCode)
+            try Task.checkCancellation()
+            guard revision == configurationRevision else { throw WebDavUploadError.shareChanged }
+            if status == 412 { continue }
+            guard (200..<300).contains(status) else {
+                throw WebDavUploadError.refused(status)
             }
             if refreshAfterUpload, revision == configurationRevision {
                 await load(force: true)
+                guard revision == configurationRevision else { throw WebDavUploadError.shareChanged }
             }
             return fileName
         }
@@ -223,7 +231,7 @@ final class WebDavStore {
     /// Local paths only. A WebDAV row is local to the queue, but its source is a
     /// server URL and copying it back to that same share would be a loop.
     func canUpload(path: String, id: String) -> Bool {
-        guard isConfigured, !path.isEmpty, !uploadingEntryIDs.contains(path), !bridgeIsRemote(id) else { return false }
+        guard uploadAvailable, path.hasPrefix("/"), !uploadingEntryIDs.contains(path), !bridgeIsRemote(id) else { return false }
         let ext = URL(fileURLWithPath: path).pathExtension
         return WebDavBridge.shared.supportsUploadExtension(fileExtension: ext)
     }
@@ -231,6 +239,13 @@ final class WebDavStore {
     private func bridgeIsRemote(_ id: String) -> Bool {
         WebDavBridge.shared.isRemoteId(videoId: id)
     }
+
+    private var uploadAvailable: Bool {
+        isConfigured && configuration.credentialsAvailable() &&
+            ((username.isEmpty && !hasPassword) || configuration.canSendCredentials(url: url))
+    }
+
+    private static let uploadTransport = WebDavUploadTransport()
 
     private static func mimeType(for ext: String) -> String {
         switch ext {
@@ -270,7 +285,15 @@ final class WebDavStore {
         var grouped: [String: [Song]] = [:]
         var covers: [String: String] = [:]
         for song in songs {
-            let key = song.albumName ?? ""
+            // Different artists can both have a "Live" folder. Use the directory of
+            // the stable WebDAV id so their tracks and covers remain separate.
+            let path = song.videoId.prefix { $0 != "?" && $0 != "#" }
+            let key: String
+            if path.hasPrefix("webdav:"), let slash = path.lastIndex(of: "/") {
+                key = String(path[..<slash])
+            } else {
+                key = song.albumName ?? ""
+            }
             if grouped[key] == nil {
                 grouped[key] = []
                 order.append(key)
@@ -283,7 +306,11 @@ final class WebDavStore {
             if covers[key] == nil, let url = song.thumbnailUrl { covers[key] = url }
         }
         return order
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            .sorted { left, right in
+                let a = grouped[left]?.first?.albumName ?? ""
+                let b = grouped[right]?.first?.albumName ?? ""
+                return a.localizedStandardCompare(b) == .orderedAscending
+            }
             .map { key in
                 RemoteAlbum(
                     name: grouped[key]?.first?.albumName,
@@ -309,10 +336,74 @@ final class WebDavStore {
             let said = ns.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
             if !said.isEmpty { return said }
         }
-        if let url = ns.userInfo[NSURLErrorFailingURLErrorKey] as? URL {
-            return "Couldn’t reach \(url.host() ?? "that server")."
-        }
         return "Couldn’t reach that server."
+    }
+}
+
+/// PUT needs the status alone. Discard the response before downloading a body,
+/// and never follow a redirect that could forward the recording elsewhere.
+private final class WebDavUploadTransport: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private var session: URLSession!
+    private let lock = NSLock()
+    private var pending: [Int: (task: URLSessionUploadTask, receipt: CheckedContinuation<Int, Error>)] = [:]
+
+    override init() {
+        super.init()
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }
+
+    @MainActor func status(for request: URLRequest, fromFile fileURL: URL) async throws -> Int {
+        try Task.checkCancellation()
+        let task = session.uploadTask(with: request, fromFile: fileURL)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { receipt in
+                lock.withLock { pending[task.taskIdentifier] = (task, receipt) }
+                if Task.isCancelled {
+                    finish(task, error: CancellationError())
+                    task.cancel()
+                } else {
+                    task.resume()
+                }
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    func cancelAll() {
+        let tasks = lock.withLock { pending.values.map(\.task) }
+        for task in tasks { task.cancel() }
+    }
+
+    private func finish(_ task: URLSessionTask, status: Int? = nil, error: Error? = nil) {
+        guard let pending = lock.withLock({ self.pending.removeValue(forKey: task.taskIdentifier) }) else { return }
+        if let error { pending.receipt.resume(throwing: error) }
+        else if let status { pending.receipt.resume(returning: status) }
+        else { pending.receipt.resume(throwing: URLError(.badServerResponse)) }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        finish(dataTask, status: (response as? HTTPURLResponse)?.statusCode)
+        completionHandler(.cancel)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        finish(task, status: (task.response as? HTTPURLResponse)?.statusCode, error: error)
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }
 

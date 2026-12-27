@@ -29,6 +29,20 @@ struct PlaybackHandoffPayload: Codable, Equatable {
     var positionMs: Int
     var isPlaying: Bool
 
+    static func positionMilliseconds(_ seconds: Double) -> Int {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        return Int(min((seconds * 1000).rounded(), Double(Int32.max)))
+    }
+
+    // Handoff can resolve catalogue items only. Never put a file path or a
+    // remote library URL into an activity sent to another device.
+    private var valid: Bool {
+        version == Self.currentVersion &&
+        videoId.utf8.count == 11 && videoId.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+        } && (0...Int(Int32.max)).contains(positionMs)
+    }
+
     var positionSeconds: Double {
         Double(max(0, positionMs)) / 1000
     }
@@ -49,7 +63,7 @@ struct PlaybackHandoffPayload: Codable, Equatable {
     /// comes back as `NSNumber`, a `Bool` that arrives as a number. One key, one
     /// encoder, no disagreement.
     var userInfo: [AnyHashable: Any] {
-        guard let data = try? JSONEncoder().encode(self),
+        guard valid, let data = try? JSONEncoder().encode(self), data.count <= 64 * 1024,
               let json = String(data: data, encoding: .utf8) else { return [:] }
         return [Self.userInfoKey: json]
     }
@@ -61,10 +75,10 @@ struct PlaybackHandoffPayload: Codable, Equatable {
     /// build must not guess at, or a track with no id to play.
     init?(userInfo: [AnyHashable: Any]?) {
         guard let json = userInfo?[Self.userInfoKey] as? String,
+              json.utf8.count <= 64 * 1024,
               let data = json.data(using: .utf8),
               let payload = try? JSONDecoder().decode(Self.self, from: data),
-              payload.version == Self.currentVersion,
-              !payload.videoId.isEmpty
+              payload.valid
         else { return nil }
         self = payload
     }

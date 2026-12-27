@@ -13,7 +13,11 @@ pub(super) fn to_track_source(request: LoadRequest) -> TrackSource {
         source: request.source,
         title: request.title,
         artist: request.artist,
-        start_seconds: request.start_seconds,
+        start_seconds: if request.start_seconds.is_finite() {
+            request.start_seconds.max(0.0)
+        } else {
+            0.0
+        },
         plan: request.plan.map(Into::into).unwrap_or_default(),
         headers: request.headers.unwrap_or_default(),
         claimed_kbps: request.claimed_kbps.unwrap_or(0),
@@ -119,7 +123,7 @@ pub(super) fn plan_automix_impl_with_tier_and_phrase_bars(
                 .map(|r| (r.samples, r.sample_rate, r.start_seconds))
         },
         |path| {
-            let tagged_duration = crate::metadata::read_track_metadata(path)
+            let tagged_duration = crate::metadata::read_track_metadata_summary(path)
                 .map(|m| m.duration_seconds)
                 .filter(|duration| duration.is_finite() && *duration > 0.0)
                 .unwrap_or(0.0);
@@ -264,7 +268,7 @@ pub fn rank_automix_candidates(
                 .map(|r| (r.samples, r.sample_rate, r.start_seconds))
         },
         |path| {
-            crate::metadata::read_track_metadata(path)
+            crate::metadata::read_track_metadata_summary(path)
                 .map(|m| m.duration_seconds)
                 .unwrap_or(0.0)
         },
@@ -329,8 +333,8 @@ fn decode_region_at_rate(
     headers: &std::collections::HashMap<String, String>,
     analysis_rate: Option<u32>,
 ) -> Result<DecodedRegion, String> {
-    if !duration_seconds.is_finite() {
-        return Err("non-finite decode duration".into());
+    if !start_seconds.is_finite() || !duration_seconds.is_finite() || duration_seconds < 0.0 {
+        return Err("invalid decode interval".into());
     }
     let kind = crate::decode::SourceKind::parse(source);
     // Analysis must not wait out a download. Playback still does: a plan that
@@ -345,14 +349,13 @@ fn decode_region_at_rate(
     let actual_start = decoder.position_seconds();
     let rate = decoder.sample_rate();
     let output_rate = analysis_rate.map_or(rate, |target| target.min(rate));
-    let want_frames = (duration_seconds.max(0.0) * rate as f64) as usize;
+    let want_frames = (duration_seconds * rate as f64) as usize;
     let channels = if mono { 1 } else { 2 };
-    let output_frames = (duration_seconds.max(0.0) * output_rate as f64).ceil() as usize;
-    // Oversized/incorrect duration hints must degrade to the planner's head
-    // window fallback instead of allocating until the process runs out of RAM.
-    const MAX_ANALYSIS_SAMPLES: usize = 32 * 1024 * 1024;
-    if analysis_rate.is_some() && output_frames > MAX_ANALYSIS_SAMPLES {
-        return Err("whole-track analysis exceeds PCM memory budget".into());
+    let output_frames = (duration_seconds * output_rate as f64).ceil() as usize;
+    // Public lyric/alignment requests and stereo analysis consume this same
+    // memory budget. A duration hint must not trigger an unbounded allocation.
+    if output_frames > crate::analyzer::MAX_ANALYSIS_SAMPLES / channels {
+        return Err("decoded region exceeds PCM memory budget".into());
     }
     let capacity = output_frames.checked_add(4096)
         .and_then(|n| n.checked_mul(channels)).ok_or("decode duration too large")?;
@@ -361,7 +364,8 @@ fn decode_region_at_rate(
     let mut resampler = analysis_rate.map(|_| crate::decode::resampler::StreamResampler::new(rate, output_rate));
     let mut read_frames = 0usize;
     while read_frames < want_frames {
-        let chunk = decoder.read_stereo(4096).map_err(|e| e.to_string())?;
+        let chunk = decoder.read_stereo((want_frames - read_frames).min(4096))
+            .map_err(|e| e.to_string())?;
         if chunk.is_empty() {
             break;
         }
@@ -390,6 +394,19 @@ mod memory_tests {
     use super::*;
 
     fn fixture() -> String { format!("{}/tests/fixtures/seek-tone.m4a", env!("CARGO_MANIFEST_DIR")) }
+
+    #[test]
+    fn public_decode_bounds_both_the_final_partial_chunk_and_allocation() {
+        for mono in [true, false] {
+            let region = decode_region_impl(&fixture(), 0.0, 0.01, mono).unwrap();
+            let frames = (region.sample_rate as f64 * 0.01) as usize;
+            assert_eq!(region.samples.len(), frames * if mono { 1 } else { 2 });
+            let error = decode_region_impl(&fixture(), 0.0, 86400.0, mono).unwrap_err();
+            assert!(error.contains("memory budget"));
+        }
+        assert!(decode_region_impl(&fixture(), f64::INFINITY, 1.0, true).is_err());
+        assert!(decode_region_impl(&fixture(), 0.0, -1.0, true).is_err());
+    }
 
     #[test]
     fn mono_region_matches_stereo_downmix_without_changing_public_rate() {

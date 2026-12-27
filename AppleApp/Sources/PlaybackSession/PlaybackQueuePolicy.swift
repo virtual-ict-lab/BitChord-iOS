@@ -173,8 +173,10 @@ struct AutoplayRefreshState {
     }
 
     func accepts(_ request: Request, current: Context) -> Bool {
-        latest == request && request.context == current
+        isLatest(request) && request.context == current
     }
+
+    func isLatest(_ request: Request) -> Bool { latest == request }
 
     /// A reply that landed while the context moved — usually the first song of a
     /// session, whose load is still settling when the recommendations arrive —
@@ -185,7 +187,7 @@ struct AutoplayRefreshState {
     private var retries = 0
 
     mutating func shouldRetry(_ request: Request) -> Bool {
-        guard latest == request, retries < Self.maxRetries else { return false }
+        guard isLatest(request), retries < Self.maxRetries else { return false }
         retries += 1
         return true
     }

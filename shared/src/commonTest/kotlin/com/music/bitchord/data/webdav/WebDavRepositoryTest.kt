@@ -38,6 +38,12 @@ class WebDavRepositoryTest {
     // ---- Whose name wins ----------------------------------------------------
 
     @Test
+    fun displayTitleWithoutExtensionKeepsPunctuation() {
+        val song = song("track-1.flac", displayName = "Artist - Suite No. 5")
+        assertEquals("Suite No. 5", song.title)
+    }
+
+    @Test
     fun `a server's own name for a file beats the one decoded out of its address`() {
         // The case this whole rule exists for: a Nextcloud share full of `track-1.flac`
         // whose display names are the real titles.
@@ -149,8 +155,9 @@ class WebDavRepositoryTest {
     @Test
     fun `two servers on one machine are two libraries`() {
         // Same host, same path, different port: a NAS with two WebDAV daemons on it.
-        // These are different shares and must not share covers — while the credential
-        // they share is a *host* question, which is a different rule on purpose.
+        // The protocol is part of the origin as well as the host and port.
+        assertTrue(WebDavConfig.dirKeyOf("http://nas.local/music/cover.jpg")
+            != WebDavConfig.dirKeyOf("https://nas.local/music/cover.jpg"))
         assertTrue(
             WebDavConfig.dirKeyOf("http://nas.local:5005/music/cover.jpg")
                 != WebDavConfig.dirKeyOf("http://nas.local:8096/music/cover.jpg"),

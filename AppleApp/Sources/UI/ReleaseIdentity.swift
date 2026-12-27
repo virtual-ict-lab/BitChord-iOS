@@ -43,8 +43,8 @@ struct SideStoreSource: Decodable {
     func release() -> AppReleaseUpdate? {
         guard apps.count == 1, apps[0].bundleIdentifier == "app.bitchord.BitChord",
               let item = apps[0].versions.first, item.bitChordBuild > 0, item.size > 0,
-              item.version.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil,
-              item.sha256.count == 64, item.sha256.allSatisfy(\.isHexDigit),
+              item.version.range(of: #"\A[0-9]+\.[0-9]+\.[0-9]+\z"#, options: .regularExpression) != nil,
+              item.sha256.utf8.count == 64, item.sha256.allSatisfy({ $0.isASCII && $0.isHexDigit }),
               let date = ISO8601DateFormatter().date(from: item.date) else { return nil }
         let identity = ReleaseIdentity(version: item.version, build: item.bitChordBuild)
         let tag = "v\(identity.key)"
@@ -107,7 +107,9 @@ struct ReleaseAsset: Decodable {
             return URL(string: browser_download_url)
         }
         guard let url = URL(string: browser_download_url), url.scheme == "https",
-              url.host == "github.com", url.user == nil, url.password == nil,
+              url.host == "github.com", url.user == nil, url.password == nil, url.port == nil,
+              url.query == nil, url.fragment == nil, url.lastPathComponent == name,
+              url.pathComponents.count == 7,
               url.path.hasPrefix("/bagumamartin/BitChord/releases/download/"), !url.path.contains("..") else { return nil }
         return url
     }
@@ -140,7 +142,7 @@ struct ReleaseManifest: Codable {
         guard schema == 1, build > 0,
               artifacts.filter({ $0.platform == platform }).count == 1,
               let artifact = artifacts.first(where: { $0.platform == platform }),
-              artifact.sha256.count == 64, artifact.sha256.allSatisfy(\.isHexDigit),
+              artifact.sha256.utf8.count == 64, artifact.sha256.allSatisfy({ $0.isASCII && $0.isHexDigit }),
               assets.filter({ $0.name == artifact.name && $0.url != nil && $0.size > 0 }).count == 1 else { return nil }
         let suffix = platform == "ios" ? ".ipa" : ".dmg"
         return artifact.name.lowercased().hasSuffix(suffix) ? artifact : nil

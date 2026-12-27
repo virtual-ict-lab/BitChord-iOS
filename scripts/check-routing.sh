@@ -7,4 +7,6 @@ xcrun swiftc -parse-as-library -O -module-cache-path "$work/modules" -o "$work/v
  "$repo/AppleApp/Sources/PlaybackSession/MacAudioRoutes.swift" \
  "$repo/AppleApp/Sources/PlaybackSession/HeadphoneRouting.swift" \
  "$repo/AppleApp/Sources/PlaybackSession/PlaybackDebugLog.swift" "$repo/scripts/http-verify/routing.swift"
+source "$repo/scripts/verification-home.sh"
+prepare_verification_home "$work"
 "$work/verify"

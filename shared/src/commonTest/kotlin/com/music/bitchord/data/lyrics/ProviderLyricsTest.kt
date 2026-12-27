@@ -4,6 +4,9 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.test.runTest
 
 /**
  * Sniffing the smaller providers' wire formats.
@@ -15,6 +18,98 @@ import kotlin.test.assertTrue
  * that says "lyrics not found" in time with the music is worse than an empty one.
  */
 class ProviderLyricsTest {
+
+    @Test
+    fun `unrelated document hosts fall back to the recording identifier`() {
+        val path = "https://lrc.red/s/AA1230000001.ttml"
+        val local = BiniLyrics.Hit(lyricsUrl = path)
+        assertEquals(path, BiniLyrics.documentUrl(local))
+        val other = local.copy(lyricsUrl = "https://fixture.invalid/doc.ttml")
+        assertNull(BiniLyrics.documentUrl(other))
+        assertEquals(path, BiniLyrics.documentUrl(other.copy(isrc = "AA1230000001")))
+        assertNull(BiniLyrics.documentUrl(local.copy(lyricsUrl = "http://lrc.red/s/a.ttml")))
+    }
+
+    @Test
+    fun `timing survives a competing plain field and empty timing falls back`() {
+        val timed = ProviderLyrics.parse("""{"plainLyrics":"x","syncedLyrics":"[00:01.25]x"}""")
+        assertEquals(1_250L, timed?.single()?.timeMs)
+        assertEquals("x", ProviderLyrics.unwrap("""{"syncedLyrics":" ","plainLyrics":"x"}"""))
+    }
+
+    @Test
+    fun `a text retry cannot requery video only providers`() {
+        val enabled = setOf(LyricsSource.SIMP_MUSIC, LyricsSource.YOUTUBE_MUSIC, LyricsSource.YOUTUBE_TRANSCRIPT)
+        assertTrue(LyricsRepository.textSearchSources(enabled).isEmpty())
+        assertEquals(setOf(LyricsSource.LRCLIB), LyricsRepository.textSearchSources(enabled + LyricsSource.LRCLIB))
+    }
+
+    @Test
+    fun `a cancelled provider does not become a track miss`() = runTest {
+        val provider = LyricsSource.SIMP_MUSIC
+        val events = mutableListOf<String>()
+        val result = LyricsRepository.lyrics(
+            videoId = "", // No video, no network call.
+            title = "x",
+            artist = "y",
+            durationMs = 0,
+            sources = setOf(provider),
+            order = listOf(provider, provider),
+            onSourceStarted = {
+                events.add("start")
+                currentCoroutineContext().cancel()
+            },
+            onSourceResult = { _, _ -> events.add("miss") },
+            onSourceCancelled = { events.add("cancel") },
+        )
+        assertNull(result)
+        assertEquals(listOf("start", "cancel"), events)
+    }
+
+    @Test
+    fun `TTML drops nonfinite negative and overflowing stamps`() {
+        for (stamp in listOf("NaN", "Infinity", "1e100ms", "-1s", "-8ms")) {
+            assertNull(TtmlLyrics.time(stamp))
+        }
+        assertEquals(1_250L, TtmlLyrics.time("1.25s"))
+        assertEquals(1_250L, TtmlLyrics.time("1250ms"))
+    }
+
+    @Test
+    fun `timeline leaves room for the playback offset`() {
+        val stamp = "[offset:${Long.MAX_VALUE}]\n[00:01.00]"
+        assertEquals(1_000L, LrcLib.parseLrc(stamp + "x").single().timeMs)
+        assertEquals(1_000L, EnhancedLrc.parse(stamp + "<00:01.00>x").single().timeMs)
+        val bad = LyricLineDto(Long.MAX_VALUE, "x")
+        val good = LyricLineDto(
+            timeMs = 0L, text = "x", sungUntilMs = Long.MAX_VALUE, background = bad,
+            words = listOf(LyricWordDto(100L, Long.MAX_VALUE, "x")),
+        )
+        val normalized = LyricsMatching.normalize(listOf(bad, good)).single()
+        assertEquals(100L, normalized.timeMs)
+        assertEquals(900L, normalized.endMs)
+        assertNull(normalized.background)
+        assertNull(normalized.sungUntilMs)
+    }
+
+    @Test
+    fun `LRC budgets cover expanded timestamps as well as the source text`() {
+        val markers = "[00:01.00][00:02.00]"
+        assertEquals(listOf(1_000L, 2_000L), LrcLib.parseLrc(markers + "x").map { it.timeMs })
+        val repeated = "[00:01.00]".repeat(400) + "<00:01.00>x".repeat(300)
+        assertTrue(LrcLib.parseLrc(repeated).isEmpty())
+        assertNull(ProviderLyrics.parse(repeated))
+    }
+
+    @Test
+    fun `each repeated line shifts its word times and keeps the offset`() {
+        val raw = "[offset:+125]\n[00:01.00][00:03.00]<00:01.20>A <00:01.50>B<00:01.90>"
+        for (lines in listOf(LrcLib.parseLrc(raw), EnhancedLrc.parse(raw), checkNotNull(ProviderLyrics.parse(raw)))) {
+            assertEquals(listOf(1125L, 3125L), lines.map { it.timeMs })
+            assertEquals(listOf(1325L, 3325L), lines.map { it.words.first().startMs })
+            assertEquals(listOf(2025L, 4025L), lines.map { it.endMs })
+        }
+    }
 
     // ---- Unwrapping --------------------------------------------------------
 

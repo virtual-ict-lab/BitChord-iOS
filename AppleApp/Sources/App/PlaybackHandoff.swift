@@ -91,35 +91,20 @@ final class PlaybackHandoff: NSObject, NSUserActivityDelegate {
 
     /// Carry on from a payload that arrived from another device.
     ///
-    /// The track plays as a one-song queue, because the receiving device has no
-    /// queue to put it in. The playhead moves once the engine has the track:
-    /// `seek` only moves a track the engine has loaded, so seeking immediately
-    /// would be dropped without a word. The wait is bounded, and it stops the
-    /// moment the listener replaces the track — a handoff that lands late must
-    /// not pull the player back to what the other device was playing.
+    /// Bind the starting position to this load. A delayed seek could otherwise
+    /// overwrite a later user seek, even on the same track.
     func continuePlayback(payload: PlaybackHandoffPayload, controller: PlaybackController) {
         let entry = QueueEntry.youtube(
             videoId: payload.videoId,
             title: payload.title,
             artist: payload.artist
         )
-        controller.play([entry], at: 0, context: "Handoff")
-        if !payload.isPlaying {
+        controller.play([entry], at: 0, context: "Handoff", startAt: payload.positionSeconds)
+        if !payload.isPlaying, !controller.partyPlaybackActive, controller.current?.id == entry.id,
+           controller.isPlaying || controller.state == .buffering {
             // A paused track must arrive paused. While the load is still in
             // flight this holds the pause until the first frame is ready.
             controller.togglePlayPause()
-        }
-        guard payload.positionMs > 0 else { return }
-        Task { @MainActor in
-            let deadline = Date().addingTimeInterval(15)
-            while Date() < deadline {
-                guard controller.current?.id == entry.id else { return }
-                if controller.duration > 1 {
-                    controller.seek(to: payload.positionSeconds)
-                    return
-                }
-                try? await Task.sleep(for: .milliseconds(250))
-            }
         }
     }
 
@@ -127,13 +112,12 @@ final class PlaybackHandoff: NSObject, NSUserActivityDelegate {
     /// track that could be continued on another device.
     private func payload(from controller: PlaybackController) -> PlaybackHandoffPayload? {
         guard let current = controller.current,
-              let videoId = current.videoId,
-              !videoId.isEmpty else { return nil }
+              let videoId = current.catalogueRatingID else { return nil }
         return PlaybackHandoffPayload(
             videoId: videoId,
             title: current.title,
             artist: current.artist,
-            positionMs: Int((controller.position * 1000).rounded()),
+            positionMs: PlaybackHandoffPayload.positionMilliseconds(controller.position),
             isPlaying: controller.isPlaying
         )
     }

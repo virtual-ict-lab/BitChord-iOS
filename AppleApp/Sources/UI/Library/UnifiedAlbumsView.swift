@@ -55,7 +55,7 @@ struct UnifiedAlbumsView: View {
                                         .font(.title3.weight(.bold))
                                         .padding(.horizontal, 24)
                                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 18)], spacing: 22) {
-                                        ForEach(local.albumGroups, id: \.name) { group in
+                                        ForEach(local.albumGroups, id: \.id) { group in
                                             LocalAlbumCell(group: group)
                                         }
                                     }

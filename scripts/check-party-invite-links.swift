@@ -4,6 +4,7 @@ import Foundation
 let base = "https://invite.example/party/"
 let page = PartyInvitePage(base)!
 for invalid in ["", "$(BITCHORD_PARTY_INVITE_PAGE_URL)", "http://invite.example", "https://u:p@invite.example",
+                "https://invite.example:0", "https://invite.example:65536",
                 "https://invite.example/?code=ABC123", "https://invite.example/#"] {
     precondition(PartyInvitePage(invalid) == nil, invalid)
 }
@@ -24,6 +25,8 @@ for invalid in [
     "https://user@invite.example/party/#code=ABC123", "https://invite.example:444/party/#code=ABC123",
     "https://invite.example/other/#code=ABC123", "https://invite.example/party/?code=ABC123",
     base + "#code=ABC123&code=DEF456", base + "#code=ABC123&server=&server=",
+    base + "#code=ABC123&C%6fde=DEF456", base + "#code=ABC123&server=https://jam.example&SERVER=https://other.example",
+    base + "#code=ABC123&server=https://jam.example:65536",
     base + "#code=ＡＢＣ１２３", base + "#code=ABC123&server=https://jam.example/A+B",
     base + "#code=ABC123&server=javascript:alert(1)", base + "#code=ABC123&server=https://u:p@jam.example",
     base + "#code=ABC123&server=https://jam.example/../b", base + "#code=ABC123&server=https://jam.example/%252e%252e/b",

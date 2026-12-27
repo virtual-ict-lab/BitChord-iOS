@@ -16,32 +16,42 @@ pub trait EngineCallback: Send + Sync {
     fn on_duration_changed(&self, seconds: f64);
 }
 
-pub(super) struct CallbackHolder(pub(super) Arc<Box<dyn EngineCallback>>);
-unsafe impl Send for CallbackHolder {}
-unsafe impl Sync for CallbackHolder {}
-
 /// Fan-out cell: the mixer holds this and forwards events to whatever
 /// callback is registered (registration may happen before or after start).
 #[derive(Default)]
 pub(super) struct SharedEvents {
-    pub(super) inner: Mutex<Option<CallbackHolder>>,
+    inner: Mutex<Option<Arc<dyn EngineCallback>>>,
     pub(super) source_errors: Mutex<Vec<crate::SourceErrorRec>>,
+}
+
+impl SharedEvents {
+    pub(super) fn register(&self, callback: Box<dyn EngineCallback>) {
+        // The foreign callback's destructor can itself call back into the engine.
+        let previous = self.inner.lock().unwrap().replace(Arc::from(callback));
+        drop(previous);
+    }
+
+    fn callback(&self) -> Option<Arc<dyn EngineCallback>> {
+        // Never invoke host code while holding the registration lock. A callback
+        // may register a replacement, and the current call must retain its target.
+        self.inner.lock().unwrap().clone()
+    }
 }
 
 impl EngineEvents for SharedEvents {
     fn state_changed(&self, state: PlaybackState) {
-        if let Some(holder) = self.inner.lock().unwrap().as_ref() {
-            holder.0.on_state_changed(state);
+        if let Some(callback) = self.callback() {
+            callback.on_state_changed(state);
         }
     }
     fn track_ended(&self, reason: TrackEndReason, source: String) {
-        if let Some(holder) = self.inner.lock().unwrap().as_ref() {
-            holder.0.on_track_ended(reason, source);
+        if let Some(callback) = self.callback() {
+            callback.on_track_ended(reason, source);
         }
     }
     fn error(&self, message: String) {
-        if let Some(holder) = self.inner.lock().unwrap().as_ref() {
-            holder.0.on_error(message);
+        if let Some(callback) = self.callback() {
+            callback.on_error(message);
         }
     }
     fn source_error(&self, source: String, message: String) {
@@ -52,8 +62,8 @@ impl EngineEvents for SharedEvents {
         errors.push(crate::SourceErrorRec { source, message });
     }
     fn handoff(&self, info: TrackInfo) {
-        if let Some(holder) = self.inner.lock().unwrap().as_ref() {
-            holder.0.on_handoff(TrackInfoRec {
+        if let Some(callback) = self.callback() {
+            callback.on_handoff(TrackInfoRec {
                 title: info.title,
                 artist: info.artist,
                 source: info.source,
@@ -67,8 +77,8 @@ impl EngineEvents for SharedEvents {
         }
     }
     fn duration_changed(&self, seconds: f64) {
-        if let Some(holder) = self.inner.lock().unwrap().as_ref() {
-            holder.0.on_duration_changed(seconds);
+        if let Some(callback) = self.callback() {
+            callback.on_duration_changed(seconds);
         }
     }
 }
@@ -76,6 +86,28 @@ impl EngineEvents for SharedEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_can_change_its_own_registration() {
+        struct Listener(std::sync::Weak<SharedEvents>);
+        impl EngineCallback for Listener {
+            fn on_state_changed(&self, _: PlaybackState) {
+                let events = self.0.upgrade().unwrap();
+                let mut slot = events.inner.try_lock().expect("callback held the registration lock");
+                slot.take();
+            }
+            fn on_track_ended(&self, _: TrackEndReason, _: String) {}
+            fn on_error(&self, _: String) {}
+            fn on_handoff(&self, _: TrackInfoRec) {}
+            fn on_duration_changed(&self, _: f64) {}
+        }
+
+        let events = Arc::new(SharedEvents::default());
+        events.register(Box::new(Listener(Arc::downgrade(&events))));
+        events.state_changed(PlaybackState::Playing);
+        assert!(events.callback().is_none());
+    }
+
     #[test]
     fn source_errors_are_bounded_and_keep_the_failing_voice_identity() {
         let events = SharedEvents::default();

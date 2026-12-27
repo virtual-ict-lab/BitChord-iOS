@@ -253,9 +253,8 @@ object SourceResolverBridge {
         scope.launch {
             val health = try {
                 withTimeoutOrNull(15_000) {
-                    val config = SourceRegistry.config(configId)
-                    if (config != null) SourceRegistry.probeCandidate(config)
-                    else com.music.bitchord.data.sources.SourceHealth.Rejected("Unknown source")
+                    SourceRegistry.instance(configId)?.health()
+                        ?: com.music.bitchord.data.sources.SourceHealth.Rejected("Unknown source")
                 } ?: com.music.bitchord.data.sources.SourceHealth.Unreachable("The source did not answer in time. Try again.")
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (_: Exception) {
@@ -290,17 +289,25 @@ object SourceResolverBridge {
                 callback.onResult(false, "Unknown kind \"$kind\"")
                 return@launch
             }
-            val health = SourceRegistry.probeCandidate(
-                SourceConfig(
-                    id = "candidate",
-                    kind = resolved,
-                    label = label,
-                    baseUrl = baseUrl,
-                    enabled = true,
-                    refreshEnabled = refreshEnabled,
-                    refreshUrl = refreshUrl,
-                ),
+            val config = SourceConfig(
+                id = "candidate", kind = resolved, label = label, baseUrl = baseUrl.trim(),
+                enabled = true, refreshEnabled = refreshEnabled, refreshUrl = refreshUrl.trim(),
             )
+            if (!config.isComplete || (refreshEnabled && !AddonRefresh.validAddress(config.refreshUrl))) {
+                callback.onResult(false, "Check the source address and renewal link.")
+                return@launch
+            }
+            val health = try {
+                withTimeoutOrNull(45_000) { SourceRegistry.probeCandidate(config) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            if (health == null) {
+                callback.onResult(false, "The source could not be checked. Try again.")
+                return@launch
+            }
             // Reported through the action channel because it is one question with
             // one answer, and the editor wants a verdict rather than a name/detail
             // pair it has to re-join.
@@ -330,13 +337,14 @@ object SourceResolverBridge {
             callback.onResult(false, "Sources could not be read. Unlock your device or Keychain and try again.")
             return
         }
-        saveWithRefresh(id, kind, label, baseUrl, enabled,
-            existing?.refreshEnabled ?: false, existing?.refreshUrl.orEmpty(), existing?.refreshUrlUnavailable ?: false, callback)
+        saveWithRefresh(id, kind, label, baseUrl, enabled, existing?.refreshEnabled ?: false,
+            existing?.refreshUrl.orEmpty(), existing?.refreshUrlUnavailable ?: false, existing?.baseUrl, callback)
     }
 
     fun saveWithRefresh(
         id: String, kind: String, label: String, baseUrl: String, enabled: Boolean,
-        refreshEnabled: Boolean, refreshUrl: String, preserveUnavailableRefreshUrl: Boolean = false, callback: ActionCallback,
+        refreshEnabled: Boolean, refreshUrl: String, preserveUnavailableRefreshUrl: Boolean = false,
+        expectedBaseUrl: String?, callback: ActionCallback,
     ) {
         scope.launch {
             try {
@@ -350,25 +358,31 @@ object SourceResolverBridge {
                     callback.onResult(false, "Unknown kind \"$kind\"")
                     return@launch
                 }
+                if (!validSourceAddress(resolved, baseUrl.trim())) {
+                    callback.onResult(false, if (resolved == SourceKind.ADDON)
+                        "Enter an HTTPS addon address without user information, query or fragment. HTTP is allowed only for local addresses."
+                        else "Enter an HTTPS module index address.")
+                    return@launch
+                }
                 val config = SourceConfig(
                     id = id,
                     kind = resolved,
                     label = label,
-                    baseUrl = baseUrl,
+                    baseUrl = baseUrl.trim(),
                     enabled = enabled,
                     refreshEnabled = refreshEnabled,
                     refreshUrl = refreshUrl,
                     refreshUrlUnavailable = preserveLink,
                 )
-                if (SourceRegistry.config(id) == null) {
+                if (expectedBaseUrl == null) {
                     SourceRegistry.add(config)
                 } else {
-                    SourceRegistry.update(config)
+                    SourceRegistry.update(config, expectedBaseUrl)
                 }
                 callback.onResult(true, null)
             } catch (e: Exception) {
                 DebugLog.e("saving a source failed", e)
-                callback.onResult(false, e.message ?: e.toString())
+                callback.onResult(false, "Could not save sources. Unlock your device or Keychain and try again.")
             }
         }
     }
@@ -390,9 +404,19 @@ object SourceResolverBridge {
      */
     fun addonCount(): Int = runCatching { SourceRegistry.active().count { it is AddonSource } }.getOrDefault(0)
 
+    /** Direct Apple search and saved saavn: rows share the registry's opt-in. */
+    fun jioSaavnEnabled(): Boolean =
+        runCatching { SourceRegistry.active().any { it is JioSaavnSource } }.getOrDefault(false)
+
     fun setEnabled(configId: String, enabled: Boolean, callback: ActionCallback) {
         sourceAction(callback) { SourceRegistry.setEnabled(configId, enabled) }
     }
+
+    fun approveModule(configId: String, expectedUrl: String, callback: ActionCallback) {
+        sourceAction(callback) { SourceRegistry.approveModule(configId, expectedUrl) }
+    }
+
+    fun sameAddonAddress(first: String, second: String): Boolean = SourceRegistry.sameAddonAddress(first, second)
 
     fun remove(configId: String, callback: ActionCallback) {
         sourceAction(callback) { SourceRegistry.remove(configId) }
@@ -451,7 +475,7 @@ object SourceResolverBridge {
                 throw e
             } catch (e: Exception) {
                 DebugLog.e("source resolution failed", e)
-                callback.onResult(null, e.message ?: e.toString())
+                callback.onResult(null, "Preferred sources could not provide playable audio.")
             }
         }
     }
@@ -509,10 +533,9 @@ object SourceResolverBridge {
                     kind = config.kind.name,
                     label = config.label,
                     displayName = config.displayName,
-                    // The real address comes from the secret tier; `SourceConfig`'s own
-                    // field is a fallback for a config stored before the split.
                     baseUrl = SourceRegistry.baseUrlOf(config),
-                    enabled = config.enabled,
+                    enabled = config.effectivelyEnabled,
+                    moduleOrigin = config.moduleOrigin,
                     isComplete = config.isComplete,
                     needsServer = config.kind.needsServer,
                     canServeLossless = config.kind.canServeLossless,
@@ -572,6 +595,7 @@ data class ConfigDocument(
     val refreshEnabled: Boolean = false,
     val refreshUrl: String = "",
     val refreshUrlUnavailable: Boolean = false,
+    val moduleOrigin: String? = null,
 )
 
 @Serializable

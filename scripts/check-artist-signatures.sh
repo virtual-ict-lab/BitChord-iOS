@@ -24,6 +24,7 @@ require AppleApp/tests/ArtistSignatureRepositoryTests.swift 'testParseSelectsMat
 binary="$(mktemp "${TMPDIR:-/tmp}/bitchord-artist-signature-tests.XXXXXX")"
 trap 'rm -f "$binary"' EXIT
 swiftc -parse-as-library \
+  "$repo/AppleApp/Sources/App/GuardedHTTP.swift" \
   "$repo/AppleApp/Sources/App/ArtistSignatureRepository.swift" \
   "$repo/AppleApp/tests/ArtistSignatureRepositoryTests.swift" \
   -o "$binary"

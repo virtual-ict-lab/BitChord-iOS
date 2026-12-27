@@ -235,10 +235,13 @@ final class PartySync {
         return intent
     }
 
-    private func rememberTransportIntent(_ playing: Bool, state: PartyState, connection: UUID, expectedSeq: Int64) {
+    private func rememberTransportIntent(_ playing: Bool, state: PartyState, connection: UUID, after revision: Int64) {
+        // The revision comes from a remote server. A malformed upper bound must
+        // not trap Swift when a control or a second pending toggle increments it.
+        guard revision < .max else { transportIntent = nil; return }
         transportIntent = TransportIntent(
             playing: playing, connection: connection, videoID: state.playback.track?.videoId,
-            queueIndex: state.playback.queueIndex, expectedSeq: expectedSeq,
+            queueIndex: state.playback.queueIndex, expectedSeq: revision + 1,
             deadlineMs: PartySocket.localNowMs() + 3_000
         )
     }
@@ -266,8 +269,7 @@ final class PartySync {
         }
         if sent {
             overridePendingEnd()
-            let expectedSeq = (current?.expectedSeq ?? state.playback.seq) + 1
-            rememberTransportIntent(playing, state: state, connection: connection, expectedSeq: expectedSeq)
+            rememberTransportIntent(playing, state: state, connection: connection, after: current?.expectedSeq ?? state.playback.seq)
         }
     }
 
@@ -290,7 +292,7 @@ final class PartySync {
         // arrives during reconnect. Keep the queue that the listeners assembled.
         guard coordinator.setTrack(track: first, positionMs: 0, queueIndex: 0) else { return false }
         queueStartSent = (connection, now + Self.stateConfirmationTimeoutMs)
-        rememberTransportIntent(true, state: state, connection: connection, expectedSeq: state.playback.seq + 1)
+        rememberTransportIntent(true, state: state, connection: connection, after: state.playback.seq)
         return true
     }
 

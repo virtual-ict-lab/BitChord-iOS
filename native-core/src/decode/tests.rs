@@ -263,6 +263,10 @@ fn positioned_wide_and_height_channels_keep_their_side() {
 #[test]
 fn source_kind_parse() {
     assert!(matches!(
+        SourceKind::parse("HtTpS://example.invalid/media"),
+        SourceKind::Url(_)
+    ));
+    assert!(matches!(
         SourceKind::parse("https://example.com/a.webm"),
         SourceKind::Url(_)
     ));
@@ -274,6 +278,42 @@ fn source_kind_parse() {
         SourceKind::parse("/tmp/a.flac"),
         SourceKind::Path(_)
     ));
+}
+
+#[test]
+fn local_open_errors_do_not_disclose_the_filename() {
+    let path = std::env::temp_dir()
+        .join(format!("bitchord-private-name-{}", std::process::id()))
+        .join("missing.flac");
+    let error = SymphoniaDecoder::open(
+        &SourceKind::Path(path.to_string_lossy().into_owned()),
+        &Default::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(!error.0.contains("bitchord-private-name"));
+    assert!(!error.0.contains("missing.flac"));
+}
+
+#[test]
+fn invalid_decoder_dimensions_and_seeks_fail_without_advancing() {
+    for rate in [0, 1, u32::MAX] {
+        assert!(checked_sample_rate(rate).is_err());
+    }
+    for rate in [8_000, 44_100, 48_000, 192_000, 768_000] {
+        assert_eq!(checked_sample_rate(rate).unwrap(), rate);
+    }
+    let source = SourceKind::parse(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/seek-tone.m4a"
+    ));
+    let mut decoder = SymphoniaDecoder::open(&source, &Default::default()).unwrap();
+    assert!(decoder.read_stereo(usize::MAX).is_err());
+    assert!(decoder.read_stereo(usize::MAX / 2).is_err());
+    assert!(decoder.seek_seconds(f64::NAN).is_err());
+    assert!(decoder.seek_seconds(f64::INFINITY).is_err());
+    assert_eq!(decoder.position_seconds(), 0.0);
+    assert_eq!(decoder.read_stereo(1).unwrap().len(), 2);
 }
 
 #[test]
@@ -376,6 +416,7 @@ fn stream_buffer_loaded_is_zero_when_cursor_is_behind_window() {
         start: 7_000_000,
         read_pos: 0,
         total_len: Some(7_737_024),
+        etag: None,
         fetch_dead: false,
         fetch_error: None,
     };
@@ -390,6 +431,7 @@ fn stream_buffer_cursor_stays_in_window() {
         start: 1000,
         read_pos: 1500,
         total_len: None,
+        etag: None,
         fetch_dead: false,
         fetch_error: None,
     };

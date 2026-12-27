@@ -19,9 +19,11 @@ import Foundation
 final class AppServices {
     static let shared = AppServices()
 
+    // Installs the Keychain bridge before the player or navigation model reads
+    // shared settings, including when an App Intent is the first entry point.
+    let auth = AuthController()
     let controller = PlaybackController()
     let appModel = AppModel()
-    let auth = AuthController()
 
     private init() {}
 

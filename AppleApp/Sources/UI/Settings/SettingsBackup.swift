@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreFoundation
 import BitChordShared
 import UniformTypeIdentifiers
 #if os(iOS)
@@ -12,7 +13,8 @@ struct SettingsBackupFile: FileDocument {
     var text: String
     init(text: String) { self.text = text }
     init(configuration: ReadConfiguration) throws {
-        guard let data = configuration.file.regularFileContents, let text = String(data: data, encoding: .utf8) else {
+        guard let data = configuration.file.regularFileContents, data.count <= BitChordBackup.maximumBytes,
+              let text = String(data: data, encoding: .utf8) else {
             throw CocoaError(.fileReadCorruptFile)
         }
         self.text = text
@@ -24,28 +26,50 @@ struct SettingsBackupFile: FileDocument {
 
 @MainActor
 enum BitChordBackup {
+    // The on-device history is normally 36 monthly buckets. Bound the bytes
+    // before Foundation expands the file into an in-memory JSON object graph.
+    nonisolated static let maximumBytes = 64 * 1024 * 1024
+    private static let maximumPreferencesBytes = 1024 * 1024
+
     static func suggestedName() -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         return "bitchord-backup-\(formatter.string(from: Date()))"
     }
 
-    static func exportText() -> String {
+    static func exportText() -> String? {
         let prefs = AppSettings.shared.exportPrefsJson()
-        let listening = ListeningStore.shared.exportJSON().flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-        return "{\"app\":\"bitchord\",\"version\":1,\"prefs\":\(prefs),\"listening\":\(listening)}"
+        guard prefs.utf8.count <= maximumPreferencesBytes,
+              let data = ListeningStore.shared.exportJSON(), data.count <= maximumBytes,
+              let listening = String(data: data, encoding: .utf8) else { return nil }
+        let text = "{\"app\":\"bitchord\",\"version\":1,\"prefs\":\(prefs),\"listening\":\(listening)}"
+        return text.utf8.count <= maximumBytes ? text : nil
+    }
+
+    static func importFile(_ url: URL) -> Bool {
+        guard let data = try? LibraryFile.read(url, maximumBytes: maximumBytes, cancellable: true) else { return false }
+        return importData(data)
     }
 
     static func importText(_ raw: String) -> Bool {
-        guard let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else { return false }
+        guard raw.utf8.count <= maximumBytes else { return false }
+        return importData(Data(raw.utf8))
+    }
+
+    private static func importData(_ data: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
         let wrapped = object["app"] != nil || object["prefs"] != nil || object["listening"] != nil
         if wrapped {
             if let app = object["app"], app as? String != "bitchord" { return false }
-            if let version = object["version"], version as? Int != 1 { return false }
+            if let version = object["version"] {
+                // JSON true also bridges to NSNumber(1).
+                guard let number = version as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                      number == 1 else { return false }
+            }
         }
         let preferences = wrapped ? object["prefs"] as? [String: Any] : object
         guard let preferences, preferences.values.allSatisfy({ $0 is String || $0 is NSNumber || $0 is NSNull }),
-              let encoded = try? JSONSerialization.data(withJSONObject: preferences),
+              let encoded = try? JSONSerialization.data(withJSONObject: preferences), encoded.count <= maximumPreferencesBytes,
               let text = String(data: encoded, encoding: .utf8) else { return false }
         var history: ListeningStore.Backup?
         if let value = object["listening"] {

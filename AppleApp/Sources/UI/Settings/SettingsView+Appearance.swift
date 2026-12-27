@@ -87,13 +87,17 @@ extension SettingsView {
                 if artistSignatures {
                     TextField("Wikimedia URL (optional)", text: Binding(
                         get: { artistSignaturesWikimediaUrl },
-                        set: { value in
-                            artistSignaturesWikimediaUrl = value
-                            AppSettings.shared.setArtistSignaturesWikimediaUrl(value: value)
-                        }
+                        set: { artistSignaturesWikimediaUrl = $0; artistEndpointEdited = true }
                     ))
-                    .textFieldStyle(.roundedBorder)
-                    .font(.footnote)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.footnote)
+                        .onSubmit { saveArtistEndpoint() }
+                        .onDisappear { saveArtistEndpoint() }
+                    if !AppSettings.shared.validArtistSignatureEndpoint(value: artistSignaturesWikimediaUrl) {
+                        Text("Enter a Wikimedia URL without credentials or a fragment.")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
                     Text("Leave blank to use Wikimedia Commons by default.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -149,6 +153,15 @@ extension SettingsView {
             Toggle("Show Player in Menu Bar", isOn: $menuBarPlayer)
         }
         #endif
+    }
+
+    // Validate a complete URL. A partial username typed before the @ can
+    // otherwise look like a valid host and be saved to ordinary preferences.
+    private func saveArtistEndpoint() {
+        guard artistEndpointEdited else { return }
+        let value = artistSignaturesWikimediaUrl
+        AppSettings.shared.setArtistSignaturesWikimediaUrl(value: value)
+        artistEndpointEdited = false
     }
 
     // MARK: - Performance

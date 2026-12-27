@@ -80,8 +80,8 @@ import Observation
             #else
             let payload = try JSONDecoder().decode(GitHubReleasePayload.self, from: data)
             guard !payload.draft, !payload.prerelease,
-                  let page = URL(string: payload.html_url), page.scheme == "https", page.host == "github.com",
-                  page.path.hasPrefix("/bagumamartin/BitChord/releases/tag/") else { return nil }
+                  payload.html_url == "https://github.com/bagumamartin/BitChord/releases/tag/\(payload.tag_name)",
+                  let page = URL(string: payload.html_url) else { return nil }
             let version = payload.tag_name.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "^[vV]", with: "", options: .regularExpression)
             guard ReleaseIdentity(version: version, build: nil).compared(to: currentIdentity) != nil else { return nil }
             let platform = "macos"
@@ -112,9 +112,13 @@ import Observation
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("BitChord Apple updater", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
-        return data
+        if url.host == "github.com", url.lastPathComponent == "release.json" {
+            // A validated public release asset can redirect to GitHub's CDN.
+            // Keep the byte limit and omit credentials on every hop.
+            return try await GuardedHTTP.shared.data(for: request, maxBytes: 127_999)
+        }
+        let limit = url == SideStoreSource.url ? 127_999 : 1_048_576
+        return try await GuardedHTTP.shared.document(for: request, maxBytes: limit).data
     }
 }
 

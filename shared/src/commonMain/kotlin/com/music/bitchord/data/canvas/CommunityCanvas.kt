@@ -27,16 +27,16 @@ object CommunityCanvas {
     suspend fun search(title: String, artist: String, album: String?): CanvasArtworkDto? {
         val index = manifest()
         val wantAlbum = album?.normalize()
+        val requested = title.communityTitleKey()
+        val requestedArtists = splitArtists(artist)
+        if (requested.isBlank() || requestedArtists.isEmpty()) return null
         val hit = index.firstOrNull { entry ->
             val song = entry.song.communityTitleKey()
-            val requested = title.communityTitleKey()
+            if (song != requested) return@firstOrNull false
             val creditedArtists = splitArtists(entry.artist)
-            val requestedArtists = splitArtists(artist)
-            val titleOk = song.isNotBlank() && song == requested
-            val artistOk = creditedArtists.isNotEmpty() && requestedArtists.isNotEmpty() &&
-                creditedArtists.any { it in requestedArtists }
+            val artistOk = creditedArtists.any { it in requestedArtists }
             val albumOk = entry.album.isBlank() || wantAlbum.isNullOrBlank() || entry.album.normalize() == wantAlbum
-            titleOk && artistOk && albumOk
+            artistOk && albumOk
         } ?: return null
         return CanvasArtworkDto(
             url = hit.url,
@@ -51,7 +51,7 @@ object CommunityCanvas {
         val index = manifest()
         val wantAlbum = album.normalize()
         val wantArtist = artist.normalize()
-        if (wantAlbum.isBlank()) return null
+        if (wantAlbum.isBlank() || wantArtist.isBlank()) return null
         val hit = index.firstOrNull { entry ->
             val listed = entry.album.normalize()
             val credited = entry.artist.normalize()
@@ -100,5 +100,5 @@ object CommunityCanvas {
     private fun JsonObject.str(key: String): String? =
         get(key)?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
 
-    private fun String.normalize(): String = lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+    private fun String.normalize(): String = normalizeForMatch()
 }

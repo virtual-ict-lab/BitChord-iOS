@@ -215,6 +215,30 @@ pub struct NerdSnapshot {
 }
 
 impl MixerState {
+    /// A normal handoff transfers queue ownership as soon as the fade starts.
+    /// A source upgrade is only a candidate until finish_transition accepts it.
+    pub(super) fn session_is_incoming(&self) -> bool {
+        self.incoming.is_some()
+            && self.transition.as_ref().is_some_and(|t| t.handed_off && !t.swap)
+    }
+
+    pub(super) fn session_voice(&self) -> Option<&Voice> {
+        if self.session_is_incoming() {
+            self.incoming.as_ref()
+        } else {
+            self.current.as_ref()
+        }
+    }
+
+    /// A reconfiguration seeks the published timeline. Settle an audible
+    /// transition first, leaving an as-yet silent queued successor intact.
+    pub(super) fn settle_for_reconfiguration(&mut self) {
+        if self.transition.as_ref().is_some_and(|t| t.handed_off || t.swap) {
+            self.bail();
+            self.retiring.clear();
+        }
+    }
+
     pub(super) fn diagnostic_settings(&self) -> serde_json::Value {
         serde_json::json!({"sound_mode":format!("{:?}",self.sound_mode),"clarity_preset":format!("{:?}",self.clarity_tuning.preset),"clarity_wet":self.clarity_tuning.wet,"clarity_trims_db":self.clarity_tuning.trims_db,"manual_eq":self.eq.diagnostic_settings(),"loudness_mode":format!("{:?}",self.loudness_mode),"playback_speed":self.playback_speed,"application_volume":self.volume,"bit_perfect":self.bit_perfect,"spatial_enabled":self.spatial_enabled,"head_yaw":self.head_yaw,"skip_silence":self.skip_silence,"crossfade_seconds":self.crossfade_window_s,"underruns":self.underrun_counter.as_ref().map(|c|c.load(Ordering::Relaxed))})
     }
@@ -268,6 +292,10 @@ impl MixerState {
         self.pending_next = None;
         self.retiring.clear();
         self.current = None;
+        self.playing = false;
+        self.warned_no_duration = false;
+        self.position_ms.store(0, Ordering::Relaxed);
+        self.duration_ms.store(0, Ordering::Relaxed);
         if self.bit_perfect {
             self.flush_ring.store(true, Ordering::Release);
         } else {
@@ -313,7 +341,7 @@ impl MixerState {
                         ..NerdSnapshot::default()
                     };
                 }
-                log::info!("promoted pending next: {}", info.title);
+                log::info!("promoted pending next");
                 self.current = Some(voice);
                 self.duration_ms
                     .store((duration * 1000.0) as u64, Ordering::Relaxed);
@@ -324,7 +352,7 @@ impl MixerState {
                 self.events.handoff(info);
             }
             Err(e) => {
-                log::warn!("promote pending failed for {}: {e}", request.title);
+                log::warn!("promote pending failed: {e}");
                 self.events
                     .error(format!("could not prepare next track: {e}"));
             }
@@ -441,8 +469,7 @@ impl MixerState {
         };
         let fade_frames = (seconds * self.device_rate as f64).max(1.0) as u64;
         log::info!(
-            "source swap: {} at {:.3}s, {:.0}ms crossfade",
-            info.source,
+            "source swap: at {:.3}s, {:.0}ms crossfade",
             anchor,
             seconds * 1000.0
         );
@@ -603,13 +630,7 @@ impl MixerState {
     /// output ring (not yet consumed by the device callback). After handoff
     /// this is the incoming track — the session has already moved on.
     pub(super) fn publish_audible_position(&mut self) {
-        let handed_off = self.transition.as_ref().is_some_and(|t| t.handed_off);
-        let swap = self.transition.as_ref().is_some_and(|t| t.swap);
-        let Some(voice) = (if handed_off {
-            self.incoming.as_ref().or(self.current.as_ref())
-        } else {
-            self.current.as_ref()
-        }) else {
+        let Some(voice) = self.session_voice() else {
             return;
         };
         let buffered_s =
@@ -623,7 +644,7 @@ impl MixerState {
         // off exactly as it does mid-track. Publishing the replacement's
         // decoder head instead would throw the playhead forward by the whole
         // ring depth.
-        let audible = if handed_off && !swap {
+        let audible = if self.session_is_incoming() {
             voice.emitted_position_seconds().max(0.0)
         } else {
             (voice.emitted_position_seconds()

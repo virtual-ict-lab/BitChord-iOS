@@ -1,22 +1,20 @@
 import Foundation
 import BitChordShared
-import os
-#if os(iOS)
-import UIKit
-#if DEBUG
-import AVFoundation
-#endif
-#else
-import AppKit
-#endif
 
 // Lyrics: fetching, providers, per-track choice and alignment.
 extension PlaybackController {
-    func fetchLyrics(for entry: QueueEntry) {
+    private func resetLyricsPresentation() {
         lyricsAlignmentTask?.cancel()
         lyricsAlignmentTask = nil
         lyricsAligning = false
         lyricsAlignedLocally = false
+        lyricsTranslator.reset()
+    }
+
+    func fetchLyrics(for entry: QueueEntry) {
+        resetLyricsPresentation()
+        // A generation belongs to the provider lookup. Selecting a result
+        // changes the presentation, but the rest of this lookup is still valid.
         lyricsRequestGeneration &+= 1
         let requestGeneration = lyricsRequestGeneration
         lyricsNeedsDurationRefresh = false
@@ -31,14 +29,10 @@ extension PlaybackController {
         // stale "there are none" from the previous one would say so about this
         // one before anyone had asked.
         attemptedLyrics = false
-        // A translation belongs to the lyric it was made from. Carrying it across
-        // a track change would show one song's words over another's music, which is
-        // worse than having no translation at all.
-        lyricsTranslator.reset()
         // A remote library's file is "local" in the sense that it needs no download,
         // but its `source` is an `https` address and cannot be opened for tags. Asking
         // again here is what keeps a remote row from trying to read a URL as a file.
-        let localPath = entry.isLocal && !entry.source.isEmpty && !entry.source.hasPrefix("http")
+        let localPath = entry.isLocal && entry.source.hasPrefix("/")
             ? entry.source
             : nil
         let allowNetwork = PlatformSettings.shared.getBoolean(key: "synced_lyrics", default: true)
@@ -53,8 +47,8 @@ extension PlaybackController {
         lyricsLoading = true
         // Compare provider timelines with the decoded audio that is playing.
         // Queue metadata can describe a longer video upload or another edition.
-        let knownDuration = duration > 0 ? duration : entry.durationSeconds
-        let durationMs = Swift.Int64(knownDuration * 1000)
+        let knownDuration = duration.isFinite && duration > 0 ? duration : entry.durationSeconds
+        let durationMs = max(0, Int64(exactly: (knownDuration * 1000).rounded(.towardZero)) ?? 0)
         lyricsNeedsDurationRefresh = durationMs <= 0
         LyricsBridge.shared.fetchWithSourceStates(
             title: entry.title,
@@ -63,19 +57,22 @@ extension PlaybackController {
             album: entry.albumName,
             videoId: entry.videoId,
             localPath: localPath,
-            callback: AttributedLyricsAdapter { [weak self] _, label, lines in
+            callback: AttributedLyricsAdapter { [weak self] source, label, lines in
                 Task { @MainActor in
+                    // A manual selection has already finished loading the
+                    // displayed lyric. Don't replace it or restart alignment.
                     guard let self,
                           self.current?.id == entry.id,
+                          self.lyricsLoading,
                           self.lyricsRequestGeneration == requestGeneration
                     else { return }
                     // The listener's choice outranks the race: when both the
                     // winner and the chosen source have lines, the chosen one
                     // is what this track sings.
                     let chosen = self.lyricsProviderChoice
-                    if let chosen, chosen != label,
+                    if let chosen, chosen != source,
                        let chosenLines = self.lyricsProviderResults[chosen], !chosenLines.isEmpty {
-                        self.applyLyrics(chosenLines, label: chosen, entry: entry, generation: requestGeneration)
+                        self.applyLyrics(chosenLines, label: self.providerLabel(for: chosen), entry: entry, generation: requestGeneration)
                         return
                     }
                     self.applyLyrics(lines, label: label, entry: entry, generation: requestGeneration)
@@ -117,6 +114,10 @@ extension PlaybackController {
         )
     }
 
+    private func providerLabel(for source: String) -> String {
+        LyricsSourceOption.all.first { $0.name == source }?.label ?? source
+    }
+
     /// Applies a FOUND source the listener tapped, instantly, from the lines
     /// the race already brought back — upstream's `showLyricsResult` — and
     /// remembers the choice for this track across devices.
@@ -125,8 +126,8 @@ extension PlaybackController {
               let entry = current else { return }
         lyricsProviderChoice = source
         Self.storeProviderChoice(source, for: entry.id)
-        lyricsRequestGeneration &+= 1
-        applyLyrics(lines, label: source, entry: entry, generation: lyricsRequestGeneration)
+        resetLyricsPresentation()
+        applyLyrics(lines, label: providerLabel(for: source), entry: entry, generation: lyricsRequestGeneration)
     }
 
     // MARK: Per-track provider choice (O1)
@@ -157,7 +158,7 @@ extension PlaybackController {
         else { return }
 
         let trackDuration = duration > 0 ? duration : entry.durationSeconds
-        guard trackDuration > 0 else { return }
+        guard trackDuration.isFinite, trackDuration > 0 else { return }
         let engine = self.engine
         let headers = loadedSourceHeaders
         let decode: LyricsAudioAligner.Decode = { start, length in
@@ -182,14 +183,14 @@ extension PlaybackController {
                 durationSeconds: trackDuration,
                 decode: decode,
                 onUpdate: { [weak self] updated in
-                    guard let self,
+                    guard !Task.isCancelled, let self,
                           self.current?.id == entry.id,
                           self.lyricsRequestGeneration == requestGeneration
                     else { return }
                     self.lyrics = updated
                 }
             )
-            guard let self,
+            guard !Task.isCancelled, let self,
                   self.current?.id == entry.id,
                   self.lyricsRequestGeneration == requestGeneration
             else { return }
@@ -199,9 +200,8 @@ extension PlaybackController {
             // badly-synced line knows whom to tell.
             self.lyricsAlignedLocally = aligned
             self.lyricsAlignmentTask = nil
-            NSLog("[BitChord] local lyric alignment %@ for %@",
-                  aligned ? "added word timings" : "found no confident word matches",
-                  entry.title)
+            NSLog("[BitChord] local lyric alignment %@",
+                  aligned ? "added word timings" : "found no confident word matches")
         }
     }
 }

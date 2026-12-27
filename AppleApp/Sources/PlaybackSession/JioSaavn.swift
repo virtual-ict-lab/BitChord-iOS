@@ -8,6 +8,38 @@ enum JioSaavn {
     private static let base = "https://www.jiosaavn.com/api.php"
     private static let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 
+    static var isEnabled: Bool { SourceResolverBridge.shared.jioSaavnEnabled() }
+
+    /// Re-check saved search results and direct download/playback requests at the
+    /// network boundary. A response that arrives after opt-out cannot supply a stream.
+    private static func document(for request: URLRequest) async -> Data? {
+        guard !Task.isCancelled, isEnabled else { return nil }
+        let data = try? await GuardedHTTP.shared.document(for: request, maxBytes: 2 * 1024 * 1024).data
+        guard !Task.isCancelled, isEnabled else { return nil }
+        return data
+    }
+
+    /// Match the shared HTTPS-only source policy without rewriting a signed URL.
+    private static func mediaURL(_ raw: String) -> String? {
+        guard raw.prefix(8).lowercased() == "https://",
+              !raw.contains("\\"),
+              raw.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else { return nil }
+        let authority = raw.dropFirst(8).prefix { !"/?#".contains($0) }
+        guard !authority.isEmpty, !authority.hasPrefix("[]"),
+              !authority.contains("@"), !authority.contains("%"),
+              let parts = URLComponents(string: raw), parts.host?.isEmpty == false,
+              parts.user == nil, parts.password == nil, parts.url != nil else { return nil }
+        if authority.contains(":"), !authority.hasSuffix("]") {
+            guard let port = parts.port, (1...65535).contains(port) else { return nil }
+        }
+        return raw
+    }
+
+    private static func artworkURL(_ raw: String) -> String? {
+        let secure = raw.hasPrefix("http://") ? "https://" + raw.dropFirst(7) : raw
+        return mediaURL(secure.replacingOccurrences(of: "150x150", with: "500x500"))
+    }
+
     static func search(_ query: String) async -> [SearchHitDTO] {
         var comps = URLComponents(string: base)!
         comps.queryItems = [
@@ -24,7 +56,7 @@ enum JioSaavn {
         var req = URLRequest(url: url)
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
+        guard let data = await document(for: req),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = obj["results"] as? [[String: Any]] else { return [] }
         return results.compactMap { raw in
@@ -32,14 +64,7 @@ enum JioSaavn {
             let info = raw["more_info"] as? [String: Any]
             let artistNames = ((info?["artistMap"] as? [String: Any])?["primary_artists"] as? [[String: Any]]) ?? []
             let artists = artistNames.compactMap { $0["name"] as? String }.joined(separator: ", ")
-            let image: String?
-            if let rawImage = raw["image"] as? String {
-                image = rawImage
-                    .replacingOccurrences(of: "150x150", with: "500x500")
-                    .replacingOccurrences(of: "http://", with: "https://")
-            } else {
-                image = nil
-            }
+            let image = (raw["image"] as? String).flatMap(artworkURL)
             let seconds = Int(info?["duration"] as? String ?? "") ?? 0
             let dur = seconds > 0 ? String(format: "%d:%02d", seconds / 60, seconds % 60) : nil
             return SearchHitDTO(
@@ -74,7 +99,7 @@ enum JioSaavn {
         guard let url = comps.url else { return nil }
         var req = URLRequest(url: url)
         req.setValue(ua, forHTTPHeaderField: "User-Agent")
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
+        guard let data = await document(for: req),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         let song: [String: Any]?
         if let songs = root["songs"] as? [[String: Any]] {
@@ -89,9 +114,9 @@ enum JioSaavn {
         let has320 = (info["320kbps"] as? String)?.lowercased() == "true"
         if has320, let range = decrypted.range(of: #"_(48|96|160|320)\.(mp4|aac|mp3)$"#, options: .regularExpression) {
             let ext = decrypted[range].split(separator: ".").last.map(String.init) ?? "mp4"
-            return (decrypted.replacingCharacters(in: range, with: "_320.\(ext)"), 320)
+            return mediaURL(decrypted.replacingCharacters(in: range, with: "_320.\(ext)")).map { ($0, 320) }
         }
-        return (decrypted, 160)
+        return mediaURL(decrypted).map { ($0, 160) }
     }
 
     /// Upstream `matchAndStream` for this catalogue: search, score, then open

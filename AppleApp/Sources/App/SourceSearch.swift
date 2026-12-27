@@ -40,7 +40,7 @@ final class SourceSearch: Sendable {
                 key: key,
                 title: title,
                 artist: artist,
-                durationSec: durationSec.map { KotlinInt(value: Int32($0)) },
+                durationSec: durationSec.flatMap { Int32(exactly: $0) }.map { KotlinInt(value: $0) },
                 callback: AddonStreamAdapter { json, message in
                     if let message { diagnostic(message) }
                     continuation.resume(returning: json.flatMap(SourceSubstitution.decode))

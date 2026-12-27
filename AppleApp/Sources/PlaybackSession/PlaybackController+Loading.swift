@@ -16,6 +16,7 @@ extension PlaybackController {
         guard queue.indices.contains(index) else { return }
         leaveLiveSearchEndWaitForLoad()
         startEngineIfNeeded()
+        let startAt = startAt.map(QueueEntry.playbackSeconds)
         let engineStartupTask = self.engineStartupTask
         let entry = queue[index]
         let failedOutgoing = rememberFailedOutgoingSource()
@@ -25,7 +26,7 @@ extension PlaybackController {
         let sourceMode = failedSources.sourceReadMode(entry.id, isLocal: entry.isLocal,
                                                       connected: NetworkQuality.shared.connected, recovering: recoveringCurrent)
         let repeatedSource = reuseCurrentSource && (sourceMode.allowsGrowing || sourceMode == .recovery) && current?.id == entry.id ? repeatableCurrentSource() : nil
-        if current?.id == entry.id, playingIndex == index {
+        if matchesCurrentOccurrence(entry, order: entry.contextOrder), playingIndex == index {
             if failedOutgoing == nil, engineLoadedId == entry.id, state == .buffering || state == .playing { return }
             // Another tap while this replacement is resolving should share it.
             if state == .buffering, loadingGeneration == playGeneration, startAt == nil, !recoveringCurrent { return }
@@ -39,17 +40,17 @@ extension PlaybackController {
         pendingPlaybackLatency = PlaybackLatencySample(
             entryID: entry.id, startedAt: latencyStartedAt, initialPosition: startAt ?? 0
         )
-        PlaybackLatencySignposts.record("tap", entryID: entry.id, elapsed: 0)
+        PlaybackLatencySignposts.record("tap", elapsed: 0)
         let latencyRecorder: PlaybackLatencyRecorder = { [weak self] resolvedAt, cacheState, client in
             await MainActor.run { [weak self] in
                 guard let self, var sample = self.pendingPlaybackLatency,
-                      sample.entryID == entry.id else { return }
+                      sample.entryID == entry.id, sample.startedAt == latencyStartedAt else { return }
                 sample.resolvedAt = resolvedAt
                 sample.cacheState = cacheState
                 sample.client = client
                 self.pendingPlaybackLatency = sample
                 PlaybackLatencySignposts.record(
-                    "resolved", entryID: entry.id, elapsed: resolvedAt - sample.startedAt
+                    "resolved", elapsed: resolvedAt - sample.startedAt
                 )
             }
         }
@@ -64,8 +65,11 @@ extension PlaybackController {
         streamRecovery.select(entry.id, resetAttempts: !freshResolution)
         nextPreparationTask?.cancel()
         nextPreparationTask = nil
+        let wasAudible = pendingFirstListenGeneration != playGeneration
+            && (state == .playing || (state == .paused && engineLoadedId != nil))
         playGeneration += 1
         let generation = playGeneration
+        wasInterrupted = false
         partyLoadMembership = PartyCoordinator.shared.membership
         ProgressivePlaybackCancellation.cancelSuperseded(
             source: loadedSourcePath, currentID: current?.id, selectedID: entry.id
@@ -84,6 +88,8 @@ extension PlaybackController {
         try? engine.pause()
         let stoppingEngine = engine
         loadSubmissionGate.advance(to: generation) { try? stoppingEngine.stop() }
+        qualityUpgradeTask?.cancel()
+        qualityUpgradeTask = nil
         upgradeFor = nil
         racingLossless = false
         smartMixInProgress = false
@@ -94,7 +100,6 @@ extension PlaybackController {
         analysisConfidence = nil
         analysisSources = nil
         automixCueSeconds = nil
-        let wasAudible = state == .playing || (state == .paused && engineLoadedId != nil)
         playingIndex = index
         current = entry
         historyVideoID = youtubeVideoID(for: entry)
@@ -194,7 +199,7 @@ extension PlaybackController {
                 )
                 let start = await MainActor.run { [weak self] () -> Double? in
                     guard let self, self.playGeneration == generation else { return nil }
-                    return self.partyLoadTarget?(entry)?.position ?? resume
+                    return QueueEntry.playbackSeconds(self.partyLoadTarget?(entry)?.position ?? resume)
                 }
                 guard let start else { return }
                 let loadRequest = LoadRequest(
@@ -230,7 +235,7 @@ extension PlaybackController {
                             sessionChannels: sessionFormat?.channels
                         )
                     } catch {
-                        NSLog("[BitChord] track output preparation failed; continuing with current output: \(error)")
+                        NSLog("[BitChord] track output preparation failed; continuing with current output")
                     }
                     guard loadSubmissionGate.isCurrent(generation) else { return nil as TrackInfoRec? }
                     return try engine.loadTrackPaused(request: loadRequest)
@@ -244,15 +249,16 @@ extension PlaybackController {
                             position = self.clampedLoadPosition(desired, duration: info.durationSeconds)
                             engine.seek(seconds: position)
                         }
-                        self.prepareNowPlayingForPlayback(entry: entry, duration: info.durationSeconds, position: position)
                         let hold = target.map { !$0.isPlaying } ?? self.holdAfterLoad
-                        if !hold { try engine.play() }
+                        if !hold {
+                            self.prepareNowPlayingForPlayback(entry: entry, duration: info.durationSeconds, position: position)
+                            try engine.play()
+                        }
                         self.currentLoudnessDb = resolved.loudnessDb
                         self.loadDidSucceed(
                             entry: entry, info: info,
-                            startAt: position, headers: resolved.headers
+                            startAt: position, headers: resolved.headers, held: hold
                         )
-                        if hold { self.settleHeldLoad() }
                     } catch {
                         self.loadDidFail(entry: entry, error: error, automatic: automatic, retryPosition: retryPosition)
                     }
@@ -273,7 +279,8 @@ extension PlaybackController {
     }
 
     private func clampedLoadPosition(_ position: Double, duration: Double) -> Double {
-        duration.isFinite && duration > 0 ? min(position, duration) : position
+        let seconds = QueueEntry.playbackSeconds(position)
+        return duration.isFinite && duration > 0 ? min(seconds, duration) : seconds
     }
 
     private func loadDolby(_ source: ResolvedSource, entry: QueueEntry, start: Double, generation: UInt64) async throws {
@@ -284,7 +291,7 @@ extension PlaybackController {
         dolbyRenderer = renderer
         applySpatialPreference()
         do {
-            let initialPosition = partyLoadTarget?(entry)?.position ?? start
+            let initialPosition = QueueEntry.playbackSeconds(partyLoadTarget?(entry)?.position ?? start)
             let info = try await renderer.prepare(source: source.source, title: entry.title, artist: entry.artist,
                 codec: source.codec, headers: source.headers, startAt: initialPosition, claimedKbps: PlayingSourceQuality.advertisedBitrate(source.kbps))
             guard playGeneration == generation, dolbyRenderer === renderer else { renderer.stop(); return }
@@ -316,10 +323,11 @@ extension PlaybackController {
             }
             let target = partyLoadTarget?(entry)
             let hold = target.map { !$0.isPlaying } ?? holdAfterLoad
-            prepareNowPlayingForPlayback(entry: entry, duration: info.durationSeconds, position: position)
-            if !hold { renderer.play() }
-            loadDidSucceed(entry: entry, info: info, startAt: position, headers: [:])
-            if hold { settleHeldLoad() }
+            if !hold {
+                prepareNowPlayingForPlayback(entry: entry, duration: info.durationSeconds, position: position)
+                renderer.play()
+            }
+            loadDidSucceed(entry: entry, info: info, startAt: position, headers: [:], held: hold)
         } catch {
             renderer.stop()
             if dolbyRenderer === renderer { dolbyRenderer = nil }

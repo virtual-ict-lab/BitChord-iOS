@@ -42,6 +42,8 @@ struct AccountProfileSheet: View {
                     }
                 }
 
+                AccountSessionRecovery()
+
                 // MARK: - Channels / Profiles Switcher
                 if auth.signedIn {
                     ForEach(accounts) { account in
@@ -145,7 +147,7 @@ struct AccountProfileSheet: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Signing out removes the shared session from iCloud Keychain. Devices that already adopted it may remain signed in.")
+                Text("Signing out requests removal of the shared session from iCloud Keychain. Devices that already adopted it may remain signed in.")
             }
         }
         #if os(iOS)
@@ -293,6 +295,38 @@ struct AccountProfileSheet: View {
     }
 }
 
+/// Also shown in Settings, even when another local account is already active.
+struct AccountSessionRecovery: View {
+    @Environment(AuthController.self) private var auth
+    @Environment(\.locale) private var locale
+
+    var body: some View {
+        if auth.sessionUnavailableReason != nil || auth.restorePending {
+            Section {
+                if let reason = auth.sessionUnavailableReason {
+                    Label {
+                        Text(verbatim: locale.appCatalogString(reason))
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    }
+                }
+                if auth.restorePending {
+                    Button("Retry Restoring Session", action: auth.retryPendingRestore)
+                }
+            }
+        }
+        if auth.sharedSessionRemovalPending {
+            Section {
+                Text("The account was removed from this device, but the shared session may still be in iCloud Keychain.")
+                    .font(.callout)
+                Button("Retry Removing Shared Session", role: .destructive, action: auth.retrySharedSessionRemoval)
+            }
+        }
+    }
+}
+
 /// The upstream account affordance at the right end of the top bar.
 ///
 /// Designed as a pure 34pt glass circle (matching upstream `AVATAR_SIZE = 34.dp`)
@@ -351,6 +385,9 @@ struct TopBarAccountButton: View {
 
                 Button(role: .destructive) {
                     auth.signOut()
+                    if auth.sharedSessionRemovalPending || auth.sessionUnavailableReason != nil {
+                        showingProfiles = true
+                    }
                 } label: {
                     Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
                 }

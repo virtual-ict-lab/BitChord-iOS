@@ -22,9 +22,23 @@ enum EqualizerTuning {
     /// can read the tuning without hopping to the main actor.
     nonisolated static func loadBands() -> [Double] {
         let raw = PlatformSettings.shared.getString(key: "equalizer_bands", default: "0,0,0,0,0,0,0")
-        let parts = raw.split(separator: ",").compactMap { Double($0) }
-        if parts.count == 7 { return parts }
-        return Array(repeating: 0, count: 7)
+        let parts = raw.split(separator: ",", maxSplits: 7, omittingEmptySubsequences: false)
+        guard parts.count == 7 else { return Array(repeating: 0, count: 7) }
+        // Preserve the band positions if a stored value is missing or invalid.
+        return parts.map { boundedGain(Double($0) ?? 0) }
+    }
+
+    private nonisolated static func boundedGain(_ value: Double) -> Double {
+        value.isFinite ? min(max(value, -manualRangeDb), manualRangeDb) : 0
+    }
+
+    nonisolated static func loadBalance() -> Float {
+        let value = PlatformSettings.shared.getFloat(key: "equalizer_balance", default: 0)
+        return value.isFinite ? min(max(value, -1), 1) : 0
+    }
+
+    static func loadTone(_ key: String) -> Int {
+        min(max(Int(PlatformSettings.shared.getInt(key: key, default: 0)), -toneSteps), toneSteps)
     }
 
     static func manualCurve(_ bands: [Double]) -> (gains: [Double], qs: [Double]) {
@@ -32,7 +46,7 @@ enum EqualizerTuning {
         var qs = Array(repeating: 0.707, count: slots)
         for band in 0..<7 {
             let value = bands.indices.contains(band) ? bands[band] : 0
-            gains[band] = min(max(value, -manualRangeDb), manualRangeDb)
+            gains[band] = boundedGain(value)
             qs[band] = manualQ
         }
         return (gains, qs)
@@ -72,10 +86,10 @@ struct EqualizerView: View {
     @State private var enabled = PlatformSettings.shared.getBoolean(key: "equalizer_enabled", default: false)
     @State private var mode = Mode(rawValue: PlatformSettings.shared.getString(key: "equalizer_mode", default: "Dynamic")) ?? .dynamic
     @State private var bands: [Double] = EqualizerTuning.loadBands()
-    @State private var toneX = Int(PlatformSettings.shared.getInt(key: "equalizer_tone_x", default: 0))
-    @State private var toneY = Int(PlatformSettings.shared.getInt(key: "equalizer_tone_y", default: 0))
+    @State private var toneX = EqualizerTuning.loadTone("equalizer_tone_x")
+    @State private var toneY = EqualizerTuning.loadTone("equalizer_tone_y")
     @State private var focused = PlatformSettings.shared.getBoolean(key: "equalizer_focused", default: false)
-    @State private var balance = Double(PlatformSettings.shared.getFloat(key: "equalizer_balance", default: 0))
+    @State private var balance = Double(EqualizerTuning.loadBalance())
     @State private var presetName = PlatformSettings.shared.getString(key: "equalizer_preset", default: "Flat")
     private static let labels = ["60", "150", "400", "1k", "2.5k", "6k", "14k"]
 
@@ -234,8 +248,8 @@ struct EqualizerView: View {
     }
 
     static func formatGain(_ value: Double) -> String {
-        if abs(value) < 0.05 { return "0" }
-        if value == value.rounded() { return value > 0 ? "+\(Int(value))" : "\(Int(value))" }
+        guard value.isFinite, abs(value) >= 0.05 else { return "0" }
+        if let whole = Int(exactly: value) { return value > 0 ? "+\(whole)" : "\(whole)" }
         return String(format: value > 0 ? "+%.1f" : "%.1f", value)
     }
 }

@@ -360,6 +360,10 @@ func run() {
     check("the round trip keeps the artist", round.artist == "A")
     check("the round trip keeps autoplay", round.fromAutoplay)
     check("a track back from a party is playable here", round.source == "yt:v1")
+    check("web artwork survives the round trip", round.thumbnailUrl == sample.thumbnailUrl)
+    for invalid in ["file:///local.png", "/local.png", "data:image/png;base64,AA", "https://user@jam.example/a"] {
+        check("party artwork must be a web URL without credentials", PartyArtwork.url(invalid) == nil)
+    }
 
     // ---- Errors, and what is allowed to reach a screen. -------------------
 
@@ -388,8 +392,8 @@ func run() {
 
     // ---- Layout: every state, every sheet. -------------------------------
 
-    // Sign-in state is forced after init: this process reads the real Keychain,
-    // and what the screens under test read is the flags.
+    // Both controllers restore from the harness's empty in-memory store.
+    // Set the flags the views read to exercise both layouts.
     let signedOut = AuthController()
     signedOut.signedIn = false
     let signedIn = AuthController()
@@ -573,10 +577,13 @@ func run() {
         isFull: false,
         members: [PartyPreviewMember(displayName: "Sam", avatarUrl: nil, isHost: true)]
     )
-    sheet(JoinConfirmSheet(preview: fullPreview, server: nil), "confirm sheet for a full party")
-    sheet(JoinConfirmSheet(preview: openPreview, server: nil), "confirm sheet for an open party")
+    let configured = "https://jam.example"
+    sheet(JoinConfirmSheet(target: PartyJoinPreview(preview: fullPreview, address: configured, explicitServer: false)),
+          "confirm sheet for a full party")
+    sheet(JoinConfirmSheet(target: PartyJoinPreview(preview: openPreview, address: configured, explicitServer: false)),
+          "confirm sheet for an open party")
     sheet(
-        JoinConfirmSheet(preview: openPreview, server: "http://192.168.0.252:8000"),
+        JoinConfirmSheet(target: PartyJoinPreview(preview: openPreview, address: "http://192.168.0.252:8000", explicitServer: true)),
         "confirm sheet for an invite naming a server"
     )
 

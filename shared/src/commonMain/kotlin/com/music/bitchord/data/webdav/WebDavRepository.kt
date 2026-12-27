@@ -57,18 +57,17 @@ object WebDavRepository {
         val connection = AppSettings.webDavConnection
         val url = connection.url
         if (!WebDavConfig.isConfigured(url)) return emptyList()
-        val listing = WebDavClient.listLibrary(
+        val listing = WebDavClient.listLibraryWhile(
             baseUrl = url,
             username = connection.username,
-            password = connection.password,
+            password = WebDavAuth.passwordFor(connection, url, connection.username, null),
+            isCurrent = { AppSettings.webDavConnection === connection },
         ).getOrElse { throw it }
         // One pass over the images, keyed by the folder they sit in, so a cover is
         // one lookup per track rather than a scan of every picture on the share.
-        val artByDir = listing.images.groupBy { WebDavConfig.dirKeyOf(it.url) }
-        return listing.audio.map { entry ->
-            val siblings = artByDir[WebDavConfig.dirKeyOf(entry.url)].orEmpty()
-            entry.toSong(RemoteArtwork.pick(siblings.map { it.url }))
-        }
+        val artByDir = listing.images.groupBy({ WebDavConfig.dirKeyOf(it.url) }, { it.url })
+            .mapValues { (_, siblings) -> RemoteArtwork.pick(siblings) }
+        return listing.audio.map { entry -> entry.toSong(artByDir[WebDavConfig.dirKeyOf(entry.url)]) }
     }
 
     /**
@@ -107,7 +106,8 @@ object WebDavRepository {
             fileName = WebDavConfig.fileNameOf(url),
             albumName = album,
         )
-        val stem = displayName.substringBeforeLast('.').takeIf { it.isNotBlank() }
+        val stem = (if (WebDavConfig.isAudioFile(displayName)) displayName.substringBeforeLast('.') else displayName)
+            .takeIf { it.isNotBlank() }
         val (artist, title) = if (stem == null) null to null else RemoteSong.splitArtistTitle(stem)
         return fromUrl.copy(
             title = title ?: fromUrl.title,

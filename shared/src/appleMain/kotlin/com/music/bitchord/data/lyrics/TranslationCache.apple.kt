@@ -4,6 +4,7 @@ package com.music.bitchord.data.lyrics
 
 import kotlinx.cinterop.ExperimentalForeignApi
 import platform.Foundation.NSCachesDirectory
+import platform.Foundation.NSDate
 import platform.Foundation.NSFileManager
 import platform.Foundation.NSFileModificationDate
 import platform.Foundation.NSString
@@ -81,10 +82,10 @@ private fun prune() {
     // writing an index of our own, and for a cache written almost entirely in
     // play order it is the right ordering anyway.
     val dated = names.filterIsInstance<String>()
-        .mapNotNull { name ->
+        .map { name ->
             val modified = manager.attributesOfItemAtPath("$root/$name", null)
-                ?.get(NSFileModificationDate) as? Double
-            name to (modified ?: 0.0)
+                ?.get(NSFileModificationDate) as? NSDate
+            name to (modified?.timeIntervalSinceReferenceDate ?: 0.0)
         }
         .sortedBy { it.second }
     dated.take(names.size - MAX_ENTRIES).forEach { (name, _) ->

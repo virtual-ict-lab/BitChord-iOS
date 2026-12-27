@@ -356,6 +356,9 @@ struct SearchView: View {
     /// Bumped per request to give the results list a new identity, which is what
     /// puts a new result set at the top instead of at the old one's offset.
     @State private var requestToken = 0
+    @State private var searchEpoch: Int?
+    @State private var searchGeneration: Int64?
+    @State private var committedScope: Scope?
     /// The term the results on screen are actually for.
     ///
     /// Not the same as `query`, and the difference is load-bearing: `query` is
@@ -386,6 +389,8 @@ struct SearchView: View {
     /// The device's scanned songs come straight from `LocalLibrary`.
     @State private var librarySongs: [YouTubeSong] = []
     @State private var libraryShelves: [FeedShelf] = []
+    @State private var libraryEpoch: Int?
+    @State private var libraryRequest = UUID()
     @State private var libraryLoading = false
     @State private var libraryError: String?
     @State private var local = LocalLibrary.shared
@@ -528,6 +533,9 @@ struct SearchView: View {
                           !initialQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                     await performSearch()
                 }
+                .onChange(of: auth.sessionEpoch, initial: true) { _, _ in
+                    synchronizeSearchAccount()
+                }
                 // Upstream's `searchFocusTrigger`: re-tapping the tab that is
                 // already selected focuses the field instead of doing nothing.
                 // Bound to the counter rather than a flag so a second tap while
@@ -585,6 +593,16 @@ struct SearchView: View {
         }
     }
 
+    /// A restored tab can still have a previous profile's query and next-page token.
+    private func synchronizeSearchAccount() {
+        let epoch = auth.sessionEpoch
+        defer { searchEpoch = epoch }
+        guard let searchEpoch, searchEpoch != epoch, searchSource == .youtube else { return }
+        cancelSuggestions()
+        resetToHistory()
+        query = ""
+    }
+
     /// Back to the idle screen: no results, no error, no skeletons, and the
     /// recent searches showing again. Not just clearing `hits` — an in-flight
     /// search has to be abandoned too, or it would write its results into a
@@ -602,6 +620,8 @@ struct SearchView: View {
         suggestions = []
         typeaheadHits = []
         searchContinuationToken = nil
+        searchGeneration = nil
+        committedScope = nil
         loadingMore = false
         // Nothing on screen is for any term now, which is what stops the
         // old results reappearing under a field that has been emptied.
@@ -795,6 +815,8 @@ struct SearchView: View {
         }
         .onChange(of: scenePhase) { _, _ in refreshAddonCount() }
         .onChange(of: searchSource) { _, _ in
+            cancelSuggestions()
+            resetToHistory()
             refreshAddonCount()
             guard !term.isEmpty else { return }
             Task { await performSearch() }
@@ -954,8 +976,10 @@ struct SearchView: View {
     private var libraryMatches: LibraryMatches {
         let words = term.split(whereSeparator: \.isWhitespace).map(String.init)
         guard !words.isEmpty else { return LibraryMatches() }
+        let currentAccount = auth.signedIn && libraryEpoch == auth.sessionEpoch
         func cards(_ shelf: String, type: String) -> [SearchHitDTO] {
-            (libraryShelf(titled: shelf, in: libraryShelves)?.items ?? [])
+            guard currentAccount else { return [] }
+            return (libraryShelf(titled: shelf, in: libraryShelves)?.items ?? [])
                 .filter { $0.browseId != nil && Self.libraryMatch(words, $0.title, $0.subtitle) }
                 .map {
                     SearchHitDTO(
@@ -967,7 +991,7 @@ struct SearchView: View {
                 }
         }
         return LibraryMatches(
-            songs: librarySongs.filter { Self.libraryMatch(words, $0.title, $0.artist, $0.albumName) },
+            songs: currentAccount ? librarySongs.filter { Self.libraryMatch(words, $0.title, $0.artist, $0.albumName) } : [],
             device: local.tracks.filter { Self.libraryMatch(words, $0.title, $0.artist, $0.album) },
             artists: cards("artists", type: "ARTIST"),
             albums: cards("albums", type: "ALBUM"),
@@ -980,20 +1004,33 @@ struct SearchView: View {
     /// opened there answers at once.
     private func loadLibrary() async {
         guard searchSource == .library else { return }
-        guard auth.signedIn else {
+        let epoch = auth.sessionEpoch
+        let request = UUID()
+        libraryRequest = request
+        libraryError = nil
+        if !auth.signedIn || libraryEpoch != epoch {
             librarySongs = []
             libraryShelves = []
+            libraryEpoch = epoch
+        }
+        guard auth.signedIn else {
             libraryLoading = false
             return
         }
         libraryLoading = librarySongs.isEmpty && libraryShelves.isEmpty
-        libraryError = nil
         async let songs = InnertubeFeed.shared.librarySongs()
         async let shelves = InnertubeFeed.shared.library()
+        var loadedSongs: [YouTubeSong]?
+        var loadedShelves: [FeedShelf]?
         var failure: String?
-        do { librarySongs = try await songs } catch { failure = error.localizedDescription }
-        do { libraryShelves = try await shelves } catch { failure = failure ?? error.localizedDescription }
-        guard !Task.isCancelled else { return }
+        do { loadedSongs = try await songs } catch { failure = error.localizedDescription }
+        do { loadedShelves = try await shelves } catch { failure = failure ?? error.localizedDescription }
+        // Neither response may replace a newer account's results, even if a
+        // bridge completes after its Swift task was cancelled.
+        guard !Task.isCancelled, searchSource == .library, auth.signedIn,
+              auth.sessionEpoch == epoch, libraryRequest == request else { return }
+        if let loadedSongs { librarySongs = loadedSongs }
+        if let loadedShelves { libraryShelves = loadedShelves }
         // One half arriving is enough to search; the error is for when there
         // is nothing to search at all.
         libraryError = librarySongs.isEmpty && libraryShelves.isEmpty ? failure : nil
@@ -1789,12 +1826,15 @@ struct SearchView: View {
             typeaheadHits = []
             return
         }
+        let epoch = auth.sessionEpoch
+        let generation = PageSession.generation()
         suggestTask = Task {
             try? await Task.sleep(nanoseconds: 250_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, auth.sessionEpoch == epoch, PageSession.generation() == generation else { return }
             let list = await InnertubeSearch.shared.suggestions(term)
             await MainActor.run {
-                guard !Task.isCancelled, self.term == term, term != self.searchedTerm else { return }
+                guard !Task.isCancelled, auth.sessionEpoch == epoch, PageSession.generation() == generation,
+                      self.term == term, term != self.searchedTerm else { return }
                 suggestions = list
             }
         }
@@ -1803,7 +1843,7 @@ struct SearchView: View {
         // late answer for a term the reader has moved past is dropped, not shown.
         typeaheadTask = Task {
             try? await Task.sleep(nanoseconds: 350_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, auth.sessionEpoch == epoch, PageSession.generation() == generation else { return }
             // A failure here is not shown in the UI (a dropdown that explains
             // itself in a list of suggestions is noise), but it must not be
             // swallowed either: the rows simply not appearing is the symptom
@@ -1812,11 +1852,12 @@ struct SearchView: View {
             do {
                 hits = try await InnertubeSearch.shared.typeahead(term)
             } catch {
-                DebugLog.shared.w(message: "search typeahead failed for \"\(term)\": \(error.localizedDescription)")
+                DebugLog.shared.w(message: "search typeahead failed")
                 hits = []
             }
             await MainActor.run {
-                guard !Task.isCancelled, self.term == term, term != self.searchedTerm else { return }
+                guard !Task.isCancelled, auth.sessionEpoch == epoch, PageSession.generation() == generation,
+                      self.term == term, term != self.searchedTerm else { return }
                 typeaheadHits = hits
             }
         }
@@ -1861,7 +1902,14 @@ struct SearchView: View {
         }
     }
 
+    private func currentSearch(_ request: Int) -> Bool {
+        !Task.isCancelled && request == requestToken && searchSource == .youtube &&
+            committedScope == scope && searchEpoch == auth.sessionEpoch && searchGeneration == PageSession.generation()
+    }
+
     private func performSearch() async {
+        guard !Task.isCancelled else { return }
+        synchronizeSearchAccount()
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty else { return }
         switch searchSource {
@@ -1871,6 +1919,12 @@ struct SearchView: View {
         case .library: return
         case .addons:
             await performAddonSearch(term)
+            return
+        }
+        let generation = PageSession.generation()
+        if searching, searchedTerm == term, committedScope == scope,
+           searchGeneration == generation, let searchTask {
+            await searchTask.value
             return
         }
         // A new request abandons the previous one. Two searches in flight meant
@@ -1889,31 +1943,40 @@ struct SearchView: View {
         // A new list identity per request, so the results open at the top rather
         // than at the previous set's offset.
         requestToken &+= 1
+        let request = requestToken
         searchedTerm = term
         let wanted = scope
+        committedScope = wanted
+        searchGeneration = generation
         let task = Task { @MainActor in
+            defer {
+                if request == requestToken {
+                    searching = false
+                    searchTask = nil
+                }
+            }
+            guard currentSearch(request) else { return }
             do {
                 let page = try await InnertubeSearch.shared.searchPage(term, scope: wanted.rawValue)
+                guard currentSearch(request) else { return }
                 var found = page.hits
-                if PlatformSettings.shared.getBoolean(key: "jiosaavn_enabled", default: true), wanted == .songs {
+                if wanted == .songs, JioSaavn.isEnabled {
                     let extra = await JioSaavn.search(term)
                     found.insert(contentsOf: extra, at: 0)
                 }
                 // Cancellation can arrive while the network call is in flight, so
                 // the guard is checked again here rather than trusted to have been
                 // checked before the request.
-                guard !Task.isCancelled else { return }
+                guard currentSearch(request) else { return }
                 hits = found
                 searchContinuationToken = page.continuation
             } catch {
-                guard !Task.isCancelled else { return }
+                guard currentSearch(request) else { return }
                 AuthController.reportIfSessionExpired(error)
                 searchError = "Couldn't reach the music service. Check your connection and try again."
                 hits = []
                 searchContinuationToken = nil
             }
-            searching = false
-            searchTask = nil
         }
         searchTask = task
         _ = await task.value
@@ -1957,19 +2020,21 @@ struct SearchView: View {
     /// end. A continuation is a separate, deliberately cheap request — the
     /// first page stays instant and the later pages ride in only when asked.
     private func loadMore() {
-        guard let token = searchContinuationToken, !loadingMore, !searching else { return }
+        guard currentSearch(requestToken), let token = searchContinuationToken, !loadingMore, !searching else { return }
         loadingMore = true
+        let request = requestToken
         let term = searchedTerm
         let wanted = scope
         Task { @MainActor in
-            defer { loadingMore = false }
+            defer { if request == requestToken { loadingMore = false } }
+            guard currentSearch(request) else { return }
             do {
                 let page = try await InnertubeSearch.shared.searchContinuation(token, scope: wanted.rawValue)
                 // The reader may have moved on to a new term or filter while the
                 // page was in flight; a stale page must not append to it.
-                guard searchedTerm == term, scope == wanted, !Task.isCancelled else { return }
-                let existing = Set(hits.map(\.id))
-                let newRows = page.hits.filter { !existing.contains($0.id) }
+                guard currentSearch(request), searchedTerm == term else { return }
+                var existing = Set(hits.map(\.id))
+                let newRows = page.hits.filter { existing.insert($0.id).inserted }
                 hits.append(contentsOf: newRows)
                 // Keep the token only when there is a real next step. A page
                 // that adds no new rows, or that echoes the token it was given

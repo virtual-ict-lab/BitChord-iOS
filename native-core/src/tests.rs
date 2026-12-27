@@ -1,6 +1,43 @@
 use crate::output::{is_lossless_pcm_codec, select_supported_format, OutputFormat, OutputRange};
 use crate::render::{exact_f32_to_i16, exact_f32_to_i24};
 
+fn automix_label(position: usize, show_titles: bool, title: &str) -> String {
+    if show_titles {
+        let label: String = title.chars().filter(|c| !c.is_control()).take(160).collect();
+        if !label.trim().is_empty() {
+            return label;
+        }
+    }
+    format!("track {position}")
+}
+
+#[test]
+fn automix_labels_are_private_by_default_and_single_line_on_request() {
+    assert_eq!(automix_label(1, false, "private"), "track 1");
+    assert_eq!(automix_label(2, true, "\n\r"), "track 2");
+    assert_eq!(automix_label(3, true, "A\nB\rC"), "ABC");
+    assert_eq!(automix_label(4, true, &"a".repeat(200)).len(), 160);
+}
+
+fn automix_lengths_within_limits(outgoing: &[f64], incoming: &[f64], blends: &[f64]) -> bool {
+    !outgoing.is_empty()
+        && outgoing.len() == incoming.len()
+        && outgoing.iter().chain(incoming).all(|value| (0.0..=12.0).contains(value))
+        && !blends.is_empty()
+        && blends.iter().all(|value| value.is_finite() && *value >= 3.0)
+}
+
+#[test]
+fn automix_length_limits_use_unrounded_samples() {
+    assert!(automix_lengths_within_limits(&[12.0], &[0.0], &[3.0]));
+    assert!(!automix_lengths_within_limits(&[12.04], &[1.0], &[3.0]));
+    assert!(!automix_lengths_within_limits(&[1.0], &[12.04], &[3.0]));
+    assert!(!automix_lengths_within_limits(&[1.0], &[1.0], &[2.996]));
+    assert!(!automix_lengths_within_limits(&[f64::NAN], &[1.0], &[4.0]));
+    assert!(!automix_lengths_within_limits(&[0.0], &[1.0], &[f64::INFINITY]));
+    assert!(!automix_lengths_within_limits(&[0.0], &[1.0], &[]));
+}
+
 /// The real-pair scorecard. Ignored by default because it reads the owner's
 /// stream cache; `scripts/check-automix.sh` runs it with `--ignored`.
 #[test]
@@ -37,43 +74,26 @@ fn automix_corpus_scorecard() {
     let vocals = std::env::var("AUTOMIX_VOCALS_MODEL")
         .map(PathBuf::from)
         .unwrap_or_else(|_| models.join("vocals_umxhq_int8.onnx"));
-    assert!(
-        beat.exists(),
-        "automix corpus: no beat model at {}",
-        beat.display()
-    );
-    assert!(
-        vocals.exists(),
-        "automix corpus: no vocals model at {}",
-        vocals.display()
-    );
-    println!(
-        "automix corpus: models beat={} vocals={}",
-        beat.display(),
-        vocals.display()
-    );
-    crate::analyzer::configure(
+    assert!(beat.is_file(), "automix corpus: missing beat model");
+    assert!(vocals.is_file(), "automix corpus: missing vocals model");
+    assert!(crate::analyzer::configure(
         beat.to_str().unwrap_or_default(),
         vocals.to_str().unwrap_or_default(),
-    );
+    ), "automix corpus: beat graph failed to load");
+    assert!(crate::analyzer::vocal_ready(), "automix corpus: vocal graph failed to load");
     let mut files: Vec<PathBuf> = std::fs::read_dir(&root)
         .map(|entries| {
             entries
                 .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
                 .map(|entry| entry.path())
                 .filter(|path| path.extension().is_some_and(|ext| ext == "m4a"))
                 .collect()
         })
         .unwrap_or_default();
     files.sort();
-    if files.len() < 3 {
-        println!(
-            "automix corpus: {} audio files under {} — need >= 3 for pairs",
-            files.len(),
-            root.display()
-        );
-        return;
-    }
+    assert!(files.len() >= 51, "automix corpus: need 51 files for 50 consecutive pairs");
+    let show_titles = std::env::var("AUTOMIX_SHOW_TITLES").as_deref() == Ok("1");
     let title = |path: &PathBuf| {
         crate::metadata::read_track_metadata(&path.display().to_string())
             .map(|meta| meta.title)
@@ -110,11 +130,13 @@ fn automix_corpus_scorecard() {
             !(recent_effects.len() == 3 && recent_effects.iter().all(|effect| *effect));
         let outgoing = &files[index];
         let incoming = &files[index + 1];
+        let outgoing_title = title(outgoing);
+        let incoming_title = title(incoming);
         let plan = plan_automix_impl_with_tier(
             &outgoing.display().to_string(),
             &incoming.display().to_string(),
-            &title(outgoing),
-            &title(incoming),
+            &outgoing_title,
+            &incoming_title,
             false,
             0.0,
             0.0,
@@ -185,8 +207,8 @@ fn automix_corpus_scorecard() {
             plan.transition_end_seconds,
             plan.beat_seconds,
             plan.playback_rate,
-            title(outgoing),
-            title(incoming),
+            automix_label(index + 1, show_titles, &outgoing_title),
+            automix_label(index + 2, show_titles, &incoming_title),
             edges.outgoing_discarded_seconds,
             edges.incoming_discarded_seconds,
             if edges.clipped_final_chord {
@@ -197,6 +219,12 @@ fn automix_corpus_scorecard() {
             plan.reason
         );
     }
+    // The console summary rounds edges to tenths and fades to hundredths.
+    // Enforce the same limits as check-automix.sh before rounding can hide a miss.
+    assert!(
+        automix_lengths_within_limits(&out_discarded, &in_discarded, &non_dropcut_fades),
+        "automix needs finite edges up to 12s and non-DropCut overlaps of at least 3s"
+    );
     let mut sorted = fades.clone();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);

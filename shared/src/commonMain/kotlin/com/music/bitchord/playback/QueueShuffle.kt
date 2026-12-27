@@ -12,11 +12,14 @@ import kotlin.random.Random
  */
 object QueueShuffle {
 
-    /** Media ids in their pre-shuffle order. Empty while shuffle is off. */
-    private var original: List<String> = emptyList()
+    /** Repeated tracks can be separate playlist rows. */
+    private data class EntryKey(val videoId: String, val setVideoId: String?, val fromAutoplay: Boolean)
+    private fun key(song: Song) = EntryKey(song.videoId, song.setVideoId, song.fromAutoplay)
+    private var original: List<EntryKey> = emptyList()
 
     fun isShuffledStart(songs: List<Song>, startIndex: Int): List<Song> {
-        original = songs.map { it.videoId }
+        if (startIndex !in songs.indices) return songs
+        original = songs.map(::key)
         val rest = songs.filterIndexed { i, _ -> i != startIndex }.shuffled(Random.Default)
         return listOf(songs[startIndex]) + rest
     }
@@ -27,6 +30,7 @@ object QueueShuffle {
         from: Int,
         target: List<String>,
     ): List<Pair<Int, Int>> {
+        if (from !in current.indices) return emptyList()
         val ids = current.toMutableList()
         val out = mutableListOf<Pair<Int, Int>>()
         target.forEachIndexed { offset, id ->
@@ -42,8 +46,8 @@ object QueueShuffle {
 
     /** Applies the shuffle to the queue tail after the playing index. */
     fun shuffleQueue(queue: List<Song>, playingIndex: Int): List<Song> {
-        if (queue.isEmpty() || playingIndex >= queue.size) return queue
-        original = queue.map { it.videoId }
+        if (queue.isEmpty() || playingIndex !in -1 until queue.size) return queue
+        original = queue.map(::key)
         val from = playingIndex + 1
         val autoplay = queue.drop(from)
             .mapIndexedNotNull { i, s -> if (s.fromAutoplay) i else null }
@@ -59,13 +63,24 @@ object QueueShuffle {
 
     /** Puts the tracks still to come back into the order they were queued in. */
     fun restoreQueue(queue: List<Song>, playingIndex: Int): List<Song> {
-        if (original.isEmpty()) return queue
+        if (original.isEmpty() || playingIndex !in -1 until queue.size) return queue
         val from = playingIndex + 1
-        val upcomingIds = queue.drop(from).map { it.videoId }.toMutableList()
-        val restored = original.filter { upcomingIds.remove(it) }
-            .mapNotNull { id -> queue.firstOrNull { it.videoId == id } } +
-            upcomingIds.mapNotNull { id -> queue.firstOrNull { it.videoId == id } }
+        // Preserve the actual remaining entries. Repeated video IDs can have
+        // different playlist row IDs, metadata and AutoPlay status.
+        val positions = mutableMapOf<EntryKey, ArrayDeque<Int>>()
+        for (i in queue.indices) positions.getOrPut(key(queue[i])) { ArrayDeque() }.addLast(i)
+        val used = BooleanArray(queue.size)
+        val restored = buildList {
+            addAll(queue.take(from))
+            for (id in original) {
+                val index = positions[id]?.removeFirstOrNull() ?: continue
+                if (index < from) continue
+                used[index] = true
+                add(queue[index])
+            }
+            for (i in from until queue.size) if (!used[i]) add(queue[i])
+        }
         original = emptyList()
-        return queue.take(from) + restored
+        return restored
     }
 }

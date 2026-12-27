@@ -44,7 +44,8 @@ internal object ModuleEngineJson {
                 artist = obj.string("artist", "artists", "author", "albumArtist").orEmpty(),
                 album = obj.string("album", "albumName"),
                 durationSec = obj.int("durationSec", "duration", "length", "seconds"),
-                artworkUrl = obj.string("artworkUrl", "artwork", "cover", "image", "thumbnail"),
+                artworkUrl = obj.string("artworkUrl", "artwork", "cover", "image", "thumbnail")
+                    ?.takeIf { sourceUrl(it) != null },
                 codec = obj.string("codec", "format", "container"),
                 kbps = obj.int("kbps", "bitrate", "bitrateKbps"),
                 sampleRateHz = obj.int("sampleRateHz", "sampleRate", "samplerate"),
@@ -59,7 +60,11 @@ internal object ModuleEngineJson {
     fun decodeStream(raw: String): ModuleStream? {
         val root = runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonObject
             ?: return null
-        val url = root.string("url", "streamUrl", "stream_url") ?: return null
+        val url = root.string("url", "streamUrl", "stream_url")?.takeIf { sourceUrl(it) != null } ?: return null
+        val headers = (root["headers"] as? JsonObject)?.entries?.mapNotNull { (key, value) ->
+            (value as? JsonPrimitive)?.contentOrNull?.let { key to it }
+        }?.toMap().orEmpty()
+        if (!validStreamHeaders(url, headers)) return null
         return ModuleStream(
             url = url,
             codec = root.string("codec", "format", "container"),
@@ -67,13 +72,7 @@ internal object ModuleEngineJson {
             sampleRateHz = root.int("sampleRateHz", "sampleRate"),
             bitDepth = root.int("bitDepth", "bits"),
             mimeType = root.string("mimeType", "mime", "contentType"),
-            headers = (root["headers"] as? JsonObject)
-                ?.entries
-                ?.mapNotNull { (key, value) ->
-                    (value as? JsonPrimitive)?.contentOrNull?.let { key to it }
-                }
-                ?.toMap()
-                .orEmpty(),
+            headers = headers,
             belowRequest = root.bool("belowRequest", "below_request") ?: false,
             durationSec = root.int("durationSec", "duration"),
         )
@@ -85,7 +84,8 @@ internal object ModuleEngineJson {
 
     private fun JsonObject.int(vararg keys: String): Int? = keys.firstNotNullOfOrNull { key ->
         val primitive = get(key) as? JsonPrimitive ?: return@firstNotNullOfOrNull null
-        primitive.intOrNull ?: primitive.contentOrNull?.toDoubleOrNull()?.toInt()
+        primitive.intOrNull?.takeIf { it > 0 } ?: primitive.contentOrNull?.toDoubleOrNull()
+            ?.takeIf { it >= 1.0 && it <= Int.MAX_VALUE }?.toInt()
     }
 
     private fun JsonObject.bool(vararg keys: String): Boolean? = keys.firstNotNullOfOrNull { key ->

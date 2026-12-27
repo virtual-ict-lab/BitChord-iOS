@@ -1,5 +1,6 @@
 package com.music.bitchord.data.lyrics
 
+import com.music.bitchord.data.http.CredentialPolicy
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -119,11 +120,17 @@ object BiniLyrics {
 
     /** The document a search already found, fetched and parsed. */
     internal suspend fun lyricsFor(hit: Hit): Match? {
-        val document = hit.lyricsUrl?.takeIf { it.isNotBlank() } ?: return null
+        val document = documentUrl(hit) ?: return null
         val ttml = lyricsGet(document) ?: return null
         val lines = TtmlLyrics.parse(ttml).takeIf { it.isNotEmpty() } ?: return null
         return Match(hit.isrc?.takeIf { it.isNotBlank() }, lines)
     }
+
+    // The search result identifies a document on the lrc.red catalogue.
+    // Prefer its canonical ISRC path if the supplied URL leaves that origin.
+    internal fun documentUrl(hit: Hit): String? =
+        hit.lyricsUrl?.takeIf { CredentialPolicy.sameOrigin(BASE, it) }
+            ?: hit.isrc?.let(LrcRed::documentUrl)
 
     suspend fun lyrics(
         title: String,

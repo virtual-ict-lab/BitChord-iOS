@@ -36,6 +36,13 @@ extension SettingsView {
         }
         rows.row("Export Data", "export", "backup", "json", "data", "history", "reset", "erase", "privacy") {
             Button {
+                // Serializing also flushes the listening store. Do it once per export,
+                // never as a side effect of rendering Settings or editing a field.
+                guard let text = BitChordBackup.exportText() else {
+                    backupNote = "Couldn’t export this backup. Check your listening history and available storage, then try again."
+                    return
+                }
+                exportDocument = SettingsBackupFile(text: text)
                 exportPresented = true
             } label: {
                 SettingsLine(

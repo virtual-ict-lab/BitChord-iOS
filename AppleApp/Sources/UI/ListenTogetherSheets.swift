@@ -88,6 +88,7 @@ struct CreatePartySheet: View {
                 }
             }
             .formStyle(.grouped)
+            .disabled(creating)
             .navigationTitle("Create a party")
             // `navigationSubtitle` is iOS 26. Below that the subtitle is a section
             // header instead of chrome that is only sometimes there — a sheet whose
@@ -97,9 +98,12 @@ struct CreatePartySheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
+                        .disabled(creating)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(creating ? "Creating…" : "Create") {
+                        guard !creating, !party.busy, party.hasServer, auth.signedIn else { return }
+                        creating = true
                         Task { await create() }
                     }
                     // Upstream's sheet gate: hosting rides the host's account,
@@ -112,22 +116,19 @@ struct CreatePartySheet: View {
                 if nickname.isEmpty { nickname = party.nickname }
             }
         }
+        .interactiveDismissDisabled(creating)
         #if os(macOS)
         .frame(minWidth: 420, idealWidth: 460)
         #endif
     }
 
     private func create() async {
-        guard !creating, !party.busy else { return }
-        creating = true
-        creationFailure = nil
         defer { creating = false }
+        guard !party.busy, party.hasServer, auth.signedIn else { return }
+        creationFailure = nil
         do {
-            try await party.create(nickname: nickname, autoplay: true)
-            // The party is already made by the time a size could have travelled with
-            // the request, so it goes as a control rather than being pretended into
-            // the create. A fresh party is one device, so the floor is never in the way.
-            if maxMembers != 5 { party.setMaxMembers(Int32(maxMembers)) }
+            // There is no welcomed socket yet. Send the chosen limit in the creation request.
+            try await party.create(nickname: nickname, autoplay: true, maxMembers: Int32(maxMembers))
             dismiss()
             onCreated()
             toast.show("Party \(party.code) created")
@@ -152,9 +153,9 @@ struct JoinPartySheet: View {
     @State private var lookupTask: Task<Void, Never>?
     @State private var pendingLookupCode: String?
     @State private var lookupFailure: PartyFailureMessage?
-    var onPreview: (PartyPreview) -> Void
+    var onPreview: (PartyJoinPreview) -> Void
 
-    init(initialCode: String = "", onPreview: @escaping (PartyPreview) -> Void) {
+    init(initialCode: String = "", onPreview: @escaping (PartyJoinPreview) -> Void) {
         _code = State(initialValue: initialCode)
         self.onPreview = onPreview
     }
@@ -278,10 +279,12 @@ struct JoinConfirmSheet: View {
     @Environment(PartyStore.self) private var party
     @Environment(AuthController.self) private var auth
 
-    let preview: PartyPreview?
-    let server: String?
+    let target: PartyJoinPreview?
+    private var preview: PartyPreview? { target?.preview }
+    private var server: String? { target?.explicitServer == true ? target?.address : nil }
 
     @State private var nickname = ""
+    @State private var joining = false
 
     var body: some View {
         NavigationStack {
@@ -344,10 +347,12 @@ struct JoinConfirmSheet: View {
                 }
 
                 Section {
-                    Button(party.busy ? "Joining…" : "Join") {
+                    Button(joining ? "Joining…" : "Join") {
+                        guard !joining, !party.busy, canJoin, auth.signedIn else { return }
+                        joining = true
                         Task { await join() }
                     }
-                    .disabled(party.busy || preview?.isFull == true || !canJoin || !auth.signedIn)
+                    .disabled(party.busy || !canJoin || !auth.signedIn)
                     .frame(maxWidth: .infinity)
 
                     Button("Not now", role: .cancel) { dismiss() }
@@ -355,16 +360,19 @@ struct JoinConfirmSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .disabled(joining)
             .navigationTitle("Join")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
+                        .disabled(joining)
                 }
             }
             .onAppear {
                 if nickname.isEmpty { nickname = party.nickname }
             }
         }
+        .interactiveDismissDisabled(joining)
         #if os(macOS)
         .frame(minWidth: 420, idealWidth: 460)
         #endif
@@ -374,20 +382,22 @@ struct JoinConfirmSheet: View {
         PartyCopy.joinQuestion(hostName: preview.hostName)
     }
 
-    private var canJoin: Bool { party.hasServer || server?.isEmpty == false }
+    private var canJoin: Bool { preview?.isFull == false && (party.hasServer || server?.isEmpty == false) }
 
     private func join() async {
-        guard let preview else { return }
+        defer { joining = false }
+        guard let target, !party.busy, canJoin, auth.signedIn else { return }
+        let preview = target.preview
         do {
-            if let server, !server.isEmpty {
-                // The server named on the invite always wins, whether this device is
-                // idle or already in a party: it is the one place the party the preview
-                // came from is actually known. Already being in a party then means a
-                // switch, which keeps this device where it is if the new party turns
-                // it away.
-                party.setConfiguredServer(server)
+            if let server {
+                guard let link = JamInviteLink.shared.appLink(code: preview.code, serverUrl: server) else {
+                    party.failure = .catalog("This party invite is invalid.")
+                    return
+                }
+                try await party.joinInvite(link: link, nickname: nickname)
+            } else {
+                try await party.join(code: preview.code, nickname: nickname, expectedServer: target.address)
             }
-            try await party.join(code: preview.code, nickname: nickname)
             dismiss()
         } catch {
             // Shown in the sheet, where it can be read.
@@ -547,6 +557,7 @@ struct PartyServerEditor: View {
                 }
             }
             .onAppear { address = party.configuredServer }
+            .onChange(of: address) { _, _ in result = nil }
         }
         #if os(macOS)
         .frame(minWidth: 460, idealWidth: 500)
@@ -556,15 +567,15 @@ struct PartyServerEditor: View {
     private func test() async {
         testing = true
         result = nil
-        party.setConfiguredServer(address)
-        await party.resolveServer()
+        let draft = address
+        let choice = await party.testServer(draft)
         testing = false
+        guard address == draft else { return }
         // `ServerConnection` is a Kotlin sealed interface and therefore a Swift
         // protocol, so the cases are read by casting rather than by switching. And
         // nothing resolved yet is reported as such rather than as a failure — a test
         // that has not run is not a server that did not answer.
-        guard let connection = party.server?.connection else {
-            testing = false
+        guard let connection = choice?.connection else {
             reached = false
             result = "Enter an address to test."
             return

@@ -16,7 +16,8 @@ object SimpMusicLyrics {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
     suspend fun lyrics(videoId: String, durationMs: Long): List<LyricLineDto>? {
-        if (videoId.isBlank()) return null
+        // Source-specific queue IDs may contain paths or private metadata.
+        if (!isVideoId(videoId)) return null
         val response = runCatching { Http.getRaw(BASE + videoId, timeoutMillis = 8_000) }.getOrNull()
             ?: return null
         return parseResponse(response, durationMs)

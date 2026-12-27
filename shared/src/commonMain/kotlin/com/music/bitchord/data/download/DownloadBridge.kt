@@ -39,7 +39,8 @@ object DownloadBridge {
             }
             if (custom != null) {
                 val fields = json.parseToJsonElement(custom).jsonObject.toMutableMap()
-                fields["provider"] = JsonPrimitive("custom:" + AppSettings.customSourceUrl.value.substringBefore('?').substringAfter("://").substringAfter('@').trimEnd('/'))
+                // Provider metadata can be persisted. Credentials can appear in any URL segment.
+                fields["provider"] = JsonPrimitive("custom")
                 fields["quality"] = JsonPrimitive(quality.name)
                 callback.onResult(JsonObject(fields).toString(), null)
                 return@launch

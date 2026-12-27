@@ -321,10 +321,9 @@ struct LyricsSourcesSheet: View {
                 }
                 if usesAuthenticatedRoutes {
                     Section {
-                        SecureField("API key", text: $paxSenixKey)
-                            #if os(iOS)
-                            .textContentType(.password)
-                            #endif
+                        IntegrationCredentialField(title: "API key", value: $paxSenixKey) {
+                            AppSettings.shared.setPaxSenixApiKey(value: $0)
+                        }
                     } header: {
                         Text("PaxSeniX Key")
                     } footer: {
@@ -371,7 +370,6 @@ struct LyricsSourcesSheet: View {
             .onChange(of: selection) { _, value in AppSettings.shared.setLyricsSources(value: value) }
             .onChange(of: order) { _, value in AppSettings.shared.setLyricsSourceOrder(value: value) }
             .onChange(of: syllableSync) { _, value in AppSettings.shared.setPrioritizeSyllableSync(value: value) }
-            .onChange(of: paxSenixKey) { _, value in AppSettings.shared.setPaxSenixApiKey(value: value) }
         }
         #if os(macOS)
         .frame(minWidth: 440, minHeight: 480)

@@ -28,7 +28,7 @@ final class EngineCallbacks: EngineCallback, @unchecked Sendable {
     }
 
     func onError(message: String) {
-        PlaybackDebugLog.shared.record("engine error: \(message)")
+        PlaybackDebugLog.shared.record("audio engine reported an error")
         Task { @MainActor in guard controller?.dolbyRenderer == nil else { return }; controller?.handleError(message) }
     }
 

@@ -44,11 +44,13 @@ final class ImportedPlaylistStore {
 
     private(set) var playlists: [ImportedPlaylist] = []
     private let fileURL: URL
+    private var needsBackup = false
+    private var readFailure: Error?
 
-    private init() {
+    init(fileURL: URL? = nil) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("BitChord", isDirectory: true)
-        fileURL = support.appendingPathComponent("imported-playlists.json")
+        self.fileURL = fileURL ?? support.appendingPathComponent("imported-playlists.json")
         load()
     }
 
@@ -67,46 +69,76 @@ final class ImportedPlaylistStore {
         playlist.title = title
         playlist.sourceName = sourceName
         playlist.importedAt = Date()
-        playlist.tracks = tracks
-        playlists.removeAll { $0.id == playlist.id }
-        playlists.insert(playlist, at: 0)
-        try persist()
+        playlist.tracks = Self.uniqueTracks(tracks)
+        var updated = playlists.filter { $0.id != playlist.id }
+        updated.insert(playlist, at: 0)
+        try persist(updated)
         return playlist
     }
 
     func remove(_ playlist: ImportedPlaylist) {
-        playlists.removeAll { $0.id == playlist.id }
-        try? persist()
+        guard playlists.contains(playlist) else { return }
+        try? persist(playlists.filter { $0.id != playlist.id })
     }
 
-    func update(_ playlist: ImportedPlaylist) throws {
+    func update(_ playlist: ImportedPlaylist, replacing previous: ImportedPlaylist? = nil) throws {
         guard let index = playlists.firstIndex(where: { $0.id == playlist.id }) else {
             throw CocoaError(.fileNoSuchFile)
         }
+        guard playlists[index].importedAt == playlist.importedAt,
+              previous == nil || playlists[index] == previous else { throw CocoaError(.fileWriteFileExists) }
         var updated = playlists
         updated[index] = playlist
+        updated[index].tracks = Self.uniqueTracks(playlist.tracks)
         try persist(updated)
-        playlists = updated
+    }
+
+    /// Duplicate tracks are allowed. Their row IDs must still be unique for
+    /// independent selection, matching, reordering and deletion.
+    private static func uniqueTracks(_ tracks: [ImportedPlaylistTrack]) -> [ImportedPlaylistTrack] {
+        var seen = Set<String>()
+        return tracks.map { original in
+            var track = original
+            while track.id.isEmpty || !seen.insert(track.id).inserted { track.id = UUID().uuidString }
+            return track
+        }
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([ImportedPlaylist].self, from: data) else { return }
-        playlists = decoded
+        do {
+            var decoded = try JSONDecoder().decode([ImportedPlaylist].self, from: LibraryFile.readArchive(fileURL))
+            var seen = Set<String>()
+            for index in decoded.indices {
+                while decoded[index].id.isEmpty || !seen.insert(decoded[index].id).inserted {
+                    decoded[index].id = UUID().uuidString
+                }
+                decoded[index].tracks = Self.uniqueTracks(decoded[index].tracks)
+            }
+            playlists = decoded
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return
+        } catch is DecodingError {
+            needsBackup = true
+        } catch {
+            // An inaccessible or oversized library may be perfectly valid.
+            readFailure = error
+        }
     }
 
-    private func persist(_ updated: [ImportedPlaylist]? = nil) throws {
-        try FileManager.default.createDirectory(
-            at: fileURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
+    private func persist(_ updated: [ImportedPlaylist]) throws {
+        if let readFailure { throw readFailure }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(updated ?? playlists).write(to: fileURL, options: .atomic)
+        let data = try encoder.encode(updated)
+        let backup = fileURL.deletingLastPathComponent().appendingPathComponent("imported-playlists-damaged-\(UUID()).json")
+        try LibraryFile.writeArchive(data, to: fileURL, preservingOriginalAs: needsBackup ? backup : nil)
+        needsBackup = false
+        playlists = updated
     }
 
-    private static func key(title: String, sourceName: String) -> String {
-        "\(sourceName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())\u{1f}\(title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    private static func key(title: String, sourceName: String) -> (String, String) {
+        (sourceName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+         title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 }
 
@@ -129,7 +161,7 @@ struct ImportedPlaylistDetailView: View {
             PlaylistAddSongsButton { showingAddSongs = true }
             ForEach(Array(playlist.tracks.enumerated()), id: \.element.id) { offset, track in
                 if let entry = track.queueEntry {
-                    let playIndex = playlist.tracks[..<offset].filter { $0.videoId != nil }.count
+                    let playIndex = playlist.tracks.prefix(offset).filter { $0.videoId != nil }.count
                     HStack(spacing: 4) {
                         SongRow(
                             entry: entry,
@@ -256,13 +288,17 @@ struct ImportedPlaylistDetailView: View {
     }
 
     private func deleteTracks(at offsets: IndexSet) {
+        guard offsets.allSatisfy(playlist.tracks.indices.contains) else { return }
+        let previous = playlist
         playlist.tracks.remove(atOffsets: offsets)
-        saveChanges()
+        saveChanges(replacing: previous)
     }
 
     private func moveTracks(from source: IndexSet, to destination: Int) {
+        guard source.allSatisfy(playlist.tracks.indices.contains), (0...playlist.tracks.count).contains(destination) else { return }
+        let previous = playlist
         playlist.tracks.move(fromOffsets: source, toOffset: destination)
-        saveChanges()
+        saveChanges(replacing: previous)
     }
 
     @ViewBuilder
@@ -280,14 +316,16 @@ struct ImportedPlaylistDetailView: View {
 
     private func moveTrack(at index: Int, by offset: Int) {
         guard playlist.tracks.indices.contains(index), playlist.tracks.indices.contains(index + offset) else { return }
+        let previous = playlist
         playlist.tracks.swapAt(index, index + offset)
-        saveChanges()
+        saveChanges(replacing: previous)
     }
 
     private func removeTrack(at index: Int) {
         guard playlist.tracks.indices.contains(index) else { return }
+        let previous = playlist
         playlist.tracks.remove(at: index)
-        saveChanges()
+        saveChanges(replacing: previous)
     }
 
     private func matchUnmatchedTracks() async {
@@ -308,21 +346,29 @@ struct ImportedPlaylistDetailView: View {
         }
         let draft = PlaylistImportDraft(title: playlist.title, sourceName: playlist.sourceName, rows: rows)
         let matched = await PlaylistFileImport.match(draft)
-        let updates = Dictionary(uniqueKeysWithValues: matched.rows.map { ($0.id, $0) })
+        // An edit or a reimport may have completed while search was running.
+        guard !Task.isCancelled,
+              let current = ImportedPlaylistStore.shared.playlists.first(where: { $0.id == playlist.id }) else { return }
+        playlist = current
+        let updates = Dictionary(matched.rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for index in playlist.tracks.indices {
-            guard let row = updates[playlist.tracks[index].id], let videoId = row.matchedVideoId else { continue }
+            guard playlist.tracks[index].videoId == nil,
+                  let row = updates[playlist.tracks[index].id], let videoId = row.matchedVideoId else { continue }
             playlist.tracks[index].videoId = videoId
             playlist.tracks[index].title = row.matchedTitle ?? row.title
             playlist.tracks[index].artist = row.matchedArtist ?? row.artist
             playlist.tracks[index].thumbnailUrl = row.thumbnailUrl
         }
-        saveChanges()
+        saveChanges(replacing: current)
     }
 
-    private func saveChanges() {
+    private func saveChanges(replacing previous: ImportedPlaylist) {
         do {
-            try ImportedPlaylistStore.shared.update(playlist)
+            try ImportedPlaylistStore.shared.update(playlist, replacing: previous)
         } catch {
+            if let saved = ImportedPlaylistStore.shared.playlists.first(where: { $0.id == playlist.id }) {
+                playlist = saved
+            }
             errorMessage = error.localizedDescription
         }
     }

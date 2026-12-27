@@ -40,7 +40,7 @@ settings:
 packages:
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
-    from: 2.10.0
+    exactVersion: 2.11.1
 targets:
   BitChord:
     type: application
@@ -103,6 +103,8 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         BitChordRevision: "$(BITCHORD_BUILD_REVISION)"
+        # The Mac queue verifier must reject Release before launching a copy.
+        BitChordBuildConfiguration: "$(CONFIGURATION)"
         # Set to the deployed HTTPS URL of web/party-invite to share tappable chat invites.
         BitChordPartyInvitePage: "$(BITCHORD_PARTY_INVITE_PAGE_URL)"
         LSApplicationCategoryType: public.app-category.music
@@ -160,6 +162,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: app.bitchord.BitChord.widget
     sources:
       - Sources/Widget
+      - Sources/Shared/WidgetSnapshot.swift
     info:
       path: BitChordWidget-Info.plist
       properties:

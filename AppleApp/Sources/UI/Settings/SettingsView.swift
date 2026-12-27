@@ -17,7 +17,7 @@ struct SettingsView: View {
     @Environment(AuthController.self) var auth
     @Environment(AppModel.self) var appModel
 
-    @State var crossfade = Int(PlatformSettings.shared.getInt(key: "crossfade_seconds", default: 0))
+    @State var crossfade = min(12, max(0, Int(PlatformSettings.shared.getInt(key: "crossfade_seconds", default: 0))))
     @AppStorage("dolby_atmos") var dolbyAtmos = true
     #if os(macOS)
     @AppStorage("menu_bar_player") var menuBarPlayer = true
@@ -75,18 +75,20 @@ struct SettingsView: View {
     @State var lyricsSourceOrder = LyricsSourceNames.normalizeList(
         PlatformSettings.shared.getString(key: "lyrics_source_order", default: LyricsSourceNames.defaultEnabled)
     )
-    @State var playbackSpeed = Double(PlatformSettings.shared.getFloat(key: "playback_speed", default: 1))
+    @State var playbackSpeed = min(2, max(0.5, Double(PlatformSettings.shared.getFloat(key: "playback_speed", default: 1))))
     @State var stopBackground = PlatformSettings.shared.getBoolean(key: "stop_when_backgrounded", default: false)
     @State var stopMusicOnClose = PlatformSettings.shared.getBoolean(key: "stop_music_on_close", default: false)
     @State var hidePlayerStatusBar = PlatformSettings.shared.getBoolean(key: "hide_status_bar_in_player", default: false)
     @State var showQueueHistory = PlatformSettings.shared.getBoolean(key: "show_queue_history", default: false)
     @State var artistSignatures = PlatformSettings.shared.getBoolean(key: "artist_signatures_enabled", default: true)
     @State var artistSignaturesWikimediaUrl = PlatformSettings.shared.getString(key: "artist_signatures_wikimedia_url", default: "")
+    @State var artistEndpointEdited = false
     @State var syllableSync = PlatformSettings.shared.getBoolean(key: "prioritize_syllable_sync", default: true)
     @State var language = PlatformSettings.shared.getString(key: "app_language", default: "")
-    @State var spotifyCookie = PlatformSettings.shared.getString(key: "spotify_spdc_token", default: "")
+    @State var spotifyCookie = PlatformSettings.shared.getSecret(key: "spotify_spdc_token") ?? ""
     @State var replayGenres = PlatformSettings.shared.getBoolean(key: "replay_genres", default: true)
     @State var exportPresented = false
+    @State var exportDocument: SettingsBackupFile?
     @State private var importPresented = false
     @State var backupNote: LocalizedStringKey?
     @State var cacheLimitMB = SettingsView.cacheLimitMegabytes()
@@ -188,7 +190,7 @@ struct SettingsView: View {
         .onChange(of: lyricsBlur) { _, value in AppSettings.shared.setLyricsBlur(value: value) }
         .onChange(of: translationLanguage) { _, value in AppSettings.shared.setTranslationLanguage(value: value) }
         .sheet(isPresented: $loginPresented) { loginSheet }
-        .sheet(isPresented: $discordPresented) { DiscordLoginView() }
+        .sheet(isPresented: $discordPresented) { DiscordSessionView() }
         // The offer again, from inside Settings, when Automix is switched on with
         // no beat model to time it. Presented here rather than through the root
         // binding because on macOS this screen is its own window and has no root
@@ -256,7 +258,6 @@ struct SettingsView: View {
             stopBackground: $stopBackground,
             syllableSync: $syllableSync,
             language: $language,
-            spotifyCookie: $spotifyCookie,
             replayGenres: $replayGenres,
             appModel: appModel
         ))
@@ -271,18 +272,27 @@ struct SettingsView: View {
         }
         .fileExporter(
             isPresented: $exportPresented,
-            document: SettingsBackupFile(text: BitChordBackup.exportText()),
+            document: exportDocument,
             contentType: .json,
             defaultFilename: BitChordBackup.suggestedName()
         ) { result in
-            if case .success = result { backupNote = "Settings exported" }
+            switch result {
+            case .success:
+                backupNote = "Settings exported"
+            case .failure(let error) where (error as? CocoaError)?.code != .userCancelled:
+                backupNote = "Couldn’t export this backup. Check your listening history and available storage, then try again."
+            default:
+                break
+            }
+        }
+        .onChange(of: exportPresented) { _, isPresented in
+            if !isPresented { exportDocument = nil }
         }
         .fileImporter(isPresented: $importPresented, allowedContentTypes: [.json]) { result in
             guard case .success(let url) = result else { return }
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8),
-                  BitChordBackup.importText(text) else {
+            guard BitChordBackup.importFile(url) else {
                 backupNote = "Couldn’t restore this backup. Check the JSON file and unlock the device, then try again."
                 return
             }

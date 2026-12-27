@@ -22,7 +22,9 @@ if [ ! -d "$fw" ]; then
   exit 2
 fi
 
-bin="$(mktemp -d)/engine-verify"
+verification_dir="$(mktemp -d)" || exit 2
+trap 'rm -rf -- "$verification_dir"' EXIT
+bin="$verification_dir/engine-verify"
 # The UniFFI bindings are compiled *into* the app target rather than shipped as
 # a module, so the harness does the same: the generated Swift alongside it, with
 # the framework linked for the C symbols it calls.
@@ -35,4 +37,6 @@ xcrun swiftc -O -o "$bin" \
 
 # The engine reads RUST_LOG for its own diagnostics; info keeps the voice open
 # and output-rate line so a failure here can be read against the app's.
-exec "$bin"
+source "$repo/scripts/verification-home.sh" || exit 2
+prepare_verification_home "$verification_dir" || exit 2
+"$bin"

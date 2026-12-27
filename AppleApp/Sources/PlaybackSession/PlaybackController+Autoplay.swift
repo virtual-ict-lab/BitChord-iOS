@@ -56,8 +56,9 @@ extension PlaybackController {
                     )
                     if retry {
                         Task { @MainActor [weak self] in
-                            try? await Task.sleep(for: .seconds(2))
-                            self?.maybeAutoplay(force: true)
+                            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                            guard let self, self.autoplayRefresh.isLatest(request) else { return }
+                            self.maybeAutoplay(force: true)
                         }
                     }
                     return
@@ -344,12 +345,14 @@ extension PlaybackController {
     }
 
     func publishPresence() {
+        guard DiscordBridge.shared.isAllowed() else { return }
         let sharedPartyPlaybackIsPlaying = self.sharedPartyPlaybackIsPlaying
-        guard PlatformSettings.shared.getBoolean(key: "discord_rpc_enabled", default: true),
-              sharedPartyPlaybackIsPlaying != false, let current else {
+        guard sharedPartyPlaybackIsPlaying != false, let current else {
             DiscordGateway.shared.clearPresence()
             return
         }
+        // While activating any loaded track, .playing expresses intent only.
+        guard !isPlaying || pendingStartGeneration != playGeneration else { return }
         guard isPlaying else {
             if sharedPartyPlaybackIsPlaying == true {
                 DiscordGateway.shared.deferPresenceClearForParty()
@@ -362,9 +365,14 @@ extension PlaybackController {
         let videoId = current.source.hasPrefix("yt:") ? String(current.source.dropFirst(3)) : nil
         let savedVideoId = current.isLocal && videoId == nil
             ? DownloadStore.shared.selectedYouTubeVideoId(for: current.source) : nil
+        func milliseconds(_ seconds: Double) -> Int64 {
+            guard seconds.isFinite, seconds > 0 else { return 0 }
+            let millis = seconds * 1000
+            return millis < Double(Int64.max) ? Int64(millis) : Int64.max
+        }
         DiscordGateway.shared.updatePresence(
             title: current.title, artist: current.artist, album: current.albumName,
-            positionMs: Swift.Int64(position * 1000), durationMs: Swift.Int64(duration * 1000),
+            positionMs: milliseconds(position), durationMs: milliseconds(duration),
             speed: speed, videoId: videoId, artworkUrl: current.publicArtworkURL,
             thumbnailUrl: current.thumbnailUrl, artworkVideoId: savedVideoId
         )

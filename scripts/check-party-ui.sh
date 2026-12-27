@@ -23,8 +23,6 @@ cd "$(dirname "$0")/.."
 ROOT="$PWD"
 APP="$ROOT/AppleApp"
 FW="$APP/Frameworks/BitChordShared.xcframework/macos-arm64"
-HERE="$(cd "$(dirname "$0")" && pwd)"
-CHECK_DIR="${TMPDIR:-/tmp}/bitchord-party-ui-check"
 
 if [ ! -d "$FW" ]; then
   echo "BitChordShared.xcframework is missing — run ./scripts/build-shared-framework.sh first." >&2
@@ -54,22 +52,57 @@ SOURCES=(
   "$APP/Sources/UI/Toast.swift"
   "$APP/Sources/App/AuthController.swift"
   "$APP/Sources/App/AuthStore.swift"
-  "$APP/Sources/App/Keychain.swift"
+  "$APP/Sources/App/SharedSessionCredential.swift"
   "$APP/Sources/PlaybackSession/LyricsTranslator.swift"
   "$ROOT/scripts/CheckPartyUI.swift"
 )
 
-rm -rf "$CHECK_DIR"
-mkdir -p "$CHECK_DIR"
+CHECK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bitchord-party-ui-check.XXXXXX")"
+trap 'rm -rf "$CHECK_DIR"' EXIT
+mkdir -p "$CHECK_DIR/home"
 
-# Stubs for the two types the party UI names but does not own. They exist so this
-# check is a handful of files rather than the whole app, and they are stubs in name
-# only: everything the party screen actually reads is the real thing.
+# Keep the real party views, AuthController, AuthStore and shared bridge.
+# Only this executable receives the in-memory Keychain implementation below.
 cat > "$CHECK_DIR/Stubs.swift" <<'STUBS'
 import Foundation
 import SwiftUI
 import Observation
 import BitChordShared
+
+enum Keychain {
+    private final class Store: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [String: String] = [:]
+        subscript(account: String) -> String? {
+            get { lock.withLock { items[account] } }
+            set { lock.withLock { items[account] = newValue } }
+        }
+    }
+    private static let local = Store()
+    private static let synced = Store()
+
+    static func isLocked(_ account: String) -> Bool { false }
+    static func get(_ account: String) -> String? { local[account] }
+    static func read(_ account: String) -> (value: String?, available: Bool) { (get(account), true) }
+    @discardableResult static func put(_ account: String, _ value: String?) -> Bool {
+        local[account] = value == "" ? nil : value
+        return true
+    }
+    static func clear(_ account: String) -> Bool { put(account, nil) }
+
+    static func getSynchronizable(_ account: String) -> String? { synced[account] }
+    static func readSynchronizable(_ account: String) -> (value: String?, available: Bool) {
+        (getSynchronizable(account), true)
+    }
+    static func putSynchronizable(_ account: String, _ value: String) -> Bool {
+        synced[account] = value
+        return true
+    }
+    static func clearSynchronizable(_ account: String) -> Bool {
+        synced[account] = nil
+        return true
+    }
+}
 
 /// The artwork a queue row draws.
 ///
@@ -216,4 +249,4 @@ xcrun swiftc \
   -o "$CHECK_DIR/check" \
   "${SOURCES[@]}" "$CHECK_DIR/Stubs.swift"
 
-"$CHECK_DIR/check"
+HOME="$CHECK_DIR/home" CFFIXED_USER_HOME="$CHECK_DIR/home" "$CHECK_DIR/check"

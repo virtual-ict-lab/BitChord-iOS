@@ -63,37 +63,40 @@ enum PlaylistFileImport {
         } else {
             delimiter = ","
         }
-        let records = parseDelimited(text, delimiter: delimiter)
-        guard let headers = records.first else { throw ImportError.noTrackRows }
+        var remaining = text[...]
+        guard let headers = try nextRecord(&remaining, delimiter: delimiter) else { throw ImportError.noTrackRows }
 
         let normalized = headers.map(normalizeHeader)
-        guard let titleIndex = index(in: normalized, candidates: ["trackname", "songtitle", "track", "title", "song", "name"]),
+        guard let titleIndex = index(in: normalized, candidates: ["trackname", "songtitle", "title", "track", "song", "name"]),
               let artistIndex = index(in: normalized, candidates: ["artistnames", "artistname", "artists", "artist", "performer"]) else {
             throw ImportError.noTrackRows
         }
         let albumIndex = index(in: normalized, candidates: ["albumname", "album", "release"])
         let durationIndex = index(in: normalized, candidates: ["durationms", "durationmilliseconds", "trackdurationms", "trackduration", "duration", "length", "time"])
 
-        let rows: [PlaylistImportRow] = records.dropFirst().compactMap { fields in
+        // Stop at the existing import limit without first materialising every
+        // character, field and discarded row of a potentially large export.
+        var rows: [PlaylistImportRow] = []
+        while rows.count < 500, let fields = try nextRecord(&remaining, delimiter: delimiter) {
             func field(_ idx: Int?) -> String? {
                 guard let idx, fields.indices.contains(idx) else { return nil }
                 let value = fields[idx].trimmingCharacters(in: .whitespacesAndNewlines)
                 return value.isEmpty ? nil : value
             }
-            guard let title = field(titleIndex), let artist = field(artistIndex) else { return nil }
-            return PlaylistImportRow(
+            guard let title = field(titleIndex), let artist = field(artistIndex) else { continue }
+            rows.append(PlaylistImportRow(
                 id: UUID().uuidString,
                 title: title,
                 artist: artist,
                 album: field(albumIndex),
                 durationText: field(durationIndex).flatMap(durationText)
-            )
+            ))
         }
         guard !rows.isEmpty else { throw ImportError.noTrackRows }
         return PlaylistImportDraft(
             title: URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent,
             sourceName: URL(fileURLWithPath: filename).lastPathComponent,
-            rows: Array(rows.prefix(500))
+            rows: rows
         )
     }
 
@@ -101,7 +104,7 @@ enum PlaylistFileImport {
     static func match(_ draft: PlaylistImportDraft) async -> PlaylistImportDraft {
         var result = draft
         let input = draft.rows
-        var output = Array<PlaylistImportRow?>(repeating: nil, count: input.count)
+        var output = input
         var next = 0
         await withTaskGroup(of: (Int, PlaylistImportRow).self) { group in
             let initial = min(4, input.count)
@@ -110,6 +113,7 @@ enum PlaylistFileImport {
             }
             next = initial
             while let (index, row) = await group.next() {
+                guard !Task.isCancelled else { group.cancelAll(); break }
                 output[index] = row
                 if next < input.count {
                     let scheduled = next
@@ -118,11 +122,12 @@ enum PlaylistFileImport {
                 }
             }
         }
-        result.rows = output.compactMap { $0 }
+        result.rows = output
         return result
     }
 
     private static func match(_ row: PlaylistImportRow) async -> PlaylistImportRow {
+        guard !Task.isCancelled else { return row }
         var matched = row
         do {
             let hits = try await InnertubeSearch.shared.search("\(row.title) \(row.artist)", scope: "songs")
@@ -164,7 +169,8 @@ enum PlaylistFileImport {
     }
 
     private static func index(in headers: [String], candidates: [String]) -> Int? {
-        headers.firstIndex { candidates.contains($0) }
+        // A generic "Name" column may precede the actual "Track Name".
+        candidates.lazy.compactMap { headers.firstIndex(of: $0) }.first
     }
 
     private static func isRecordBreak(_ char: Character) -> Bool {
@@ -172,20 +178,16 @@ enum PlaylistFileImport {
     }
 
     /// RFC 4180 fields: quoted commas, CRLF records and doubled quotes.
-    private static func parseDelimited(_ input: String, delimiter: Character) -> [[String]] {
-        var records: [[String]] = []
+    private static func nextRecord(_ input: inout Substring, delimiter: Character) throws -> [String]? {
         var record: [String] = []
         var field = ""
         var quoted = false
-        let chars = Array(input)
-        var index = 0
-        while index < chars.count {
-            let char = chars[index]
+        while let char = input.popFirst() {
             if quoted {
                 if char == "\"" {
-                    if index + 1 < chars.count && chars[index + 1] == "\"" {
+                    if input.first == "\"" {
                         field.append("\"")
-                        index += 1
+                        input.removeFirst()
                     } else {
                         quoted = false
                     }
@@ -201,18 +203,15 @@ enum PlaylistFileImport {
                 record.append(field)
                 field = ""
                 if record.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
-                    records.append(record)
+                    return record
                 }
                 record = []
             } else {
                 field.append(char)
             }
-            index += 1
         }
+        guard !quoted else { throw ImportError.unsupportedFormat }
         record.append(field)
-        if record.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
-            records.append(record)
-        }
-        return records
+        return record.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ? record : nil
     }
 }

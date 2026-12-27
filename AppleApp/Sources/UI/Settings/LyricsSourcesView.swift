@@ -44,15 +44,8 @@ struct LyricsSourcesView: View {
             }
             if usesAuthenticatedRoutes {
                 Section {
-                    SecureField("API key", text: $paxSenixKey)
-                        #if os(iOS)
-                        .textContentType(.password)
-                        #endif
-                    if !paxSenixKey.isEmpty {
-                        Button("Remove Key", role: .destructive) {
-                            paxSenixKey = ""
-                            AppSettings.shared.setPaxSenixApiKey(value: "")
-                        }
+                    IntegrationCredentialField(title: "API key", value: $paxSenixKey, allowsRemoval: true) {
+                        AppSettings.shared.setPaxSenixApiKey(value: $0)
                     }
                 } header: {
                     Text("PaxSeniX Key")
@@ -86,9 +79,6 @@ struct LyricsSourcesView: View {
         .onAppear {
             order = LyricsSourceNames.normalizeList(order)
             selection = LyricsSourceNames.normalizeList(selection)
-        }
-        .onChange(of: paxSenixKey) { _, value in
-            AppSettings.shared.setPaxSenixApiKey(value: value)
         }
     }
 

@@ -7,6 +7,7 @@ enum ArtistSignatureRepositoryTests {
     static func main() async throws {
         try testBlankOverrideBuildsCommonsSearchAt1600Pixels()
         try testSearchTermEncodesReservedCharacters()
+        try testPublicEndpointsAndThumbnails()
         try testParseSelectsMatchingSvgThumbnail()
         try testParseRejectsUnrelatedOrMalformedResults()
         try testMissingThumbnailIsNotFound()
@@ -26,6 +27,20 @@ enum ArtistSignatureRepositoryTests {
         let url = ArtistSignatureRepository.requestURL(artistName: "A+B & C=2", endpointOverride: "")
         let encodedQuery = url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.percentEncodedQuery } ?? ""
         try expect(encodedQuery.contains("A%2BB%20%26%20C%3D2%20signature%20OR%20autograph"), "+, & and = in artist names must be percent-encoded")
+    }
+
+    private static func testPublicEndpointsAndThumbnails() throws {
+        let language = ArtistSignatureRepository.requestURL(artistName: "Example", endpointOverride: "https://wiki.example/api?uselang=ja")
+        try expect(language?.query?.contains("uselang=ja") == true, "non-secret endpoint options must survive")
+        for url in ["https://user@wiki.example/api", "https://wiki.example/api#fragment", "https:///api",
+                    "https://wiki.example/api?Api%5FKey=example", "https://wiki.example/api?access_token=example",
+                    "https://wiki.example:65536/api", "https://wiki.example/\napi"] {
+            try expect(ArtistSignatureRepository.requestURL(artistName: "Example", endpointOverride: url) == nil,
+                       "unusable or credential-bearing endpoints must be refused")
+        }
+        let response = #"{"query":{"pages":{"1":{"title":"File:Example_signature.svg","imageinfo":[{"thumburl":"https://user@wiki.example/thumb.png"}]}}}}"#
+        try expect(ArtistSignatureRepository.parseResponse(Data(response.utf8), requestedArtist: "Example") == .notFound,
+                   "credential-bearing thumbnail URLs must not enter the cache")
     }
 
     private static func testParseSelectsMatchingSvgThumbnail() throws {

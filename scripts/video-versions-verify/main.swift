@@ -1,6 +1,12 @@
 import Foundation
 import BitChordShared
 
+// This standalone probe always resolves both tracks without reading the app's downloads.
+actor StreamFileCache {
+    static let shared = StreamFileCache()
+    func completedDownloadPath(videoId: String, requireLossless: Bool, minimumKbps: Int, maximumKbps: Int = .max) -> String? { nil }
+}
+
 private struct ProbeSong {
     enum Expectation { case officialVideo, lyricOnly, artTrack, noVideo, either }
     let title: String

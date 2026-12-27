@@ -164,7 +164,7 @@ expect object Http {
 
     /**
      * A GET that returns raw bytes and the status, reading **at most** [maxBytes] of
-     * the body.
+     * the body. With the default, require a complete document of at most 16 MiB.
      *
      * [getBytes] cannot answer a ranged read, because the whole point of a ranged read
      * is the difference between a `206` and a `200` — the first is a server that
@@ -193,6 +193,7 @@ expect object Http {
      *
      * Replaces any cookie of the same name for that host, so a rotated
      * credential does not leave the previous one behind to be sent first.
+     * An empty value removes only that provider's named root-path cookie.
      */
     fun setHostCookies(originUrl: String, cookies: Map<String, String>)
 }

@@ -68,11 +68,18 @@ struct LicenseAcknowledgementsView: View {
             url: "https://github.com/bagumamartin/BitChord/blob/main/THIRD_PARTY_NOTICES.md"
         ),
         .init(
+            name: "QuickJS and c-vector",
+            detail: "QuickJS-KT embeds these native components for user-approved source modules.",
+            license: "MIT",
+            file: "QuickJS-dependencies.txt",
+            url: "https://github.com/dokar3/quickjs-kt/tree/v1.1.4/quickjs/native"
+        ),
+        .init(
             name: "Sparkle updater (macOS)",
             detail: "Sparkle's full notice includes its MIT license and the notices for bundled external components.",
             license: "MIT and included external license terms",
             file: "Sparkle-LICENSE.txt",
-            url: "https://github.com/sparkle-project/Sparkle/blob/2.10.0/LICENSE"
+            url: "https://github.com/sparkle-project/Sparkle/blob/2.11.1/LICENSE"
         ),
         .init(
             name: "YouTube player solver",

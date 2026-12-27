@@ -71,7 +71,9 @@ pub enum SourceKind {
 
 impl SourceKind {
     pub fn parse(source: &str) -> SourceKind {
-        if source.starts_with("http://") || source.starts_with("https://") {
+        if source.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        }) {
             SourceKind::Url(source.to_string())
         } else {
             SourceKind::Path(source.to_string())
@@ -120,6 +122,15 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+// Used as both a divisor and the input to resampler allocation. Reject
+// corrupt rates before constructing a codec or exposing them to playback.
+fn checked_sample_rate(rate: u32) -> Result<u32, DecodeError> {
+    if !(1_000..=768_000).contains(&rate) {
+        return Err(DecodeError("unsupported audio sample rate".into()));
+    }
+    Ok(rate)
+}
+
 impl SymphoniaDecoder {
     pub fn open(
         source: &SourceKind,
@@ -151,10 +162,11 @@ impl SymphoniaDecoder {
                     } else {
                         GrowingFile::open_mode(path, false)
                     };
-                    Box::new(growing.map_err(|e| DecodeError(format!("open {path}: {e}")))?)
+                    Box::new(growing.map_err(|e| DecodeError(format!("open audio file: {e}")))?)
                 } else {
                     Box::new(
-                        File::open(path).map_err(|e| DecodeError(format!("open {path}: {e}")))?,
+                        File::open(path)
+                            .map_err(|e| DecodeError(format!("open audio file: {e}")))?,
                     )
                 };
                 MediaSourceStream::new(boxed, MediaSourceStreamOptions::default())
@@ -208,9 +220,11 @@ impl SymphoniaDecoder {
             .audio()
             .cloned()
             .ok_or_else(|| DecodeError("track is not audio".into()))?;
-        let sample_rate = audio
-            .sample_rate
-            .ok_or_else(|| DecodeError("no sample rate".into()))?;
+        let sample_rate = checked_sample_rate(
+            audio
+                .sample_rate
+                .ok_or_else(|| DecodeError("no sample rate".into()))?,
+        )?;
         let channels = audio
             .channels
             .as_ref()
@@ -236,7 +250,8 @@ impl SymphoniaDecoder {
         .or_else(|| container_duration_secs(format.media_info()));
 
         let decoder = open_audio_decoder(&audio)?;
-        let sample_rate = decoder.codec_params().sample_rate.unwrap_or(sample_rate);
+        let sample_rate =
+            checked_sample_rate(decoder.codec_params().sample_rate.unwrap_or(sample_rate))?;
         let channels = decoder
             .codec_params()
             .channels
@@ -318,7 +333,7 @@ impl SymphoniaDecoder {
         };
 
         let label = match source {
-            SourceKind::Path(p) => p.rsplit('/').next().unwrap_or(p),
+            SourceKind::Path(_) => "file",
             SourceKind::Url(_) => "url",
         };
         log::info!(
@@ -412,6 +427,9 @@ impl SymphoniaDecoder {
     /// Seeks to `seconds` in source time. Symphonia reports the actual
     /// timestamp landed on; decoded-frame counting restarts from there.
     pub fn seek_seconds(&mut self, seconds: f64) -> Result<(), DecodeError> {
+        if !seconds.is_finite() {
+            return Err(DecodeError("bad seek time".into()));
+        }
         // Compressed codecs need preceding packets to restore overlap,
         // prediction and SBR state. Decode the preroll, then discard exactly
         // to the requested source frame; never expose the cold decoder tail.
@@ -439,6 +457,7 @@ impl SymphoniaDecoder {
             Ok(seeked_to) => {
                 self.decoder.reset();
                 self.decoder_eof_drained = false;
+                self.dropped_packets = 0;
                 self.pending.clear();
                 self.pending_cursor = 0;
                 // Frame counting restarts from where the seek landed. The
@@ -490,16 +509,20 @@ impl SymphoniaDecoder {
     /// Reads up to `max_frames` source-domain frames as interleaved stereo
     /// f32 (mono is upmixed; >2 channels fold onto L/R). Empty slice = EOS.
     pub fn read_stereo(&mut self, max_frames: usize) -> Result<Vec<f32>, DecodeError> {
-        let mut out = Vec::with_capacity(max_frames * 2);
+        let max_samples = max_frames
+            .checked_mul(2)
+            .ok_or_else(|| DecodeError("audio frame count overflow".into()))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(max_samples)
+            .map_err(|_| DecodeError("audio buffer too large".into()))?;
         if self.pending_cursor < self.pending.len() {
-            let take = (self.pending.len() - self.pending_cursor).min(max_frames * 2);
+            let take = (self.pending.len() - self.pending_cursor).min(max_samples);
             out.extend_from_slice(&self.pending[self.pending_cursor..self.pending_cursor + take]);
             self.pending_cursor += take;
         }
 
         let mut interleaved: Vec<f32> = Vec::new();
-        let mut skipped = 0u32;
-        while out.len() < max_frames * 2 {
+        while out.len() < max_samples {
             if self.valid_frames.is_some_and(|f| self.decoded_frames >= f) {
                 break;
             }
@@ -520,8 +543,7 @@ impl SymphoniaDecoder {
                     }
                     self.dropped_packets += 1;
                     self.drop_reason = format!("demux: {e}");
-                    skipped += 1;
-                    if skipped > 256 {
+                    if self.dropped_packets > 256 {
                         return Err(DecodeError(format!("demuxing failed: {e}")));
                     }
                     continue;
@@ -553,13 +575,14 @@ impl SymphoniaDecoder {
                     self.pending.drain(..priming * 2);
                     if let Some(valid) = self.valid_frames {
                         self.pending
-                            .truncate(valid.saturating_sub(self.decoded_frames) as usize * 2);
+                            .truncate(valid.saturating_sub(self.decoded_frames).saturating_mul(2)
+                                as usize);
                     }
                     self.decoded_frames += (self.pending.len() / 2) as u64;
                     let skip = self.seek_skip_frames.min(self.pending.len() / 2);
                     self.seek_skip_frames -= skip;
                     self.pending.drain(..skip * 2);
-                    let take = self.pending.len().min(max_frames * 2 - out.len());
+                    let take = self.pending.len().min(max_samples - out.len());
                     out.extend_from_slice(&self.pending[..take]);
                     self.pending_cursor = take;
                 }
@@ -577,6 +600,9 @@ impl SymphoniaDecoder {
                     }
                     self.dropped_packets += 1;
                     self.drop_reason = format!("decode: {e}");
+                    if self.dropped_packets > 256 {
+                        return Err(DecodeError(format!("decoding failed: {e}")));
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -627,14 +653,14 @@ impl SymphoniaDecoder {
             self.pending.drain(..priming * 2);
             if let Some(valid) = self.valid_frames {
                 self.pending
-                    .truncate(valid.saturating_sub(self.decoded_frames) as usize * 2);
+                    .truncate(valid.saturating_sub(self.decoded_frames).saturating_mul(2) as usize);
             }
             self.decoded_frames += (self.pending.len() / 2) as u64;
 
             let skip = self.seek_skip_frames.min(self.pending.len() / 2);
             self.seek_skip_frames -= skip;
             self.pending.drain(..skip * 2);
-            let take = self.pending.len().min(max_frames * 2 - out.len());
+            let take = self.pending.len().min(max_samples - out.len());
             out.extend_from_slice(&self.pending[..take]);
             self.pending_cursor = take;
         }

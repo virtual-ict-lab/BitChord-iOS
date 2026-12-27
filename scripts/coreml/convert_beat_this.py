@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -123,7 +125,38 @@ def model_size(path: Path) -> int:
     return sum(file.stat().st_size for file in path.rglob("*") if file.is_file())
 
 
+def write_verified_archive(aar: Path, chosen_path: Path, example, expected) -> None:
+    """Publish the archive only after loading and checking the extracted model."""
+    aa = shutil.which("aa")
+    if aa is None:
+        raise SystemExit("'aa' (Apple Archive) is not on PATH")
+    with tempfile.TemporaryDirectory(dir=aar.parent) as root:
+        stage = Path(root) / "stage"
+        verify = Path(root) / "verify"
+        candidate = Path(root) / aar.name
+        stage.mkdir()
+        verify.mkdir()
+        shutil.copytree(chosen_path, stage / MODEL_NAME)
+        normalize_package(stage / MODEL_NAME)
+        os.utime(stage, (SOURCE_DATE_EPOCH, SOURCE_DATE_EPOCH))
+        subprocess.run([aa, "archive", "-d", str(stage), "-o", str(candidate)], check=True)
+        subprocess.run([aa, "extract", "-i", str(candidate), "-d", str(verify)], check=True)
+        extracted = verify / MODEL_NAME
+        if not extracted.is_dir():
+            raise SystemExit("archive round-trip did not produce BeatThisFinal0.mlpackage")
+        extracted_model = ct.models.MLModel(str(extracted))
+        common.validate_coreml_model(extracted_model)
+        extracted_out = common.predict_coreml(extracted_model, example)
+        for head in ("beat", "downbeat"):
+            if not np.array_equal(expected[head], extracted_out[head]):
+                raise SystemExit(f"archive-extracted {head} differs from the in-memory model")
+        os.replace(candidate, aar)
+
+
 def convert(args) -> None:
+    common.require_prediction_runtime()
+    if not math.isfinite(args.min_parity_db):
+        raise SystemExit("--min-parity-db must be finite")
     out = Path(args.out).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
     cache = Path(args.cache_dir).expanduser().resolve()
@@ -182,6 +215,7 @@ def convert(args) -> None:
         compute_precision=ct.precision.FLOAT16,
     )
     set_metadata(fp16_model, "fp16")
+    common.validate_coreml_model(fp16_model)
     fp16_path = out / "BeatThisFinal0.fp16.mlpackage"
     if fp16_path.exists():
         shutil.rmtree(fp16_path)
@@ -198,6 +232,7 @@ def convert(args) -> None:
     )
     int8_model = linear_quantize_weights(ct.models.MLModel(str(fp16_path)), config)
     set_metadata(int8_model, "int8-linear-ptq")
+    common.validate_coreml_model(int8_model)
     int8_path = out / "BeatThisFinal0.int8.mlpackage"
     if int8_path.exists():
         shutil.rmtree(int8_path)
@@ -215,57 +250,21 @@ def convert(args) -> None:
 
     # Re-load the chosen package and check its declared contract.
     probe = ct.models.MLModel(str(chosen_path))
-    spec = probe.get_spec()
-    input_type = spec.description.input[0].type.multiArrayType
-    if list(input_type.shape) != [1, TARGET, 128] or int(input_type.dataType) != 65568:
-        raise SystemExit(
-            f"unexpected input contract: shape={list(input_type.shape)} dtype={int(input_type.dataType)}"
-        )
-    for output in spec.description.output:
-        if int(output.type.multiArrayType.dataType) != 65568:
-            raise SystemExit(f"output {output.name} is not float32")
-    with torch.no_grad():
-        expected = int8_model.predict({"spectrogram": example.numpy()}) if args.ship == "int8" else fp16_model.predict({"spectrogram": example.numpy()})
-    loaded = probe.predict({"spectrogram": example.numpy()})
+    common.validate_coreml_model(probe)
+    example_array = example.numpy()
+    expected = common.predict_coreml(int8_model if args.ship == "int8" else fp16_model, example_array)
+    loaded = common.predict_coreml(probe, example_array)
     for head in ("beat", "downbeat"):
         if not np.array_equal(expected[head], loaded[head]):
             raise SystemExit(f"reloaded {args.ship} {head} differs from the in-memory model")
 
     aar = out / ARCHIVE_NAME
     if not args.no_archive:
-        aa = shutil.which("aa")
-        if aa is None:
-            raise SystemExit("'aa' (Apple Archive) is not on PATH")
-        stage = out / "_archive_root"
-        if stage.exists():
-            shutil.rmtree(stage)
-        stage.mkdir()
-        shutil.copytree(chosen_path, stage / MODEL_NAME)
-        normalize_package(stage / MODEL_NAME)
-        # The root entry's ctime/mtime is archived too; pin it as well.
-        os.utime(stage, (SOURCE_DATE_EPOCH, SOURCE_DATE_EPOCH))
-        if aar.exists():
-            aar.unlink()
-        subprocess.run([aa, "archive", "-d", str(stage), "-o", str(aar)], check=True)
-        verify = out / "_archive_verify"
-        if verify.exists():
-            shutil.rmtree(verify)
-        verify.mkdir()
-        subprocess.run([aa, "extract", "-i", str(aar), "-d", str(verify)], check=True)
-        extracted = verify / MODEL_NAME
-        if not extracted.is_dir():
-            raise SystemExit("archive round-trip did not produce BeatThisFinal0.mlpackage")
-        extracted_model = ct.models.MLModel(str(extracted))
-        extracted_out = extracted_model.predict({"spectrogram": example.numpy()})
-        for head in ("beat", "downbeat"):
-            if not np.array_equal(expected[head], extracted_out[head]):
-                raise SystemExit(f"archive-extracted {head} differs from the in-memory model")
+        write_verified_archive(aar, chosen_path, example_array, expected)
         print(
             f"archive {aar} ({aar.stat().st_size} B) sha256={common.sha256_file(aar)}",
             flush=True,
         )
-        shutil.rmtree(stage)
-        shutil.rmtree(verify)
 
     report = {
         "source_commit": common.SOURCE_COMMIT,
@@ -291,8 +290,7 @@ def convert(args) -> None:
             "numpy": np.__version__,
         },
     }
-    common.write_json(out / "conversion.json", report)
-    print(json.dumps(report, indent=2, sort_keys=True), flush=True)
+    print(common.write_json(out / "conversion.json", report), flush=True)
 
 
 def parse_args(argv=None):

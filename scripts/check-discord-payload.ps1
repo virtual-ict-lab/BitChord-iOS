@@ -4,15 +4,11 @@ $repo = Split-Path $PSScriptRoot -Parent
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('bitchord-discord-' + [guid]::NewGuid())
 New-Item -ItemType Directory $scratch | Out-Null
 try {
-    # Compile the production lookup and payload with an offline HTTP fixture;
-    # replace the wall clock for the older compiler bundled with local Gradle.
-    $source = Get-Content -Raw "$repo/shared/src/commonMain/kotlin/com/music/bitchord/data/discord/DiscordBridge.kt"
-    $methods = $source.Substring($source.IndexOf('    fun interface ArtworkCallback'))
-    $methods = $methods.Replace('Clock.System.now().toEpochMilliseconds()', 'System.currentTimeMillis()')
-    $appID = [regex]::Match($source, 'private const val APPLICATION_ID = "[0-9]+"').Value
-    $header = "package com.music.bitchord.data.discord`nimport com.music.bitchord.data.settings.AppSettings`nimport kotlinx.serialization.json.*`nimport kotlinx.coroutines.*`nimport com.music.bitchord.data.http.Http`nobject DiscordBridge {`nprivate val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)`n$appID`n"
+    # The transport is a local fixture. Compile the real permission checks too.
+    $source = Get-Content -Encoding UTF8 -Raw "$repo/shared/src/commonMain/kotlin/com/music/bitchord/data/discord/DiscordBridge.kt"
+    $methods = $source.Replace('Clock.System.now().toEpochMilliseconds()', 'System.currentTimeMillis()')
     $production = Join-Path $scratch 'DiscordBridge.kt'
-    ($header + $methods) | Set-Content -Encoding utf8 $production
+    $methods | Set-Content -Encoding utf8 $production
     $cp = (Get-ChildItem -LiteralPath $GradleLib -File | Where-Object {
         $_.Extension -eq '.jar' -and $_.Name -match '^(kotlin-stdlib-|kotlinx-serialization-|kotlinx-coroutines-|annotations-)'
     }).FullName -join [IO.Path]::PathSeparator

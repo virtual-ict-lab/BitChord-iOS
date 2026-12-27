@@ -1,19 +1,24 @@
 package com.music.bitchord.data.import
 
 import com.music.bitchord.data.canvas.SpotifyToken
+import com.music.bitchord.data.canvas.SpotifyAuthorization
 import com.music.bitchord.data.http.Http
 import com.music.bitchord.data.innertube.Innertube
 import com.music.bitchord.data.innertube.InnertubeParser
 import com.music.bitchord.data.model.SearchResult
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlin.math.abs
+
+/** Only these locally written messages are safe to present from the Swift bridge. */
+internal class SpotifyImportProblem(message: String) : IllegalStateException(message)
 
 /**
  * Importing a Spotify playlist into BitChord.
@@ -89,35 +94,35 @@ object SpotifyImport {
     fun playlistId(input: String): String? {
         val value = input.trim()
         if (value.isEmpty()) return null
-        URI.find(value)?.let { return it.groupValues[1] }
-        LINK.find(value)?.let { return it.groupValues[1] }
-        return value.takeIf { BARE.matches(it) }
+        val matched = URI.matchEntire(value) ?: LINK.matchEntire(value)
+        return (matched?.groupValues?.get(1) ?: value).takeIf { BARE.matches(it) }
     }
 
-    private val URI = Regex("""spotify:playlist:([A-Za-z0-9]{22})""", RegexOption.IGNORE_CASE)
+    private val URI = Regex("""spotify:playlist:([A-Za-z0-9]{22})(?:[?#]\S*)?""", RegexOption.IGNORE_CASE)
     private val LINK = Regex(
-        """open\.spotify\.com/(?:intl-[a-z]{2}(?:-[a-z]{2})?/)?playlist/([A-Za-z0-9]{22})""",
+        """(?:https?://)?open\.spotify\.com/(?:intl-[a-z]{2}(?:-[a-z]{2})?/)?playlist/([A-Za-z0-9]{22})/?(?:[?#]\S*)?""",
         RegexOption.IGNORE_CASE,
     )
     private val BARE = Regex("""[A-Za-z0-9]{22}""")
 
     /** The account's playlists. Empty when the cookie can't mint a token. */
     suspend fun loadPlaylists(): List<Summary> {
+        val session = SpotifyToken.authorization()
+            ?: throw SpotifyImportProblem("Add your Spotify sp_dc cookie in Settings › Spotify Canvas to import from Spotify.")
         val out = mutableListOf<Summary>()
         var offset = 0
         while (true) {
-            val page = api("$API/me/playlists", mapOf("limit" to "$PLAYLIST_PAGE", "offset" to "$offset"))
-            val items = page["items"]?.jsonArray ?: break
+            val page = api(session, "$API/me/playlists", mapOf("limit" to "$PLAYLIST_PAGE", "offset" to "$offset"))
+            val items = page["items"] as? JsonArray ?: break
             if (items.isEmpty()) break
             items.mapNotNull { it as? JsonObject }.forEach { entry ->
-                val id = entry["id"]?.jsonPrimitive?.contentOrNull ?: return@forEach
-                val name = entry["name"]?.jsonPrimitive?.contentOrNull ?: return@forEach
-                val count = (entry["tracks"] as? JsonObject)
-                    ?.get("total")?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
+                val id = entry.text("id")?.takeIf(BARE::matches) ?: return@forEach
+                val name = entry.text("name") ?: return@forEach
+                val count = (entry.child("tracks")?.get("total") as? JsonPrimitive)?.intOrNull?.coerceAtLeast(0) ?: 0
                 out += Summary(id, name, count)
             }
             offset += items.size
-            if (items.size < PLAYLIST_PAGE) break
+            if (items.size < PLAYLIST_PAGE || page["next"] is JsonNull) break
         }
         return out
     }
@@ -132,45 +137,44 @@ object SpotifyImport {
      * so a longer playlist is finished through the web player's own query with
      * the anonymous token the page hands out (see [remainingPublicTracks]).
      */
-    suspend fun loadPlaylist(id: String): Playlist =
-        if (SpotifyToken.accessToken() != null) loadPlaylistFromApi(id) else loadPublicPlaylist(id)
+    suspend fun loadPlaylist(id: String): Playlist {
+        require(BARE.matches(id)) { "Invalid Spotify playlist id." }
+        val session = SpotifyToken.authorization() ?: return loadPublicPlaylist(id)
+        return loadPlaylistFromApi(id, session)
+    }
 
-    private suspend fun loadPlaylistFromApi(id: String): Playlist {
-        val meta = api("$API/playlists/$id")
-        val name = meta["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "Spotify playlist"
+    private suspend fun loadPlaylistFromApi(id: String, session: SpotifyAuthorization): Playlist {
+        val meta = api(session, "$API/playlists/$id")
+        val name = meta.text("name")?.takeIf { it.isNotBlank() } ?: "Spotify playlist"
         val tracks = mutableListOf<Track>()
         var offset = 0
         while (true) {
-            val page = api("$API/playlists/$id/tracks", mapOf("limit" to "$PAGE", "offset" to "$offset"))
-            val items = page["items"]?.jsonArray ?: break
+            val page = api(session, "$API/playlists/$id/tracks", mapOf("limit" to "$PAGE", "offset" to "$offset"))
+            val items = page["items"] as? JsonArray ?: break
             if (items.isEmpty()) break
             items.forEach { item ->
                 val track = (item as? JsonObject)?.get("track") as? JsonObject ?: return@forEach
                 parseTrack(track)?.let(tracks::add)
             }
             offset += items.size
-            if (items.size < PAGE) break
+            if (items.size < PAGE || page["next"] is JsonNull) break
         }
         return Playlist(id, name, tracks)
     }
 
-    private fun parseTrack(track: JsonObject): Track? {
+    internal fun parseTrack(track: JsonObject): Track? {
         // A podcast episode lives in a playlist next to songs and is not
         // something YouTube Music's song search can (or should) match.
-        if (track["type"]?.jsonPrimitive?.contentOrNull == "episode") return null
-        if (track["is_local"]?.jsonPrimitive?.booleanOrNull == true) {
-            // A local file has no catalogue entry on either side; the name and
-            // artist are all it can offer, and they are still worth a search.
-            if (track["name"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()) return null
-        }
-        val title = track["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (track.text("type") == "episode") return null
+        // Local files often have no album or artists. Keep a usable title.
+        val title = track.text("name")?.trim().orEmpty()
         if (title.isEmpty()) return null
-        val artists = track["artists"]?.jsonArray
-            ?.mapNotNull { (it as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull }
+        val artists = (track["artists"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonObject)?.text("name") }
             ?.joinToString(", ")
             .orEmpty()
-        val durationMs = track["duration_ms"]?.jsonPrimitive?.longOrNull ?: 0L
-        val album = (track["album"] as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull
+        val durationMs = (track["duration_ms"] as? JsonPrimitive)?.longOrNull?.coerceAtLeast(0L) ?: 0L
+        val album = track.child("album")?.text("name")
         return Track(title, artists, durationMs, album)
     }
 
@@ -187,26 +191,27 @@ object SpotifyImport {
             headers = mapOf("User-Agent" to BROWSER_UA, "Accept" to "text/html"),
         )
         if (response.status !in 200..299) {
-            error("That playlist could not be read. Add the sp_dc cookie in Settings to import private playlists.")
+            throw SpotifyImportProblem("That playlist could not be read. Add the sp_dc cookie in Settings to import private playlists.")
         }
-        val html = response.body ?: error("Spotify sent an empty page.")
+        val html = response.body ?: throw SpotifyImportProblem("Spotify sent an empty page.")
         val payload = Regex(
             """<script id="__NEXT_DATA__" type="application/json">(.*?)</script>""",
             RegexOption.DOT_MATCHES_ALL,
         ).find(html)?.groupValues?.get(1)
-            ?: error("Spotify's page did not contain a track list. Add the sp_dc cookie in Settings and try again.")
-        val entity = findEntity(json.parseToJsonElement(payload))
-            ?: error("That link is not a public Spotify playlist.")
-        val name = entity["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "Spotify playlist"
-        val tracks = (entity["trackList"] as? kotlinx.serialization.json.JsonArray)
+            ?: throw SpotifyImportProblem("Spotify's page did not contain a track list. Add the sp_dc cookie in Settings and try again.")
+        val root = json.parseToJsonElement(payload)
+        val entity = findEntity(root)
+            ?: throw SpotifyImportProblem("That link is not a public Spotify playlist.")
+        val name = entity.text("name")?.takeIf { it.isNotBlank() } ?: "Spotify playlist"
+        val tracks = (entity["trackList"] as? JsonArray)
             ?.mapNotNull { item ->
                 val track = item as? JsonObject ?: return@mapNotNull null
-                val title = track["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val title = track.text("title")?.trim().orEmpty()
                 if (title.isEmpty()) return@mapNotNull null
                 Track(
                     title = title,
-                    artists = track["subtitle"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    durationMs = track["duration"]?.jsonPrimitive?.longOrNull ?: 0L,
+                    artists = track.text("subtitle").orEmpty(),
+                    durationMs = (track["duration"] as? JsonPrimitive)?.longOrNull?.coerceAtLeast(0L) ?: 0L,
                     album = null,
                 )
             }
@@ -214,7 +219,7 @@ object SpotifyImport {
         if (tracks.size < EMBED_TRACK_LIMIT) return Playlist(id, name, tracks)
         // The page's own anonymous token reads the rest. If Spotify refuses it,
         // the 100 already read still import rather than failing the whole list.
-        val token = sessionToken(json.parseToJsonElement(payload))
+        val token = sessionToken(root)
             ?: return Playlist(id, name, tracks)
         val rest = runCatching { remainingPublicTracks(id, token, tracks.size) }.getOrDefault(emptyList())
         return Playlist(id, name, tracks + rest)
@@ -228,12 +233,8 @@ object SpotifyImport {
 
     /** `props.pageProps.state.settings.session.accessToken` on the embed page. */
     private fun sessionToken(root: kotlinx.serialization.json.JsonElement): String? =
-        (root as? JsonObject)?.get("props")?.jsonObject
-            ?.get("pageProps")?.jsonObject
-            ?.get("state")?.jsonObject
-            ?.get("settings")?.jsonObject
-            ?.get("session")?.jsonObject
-            ?.get("accessToken")?.jsonPrimitive?.contentOrNull
+        (root as? JsonObject)?.child("props")?.child("pageProps")?.child("state")
+            ?.child("settings")?.child("session")?.text("accessToken")
             ?.takeIf { it.isNotBlank() }
 
     /** Every track from [start] to the end, a page of 100 at a time. */
@@ -267,30 +268,36 @@ object SpotifyImport {
     /** One `fetchPlaylist` page: its tracks, how many rows it held, and the total. */
     data class PathfinderPage(val tracks: List<Track>, val read: Int)
 
+    private fun JsonObject.child(key: String) = this[key] as? JsonObject
+
+    private fun JsonObject.text(key: String) =
+        (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+
     /** Pure, for tests: a `fetchPlaylist` response body → its tracks and the playlist's total. */
     fun parsePathfinderPage(body: String): Pair<PathfinderPage, Int?> {
-        val content = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
-            ?.get("data")?.jsonObject
-            ?.get("playlistV2")?.jsonObject
-            ?.get("content")?.jsonObject
+        val content = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+            ?.child("data")?.child("playlistV2")?.child("content")
             ?: return PathfinderPage(emptyList(), 0) to null
-        val items = (content["items"] as? kotlinx.serialization.json.JsonArray).orEmpty()
+        val items = (content["items"] as? JsonArray).orEmpty()
         val tracks = items.mapNotNull { item ->
-            val data = (item as? JsonObject)?.get("itemV2")?.jsonObject?.get("data")?.jsonObject
+            // Deleted and unavailable recordings can be null. Skip that row
+            // while still advancing the cursor past it and keeping its peers.
+            val data = (item as? JsonObject)?.child("itemV2")?.child("data")
                 ?: return@mapNotNull null
-            val title = data["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val title = data.text("name")?.trim().orEmpty()
             if (title.isEmpty()) return@mapNotNull null
             Track(
                 title = title,
-                artists = (data["artists"]?.jsonObject?.get("items") as? kotlinx.serialization.json.JsonArray)
-                    ?.mapNotNull { (it as? JsonObject)?.get("profile")?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull }
+                artists = (data.child("artists")?.get("items") as? JsonArray)
+                    ?.mapNotNull { (it as? JsonObject)?.child("profile")?.text("name") }
                     ?.joinToString(", ")
                     .orEmpty(),
-                durationMs = data["trackDuration"]?.jsonObject?.get("totalMilliseconds")?.jsonPrimitive?.longOrNull ?: 0L,
-                album = data["albumOfTrack"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull,
+                durationMs = (data.child("trackDuration")?.get("totalMilliseconds") as? JsonPrimitive)
+                    ?.longOrNull?.coerceAtLeast(0L) ?: 0L,
+                album = data.child("albumOfTrack")?.text("name"),
             )
         }
-        val total = content["totalCount"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+        val total = (content["totalCount"] as? JsonPrimitive)?.intOrNull?.takeIf { it >= 0 }
         return PathfinderPage(tracks, items.size) to total
     }
 
@@ -298,33 +305,33 @@ object SpotifyImport {
     private fun findEntity(element: kotlinx.serialization.json.JsonElement): JsonObject? {
         val obj = element as? JsonObject
         if (obj == null) {
-            (element as? kotlinx.serialization.json.JsonArray)?.forEach { child ->
+            (element as? JsonArray)?.forEach { child ->
                 findEntity(child)?.let { return it }
             }
             return null
         }
-        if (obj["trackList"] != null) return obj
+        if (obj["trackList"] is JsonArray) return obj
         obj.values.forEach { child -> findEntity(child)?.let { return it } }
         return null
     }
 
-    private suspend fun api(url: String, query: Map<String, String> = emptyMap()): JsonObject {
-        val token = SpotifyToken.accessToken()
-            ?: error("Add your Spotify sp_dc cookie in Settings › Spotify Canvas to import from Spotify.")
+    private suspend fun api(session: SpotifyAuthorization, url: String, query: Map<String, String> = emptyMap()): JsonObject {
+        if (!SpotifyToken.isCurrent(session)) throw SpotifyImportProblem("Spotify session changed. Try again.")
         val response = Http.getRaw(
             url,
             headers = mapOf(
-                "Authorization" to "Bearer $token",
+                "Authorization" to "Bearer ${session.token}",
                 "Accept" to "application/json",
                 "User-Agent" to UA,
             ),
             query = query,
         )
+        if (!SpotifyToken.isCurrent(session)) throw SpotifyImportProblem("Spotify session changed. Try again.")
         if (response.status == 401 || response.status == 403) {
-            error("Spotify refused the session. Update the sp_dc cookie in Settings and try again.")
+            throw SpotifyImportProblem("Spotify refused the session. Update the sp_dc cookie in Settings and try again.")
         }
-        if (response.status !in 200..299) error("Spotify answered ${response.status}.")
-        val body = response.body ?: error("Spotify sent an empty answer.")
+        if (response.status !in 200..299) throw SpotifyImportProblem("Spotify answered ${response.status}.")
+        val body = response.body ?: throw SpotifyImportProblem("Spotify sent an empty answer.")
         return json.parseToJsonElement(body).jsonObject
     }
 

@@ -6,9 +6,8 @@ import BitChordShared
 /// The order is fixed rather than something to argue with: the addons a listener
 /// added are tried first, because those are the sources chosen on purpose, and
 /// YouTube Music last, since it needs no setup and has the whole catalogue
-/// behind it. Nothing on this screen downloads code, and nothing on it can teach
-/// the app a new way to behave after it has shipped — an addon answers questions
-/// with JSON, and this app is the only thing here running anything.
+/// behind it. New addons answer with JSON. Legacy module indexes require
+/// separate, explicit permission to run the JavaScript they select.
 ///
 /// This replaces a screen built on four loose settings keys (`module_index_url`,
 /// `module_disabled`, `module_order`, `custom_source_url`). That could not show
@@ -18,6 +17,7 @@ import BitChordShared
 /// of it now.
 struct SourcesView: View {
     @Environment(ToastCenter.self) private var toast
+    @Environment(\.locale) private var locale
 
     @State private var sourceState = SourceListState.shared
     private var configs: [ConfigDocument] { sourceState.configs }
@@ -25,6 +25,7 @@ struct SourcesView: View {
     private var probing: Set<String> { sourceState.probing }
     @State private var editing: ConfigDocument?
     @State private var removingAddon: ConfigDocument?
+    @State private var approvingModule: ConfigDocument?
     /// The confirm JioSaavn opens before it is opted into — see `onConfirmJioSaavn`.
     @State private var confirmingJioSaavn = false
     /// The WebDAV editor. A sheet on this screen rather than inside Settings, which is
@@ -118,6 +119,19 @@ struct SourcesView: View {
         } message: { config in
             Text("Remove \(config.displayName) from BitChord's sources?")
         }
+        .alert(
+            "Allow JavaScript from this module index?",
+            isPresented: Binding(
+                get: { approvingModule != nil },
+                set: { if !$0 { approvingModule = nil } }
+            ),
+            presenting: approvingModule
+        ) { config in
+            Button("Allow scripts", role: .destructive) { approveModule(config) }
+            Button("Cancel", role: .cancel) {}
+        } message: { config in
+            Text("Only allow scripts if you trust \(config.moduleOrigin ?? "") to select external JavaScript and future updates. Scripts can see your search terms and track IDs and send them to other servers.")
+        }
         .confirmationDialog(
             jioSaavnWarning,
             isPresented: $confirmingJioSaavn,
@@ -194,7 +208,7 @@ struct SourcesView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("WebDAV")
                     .font(.body)
-                Text(webDavStore.subtitle)
+                Text(verbatim: webDavStore.isConfigured ? webDavStore.subtitle : locale.appCatalogString("Not set up"))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -220,7 +234,11 @@ struct SourcesView: View {
 
     private var accessibilityLabel: String {
         var parts = ["WebDAV"]
-        parts.append(webDavStore.isConfigured ? "Set up at \(webDavStore.url)" : "Not set up")
+        if webDavStore.isConfigured, let host = URL(string: webDavStore.url)?.host {
+            parts.append(String(format: locale.appCatalogString("Set up at %@"), locale: locale, host))
+        } else {
+            parts.append(locale.appCatalogString(webDavStore.isConfigured ? "Set up" : "Not set up"))
+        }
         return parts.joined(separator: ", ")
     }
 
@@ -280,7 +298,10 @@ struct SourcesView: View {
         return { on in
             // JioSaavn is opt-in because its catalogue matching can select a
             // different recording, so the switch asks first.
-            if config.kind == "JIOSAAVN", on, !config.enabled {
+            if config.isModule && on {
+                guard config.isComplete, config.moduleOrigin != nil else { editing = config; return }
+                approvingModule = config
+            } else if config.kind == "JIOSAAVN", on, !config.enabled {
                 confirmingJioSaavn = true
             } else {
                 setEnabled(config.id, on)
@@ -348,6 +369,7 @@ struct SourcesView: View {
     // MARK: - Loading and probing
 
     @MainActor private func reload() async {
+        guard !Task.isCancelled else { return }
         let revision = sourceState.beginLoad()
         let document = await withCheckedContinuation { continuation in
             SourceResolverBridge.shared.configs(callback: ListingReader { continuation.resume(returning: $0) })
@@ -361,13 +383,14 @@ struct SourcesView: View {
     }
 
     @MainActor private func check(_ config: ConfigDocument) async {
-        guard let request = sourceState.beginProbe(config) else { return }
-        let answer = await withCheckedContinuation { continuation in
-            SourceResolverBridge.shared.health(configId: config.id, callback: HealthProbe { _, name, detail in
-                continuation.resume(returning: Health(name: name, detail: detail))
-            })
+        let id = config.id
+        await sourceState.checkHealth(config) {
+            await withCheckedContinuation { continuation in
+                SourceResolverBridge.shared.health(configId: id, callback: HealthProbe { responseId, name, detail in
+                    continuation.resume(returning: responseId == id ? Health(name: name, detail: detail) : nil)
+                })
+            }
         }
-        sourceState.finishProbe(request, result: Task.isCancelled ? nil : answer)
     }
 
     @MainActor private func change(_ id: String, operation: @escaping (SourceResolverBridgeActionCallback) -> Void,
@@ -392,6 +415,13 @@ struct SourcesView: View {
         change(id, operation: { callback in
             SourceResolverBridge.shared.setEnabled(configId: id, enabled: enabled, callback: callback)
         }, accepted: { sourceState.acceptEnabled(id, enabled) })
+    }
+
+    private func approveModule(_ config: ConfigDocument) {
+        guard config.isModule, config.moduleOrigin != nil, configs.contains(config) else { return }
+        change(config.id, operation: { callback in
+            SourceResolverBridge.shared.approveModule(configId: config.id, expectedUrl: config.baseUrl, callback: callback)
+        }, accepted: { sourceState.acceptEnabled(config.id, true) })
     }
 
     private func removeAddon(_ id: String) {
@@ -567,7 +597,9 @@ private struct SourceRow: View {
 
     @ViewBuilder
     private var statusLine: some View {
-        if !config.enabled {
+        if config.isModule && !config.enabled && config.isComplete {
+            Text("Off · turn on to review JavaScript access")
+        } else if !config.enabled {
             Text("Off · not checked or used for playback")
         } else if !config.isComplete {
             Text("Tap to finish setting up")

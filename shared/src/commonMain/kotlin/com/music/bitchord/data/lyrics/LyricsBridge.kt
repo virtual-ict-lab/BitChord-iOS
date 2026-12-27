@@ -5,8 +5,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 
 /**
@@ -43,11 +41,11 @@ object LyricsBridge {
      * [fetchAttributed] plus the provider picker's feed: every enabled source
      * is announced FETCHING when its attempt starts, then FOUND (with its
      * lines, so a tap can apply them from memory), NOT_FOUND, or BLOCKED when
-     * the provider refuses third-party access
-     * settles, and a cancelled race loser returns to NOT_FETCHED. The winner
+     * the provider refuses third-party access. A cancelled race loser returns
+     * to NOT_FETCHED. The winner
      * also arrives through [callback], so the lyrics pane and the picker
      * cannot disagree about who won. Both passes of a romanised retry report
-     * into the same stream, each source once per state.
+     * into the same stream, each source once per attempt.
      *
      * [onSourceState] fires from the repository's provider jobs — background,
      * concurrently — so the host must hop to its main actor before touching
@@ -64,22 +62,10 @@ object LyricsBridge {
         onSourceState: SourceStateCallback,
     ) {
         scope.launch {
-            // The repository fires started and result from the provider job
-            // itself — concurrently, on Dispatchers.Default — so the dedupe
-            // books sit behind a mutex; each source is reported once per
-            // state, first answer wins.
-            val lock = Mutex()
-            val started = mutableSetOf<String>()
-            val settled = mutableSetOf<String>()
-            suspend fun report(source: LyricsSource, state: LyricsProviderState, lines: List<LyricLineDto> = emptyList()) {
-                val fresh = lock.withLock {
-                    when (state) {
-                        LyricsProviderState.FETCHING -> started.add(source.name)
-                        LyricsProviderState.FOUND, LyricsProviderState.NOT_FOUND, LyricsProviderState.BLOCKED -> settled.add(source.name)
-                        LyricsProviderState.NOT_FETCHED -> false
-                    }
-                }
-                if (fresh) onSourceState.onSourceState(source.name, source.label, state, lines)
+            // Each pass starts a single job per provider. A retry needs a
+            // fresh result even if that provider missed in the first pass.
+            fun report(source: LyricsSource, state: LyricsProviderState, lines: List<LyricLineDto> = emptyList()) {
+                onSourceState.onSourceState(source.name, source.label, state, lines)
             }
             val (source, lines) = runCatching {
                 lookup(
@@ -200,20 +186,24 @@ object LyricsBridge {
 
         // F13: Romanised second pass if title or artist contain non-Latin characters
         // (Japanese, Korean, Chinese, Cyrillic, etc.) and no lyrics were found under native script.
-        if (title.any { isNonLatinLetter(it) } || artist.any { isNonLatinLetter(it) }) {
+        val retrySources = LyricsRepository.textSearchSources(sources)
+        if (retrySources.isNotEmpty() && (title.any { isNonLatinLetter(it) } || artist.any { isNonLatinLetter(it) })) {
             val romanizedTitle = LyricsTranslation.romanizeText(title) ?: title
             val romanizedArtist = LyricsTranslation.romanizeText(artist) ?: artist
             if (romanizedTitle != title || romanizedArtist != artist) {
-                com.music.bitchord.data.DebugLog.d("lyrics F13: retrying with romanised query '$romanizedTitle' - '$romanizedArtist'")
                 val secondPass = LyricsRepository.lyrics(
                     videoId = "", // videoId was for native; empty forces provider text search
                     title = romanizedTitle,
                     artist = romanizedArtist,
                     durationMs = durationMs,
                     album = album,
-                    sources = sources,
+                    sources = retrySources,
                     order = AppSettings.lyricsSourceOrderList(),
                     prioritizeSyllableSync = AppSettings.prioritizeSyllableSync.value,
+                    onSourceStarted = onSourceStarted,
+                    onSourceResult = onSourceResult,
+                    onSourceCancelled = onSourceCancelled,
+                    onSourceBlocked = onSourceBlocked,
                 )
                 if (secondPass != null && secondPass.lines.isNotEmpty()) {
                     return secondPass.source to secondPass.lines

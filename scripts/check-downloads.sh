@@ -3,12 +3,18 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d)"
 fixture_pid=''
-trap 'cp "$WORK/server.log" /tmp/bitchord-download-fixture-last.log 2>/dev/null || true; if [ -n "$fixture_pid" ]; then kill "$fixture_pid" 2>/dev/null || true; wait "$fixture_pid" 2>/dev/null || true; fi; rm -rf "$WORK"' EXIT
+trap 'if [ -n "$fixture_pid" ]; then kill "$fixture_pid" 2>/dev/null || true; wait "$fixture_pid" 2>/dev/null || true; fi; rm -rf -- "$WORK"' EXIT
 python3 "$ROOT/scripts/downloads-verify/network_fixture.py" "$WORK/port" > "$WORK/server.log" 2>&1 &
 fixture_pid=$!
-for attempt in $(seq 1 100); do [ -f "$WORK/port" ] && break; sleep 0.05; done
-test -f "$WORK/port"
-export BITCHORD_DOWNLOAD_TEST_BASE_URL="http://127.0.0.1:$(cat "$WORK/port")"
+for attempt in $(seq 1 100); do
+  kill -0 "$fixture_pid" 2>/dev/null || exit 2
+  [ -s "$WORK/port" ] && break
+  sleep 0.05
+done
+test -s "$WORK/port"
+port="$(cat "$WORK/port")"
+[[ "$port" =~ ^[0-9]+$ ]] && (( port > 0 && port <= 65535 )) || exit 2
+export BITCHORD_DOWNLOAD_TEST_BASE_URL="http://127.0.0.1:$port"
 # Compile the production queue model without pulling the entire UI into this harness.
 python3 - "$ROOT" "$WORK" <<'PY'
 import sys
@@ -26,6 +32,7 @@ xcrun swiftc -module-cache-path "$WORK/modules" -parse-as-library -o "$WORK/veri
  "$ROOT/AppleApp/Sources/PlaybackSession/DownloadStore.swift" \
  "$ROOT/AppleApp/Sources/PlaybackSession/DownloadActivity.swift" \
  "$ROOT/AppleApp/Sources/PlaybackSession/AudioDownloadContainer.swift" \
+ "$ROOT/AppleApp/Sources/PlaybackSession/VideoRangeDelivery.swift" \
  "$ROOT/AppleApp/Sources/PlaybackSession/StreamFileCache.swift" \
  "$ROOT/AppleApp/Sources/PlaybackSession/CanvasMediaRequest.swift" \
  "$ROOT/AppleApp/Sources/PlaybackSession/FileDownloadTransport.swift" \
@@ -39,4 +46,6 @@ xcrun swiftc -module-cache-path "$WORK/modules" -parse-as-library -o "$WORK/veri
  "$ROOT/scripts/downloads-verify/NetworkChecks.swift" \
  "$ROOT/scripts/downloads-verify/ArtworkChecks.swift" \
  "$ROOT/scripts/downloads-verify/main.swift"
+source "$ROOT/scripts/verification-home.sh"
+prepare_verification_home "$WORK"
 "$WORK/verify"

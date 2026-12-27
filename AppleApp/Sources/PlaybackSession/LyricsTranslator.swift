@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import BitChordShared
 
 /// Translation and romanisation of the lyric on screen.
@@ -63,17 +64,7 @@ final class LyricsTranslator {
     private(set) var outcome: Outcome = .idle
     private(set) var translatedLines: [LyricLineDto]?
 
-    /**
-     * Which side each line of the *original* was sung from, index for index.
-     *
-     * Held here rather than copied onto the translation, because the side is a
-     * property of the song and not of the translation — and because
-     * `LyricAlignment` is a Kotlin enum, which is not `Sendable` and so cannot be
-     * captured by the `@Sendable` completion that the translation arrives on. A
-     * plain `Bool` is, and "is this the second voice" is all the answer needs to
-     * be.
-     */
-    private var originalSides: [Bool] = []
+    @ObservationIgnored private var generation: UInt64 = 0
 
     private var translateLanguages: [Language] = []
     private var romanizeLanguages: [Language] = []
@@ -116,14 +107,11 @@ final class LyricsTranslator {
         lines: [LyricLineDto],
         then: @escaping ([LyricLineDto]?) -> Void,
     ) {
-        originalSides = lines.map { $0.alignment == .end }
-        guard !lines.isEmpty else {
-            outcome = .unavailable
-            translatedLines = nil
-            then(nil)
-            return
-        }
-        guard let document = encode(lines) else {
+        generation &+= 1
+        let request = generation
+        let lineCount = lines.count
+        translatedLines = nil
+        guard !lines.isEmpty, let document = encode(lines) else {
             outcome = .unavailable
             then(nil)
             return
@@ -131,9 +119,15 @@ final class LyricsTranslator {
         outcome = .working
         let settle: @Sendable (String, String, String, Bool) -> Void = { status, body, language, cached in
             Task { @MainActor in
+                guard request == self.generation else { return }
                 switch status {
                 case "translated":
-                    let decoded = self.decode(body)
+                    guard let decoded = self.decode(body), decoded.count == lineCount else {
+                        self.outcome = .unavailable
+                        then(nil)
+                        return
+                    }
+                    self.translatedLines = decoded
                     self.outcome = .done(language: language, fromCache: cached)
                     then(decoded)
                 case "same":
@@ -170,6 +164,7 @@ final class LyricsTranslator {
 
     /// Back to the lyric as fetched.
     func reset() {
+        generation &+= 1
         translatedLines = nil
         outcome = .idle
     }
@@ -222,7 +217,9 @@ final class LyricsTranslator {
     private final class Line: Codable {
         var timeMs: Int64
         var text: String
-        var words: [Word]
+        // Kotlin serialization omits fields equal to their defaults.
+        var words: [Word]?
+        var alignment: String?
         var sungUntilMs: Int64?
         var background: Line?
 
@@ -241,6 +238,7 @@ final class LyricsTranslator {
         init(from line: LyricLineDto) {
             timeMs = line.timeMs
             text = line.text
+            alignment = line.alignment == .end ? "End" : "Start"
             words = line.words.map {
                 Word(startMs: $0.startMs, endMs: $0.endMs, text: $0.text)
             }
@@ -252,16 +250,12 @@ final class LyricsTranslator {
             LyricLineDto(
                 timeMs: timeMs,
                 text: text,
-                words: words.map {
+                words: (words ?? []).map {
                     LyricWordDto(startMs: $0.startMs, endMs: $0.endMs, text: $0.text)
                 },
                 sungUntilMs: sungUntilMs.map { KotlinLong(value: $0) },
                 background: background?.toModel(),
-                // Left on the default side deliberately. A translation is drawn
-                // under its original and is looked up by index, so the side comes
-                // from the original at display time — see `translatedLines`. It is
-                // a property of who was singing, and only the original knows.
-                alignment: LyricAlignment.start
+                alignment: alignment == "End" ? LyricAlignment.end : LyricAlignment.start
             )
         }
     }

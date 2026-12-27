@@ -46,12 +46,24 @@ class SourceRegistryColdStartTest {
             val listing = Json.decodeFromString<ConfigListing>(assertNotNull(document))
             assertEquals(stored.map { it.id }, listing.sources.filter { it.kind == "ADDON" }.map { it.id })
             assertEquals(stored.map { it.baseUrl }, listing.sources.filter { it.kind == "ADDON" }.map { it.baseUrl })
+            for (source in stored) {
+                assertEquals(source.baseUrl, secrets[SourceRegistry.secretAccount(source.id)])
+                assertFalse(PlatformSettings.getString("sources", "").contains(source.baseUrl))
+            }
 
             val extra = SourceConfig(id = "cold-extra", kind = SourceKind.ADDON, baseUrl = "https://extra.invalid")
             SourceRegistry.add(extra)
             assertEquals(stored.map { it.id } + extra.id,
                 SourceRegistry.configs.value.filter { it.kind == SourceKind.ADDON }.map { it.id })
+            assertEquals(extra.baseUrl, secrets[SourceRegistry.secretAccount(extra.id)])
+            assertFalse(PlatformSettings.getString("sources", "").contains(extra.baseUrl))
+            val changed = extra.copy(baseUrl = "https://extra.invalid/u/changed")
+            SourceRegistry.update(changed)
+            assertEquals(changed.baseUrl, secrets[SourceRegistry.secretAccount(extra.id)])
+            assertEquals(changed.baseUrl, SourceRegistry.config(extra.id)?.baseUrl)
+            assertFalse(PlatformSettings.getString("sources", "").contains(changed.baseUrl))
             SourceRegistry.remove(extra.id)
+            assertNull(secrets[SourceRegistry.secretAccount(extra.id)])
             assertEquals(stored.map { it.id },
                 SourceRegistry.configs.value.filter { it.kind == SourceKind.ADDON }.map { it.id })
         } finally {

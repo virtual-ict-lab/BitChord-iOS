@@ -28,6 +28,10 @@ struct WebDavLibraryView: View {
             }
             #endif
             .task(id: store.configurationRevision) { await store.load(force: true) }
+            .onChange(of: store.configurationRevision) { _, _ in
+                activeConflict = nil
+                reviewedConflicts.removeAll()
+            }
             .refreshable { await store.load(force: true) }
     }
 
@@ -66,20 +70,22 @@ struct WebDavLibraryView: View {
     }
 
     private var list: some View {
-        List {
+        let currentConflicts = conflicts
+        return List {
             Section {
                 header
             }
-            if !conflicts.isEmpty {
+            if !currentConflicts.isEmpty {
                 Section {
                     Button {
-                        activeConflict = conflicts.first
+                        reviewedConflicts.removeAll()
+                        activeConflict = currentConflicts.first
                     } label: {
                         HStack {
                             Image(systemName: "exclamationmark.triangle")
                                 .foregroundStyle(.orange)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(conflictTitle)
+                                Text(currentConflicts.count == 1 ? "1 track in two places" : "\(currentConflicts.count) tracks in two places")
                                     .foregroundStyle(.primary)
                                 Text("Same song in Downloads and on this share. Choose which copy wins.")
                                     .font(.caption)
@@ -119,12 +125,16 @@ struct WebDavLibraryView: View {
         .sheet(item: $activeConflict) { conflict in
             WebDavConflictAlert(
                 conflict: conflict,
-                rest: conflicts.filter { $0.id != conflict.id },
-                onDone: { next in activeConflict = next }
+                rest: currentConflicts.filter { $0.id != conflict.id && !reviewedConflicts.contains($0.id) },
+                onDone: { next in
+                    reviewedConflicts.insert(conflict.id)
+                    activeConflict = next
+                }
             )
         }
     }
     @State private var activeConflict: WebDavConflict?
+    @State private var reviewedConflicts = Set<String>()
 
     /// Every local download that names the same song as a remote track.
     ///
@@ -134,12 +144,9 @@ struct WebDavLibraryView: View {
     private var conflicts: [WebDavConflict] {
         WebDavConflictDetector.conflicts(
             remote: store.albums.flatMap(\.songs),
-            local: DownloadStore.shared.items
+            local: DownloadStore.shared.items,
+            shareRoot: store.url
         )
-    }
-
-    private var conflictTitle: String {
-        conflicts.count == 1 ? "1 track in two places" : "\(conflicts.count) tracks in two places"
     }
 
     /// Which share this is, and how much of it there is.
@@ -220,57 +227,128 @@ private struct AlbumHeader: View {
 
 // MARK: - Sync conflicts
 
-/// One song living in two libraries: a finished download on this device and a
-/// track on the configured WebDAV share.
-///
-/// Upstream meets this as a name clash mid-upload (`WebDavConflictAlert`) with
-/// three outcomes. There is no upload path on this platform, so the clash is
-/// met where the two copies are both visible — this library — and the data is
-/// the real thing on both sides: the remote album the share filed the track
-/// under, and the local file's size and modification date read off the disk.
-struct WebDavConflict: Identifiable, Equatable {
+/// Metadata shown to the listener and rechecked before removing a download.
+struct WebDavConflict: Identifiable, Hashable {
     /// Remote track id + local path: the two provenances that make it a clash.
     let id: String
     let title: String
     let artist: String
+    let localAlbum: String
+    let remoteArtist: String
     let remoteAlbum: String?
+    let remoteID: String
     let localPath: String
     let localSize: Int64?
     let localModified: Date?
+    let localFileNumber: UInt64?
+    let exactMetadata: Bool
 }
 
-/// The clash detector: same song, two libraries.
-///
-/// Matched on normalized title plus artist — case, diacritics and punctuation
-/// folded away, because "Café" on the share and "Cafe (Remastered)"... no:
-/// only true normalizations match, never guesses. A featured-artist credit in
-/// one library and not the other is still the same song when the title agrees
-/// and both artists name the same lead, which is why the artist half matches on
-/// containment rather than equality.
+/// A possible match can be reviewed individually. Batch deletion requires a
+/// one-to-one match with complete, equal titles, artist credits and albums.
 enum WebDavConflictDetector {
-    static func conflicts(remote: [Song], local: [DownloadedTrack]) -> [WebDavConflict] {
+    private static let missingArtists: Set<String> = [
+        "", "unknown", "unknown artist", "unknown artists", "不明", "不明なアーティスト", "アーティスト不明"
+    ]
+    private static let missingAlbums: Set<String> = [
+        "", "unknown", "unknown album", "不明", "不明なアルバム", "アルバム不明"
+    ]
+    private static let missingTitles: Set<String> = [
+        "", "unknown", "unknown song", "unknown title", "unknown track", "不明", "不明な曲", "不明なタイトル"
+    ]
+
+    static func conflicts(
+        remote: [Song], local: [DownloadedTrack], shareRoot: String = "",
+        attributes: (String) -> [FileAttributeKey: Any]? = { try? FileManager.default.attributesOfItem(atPath: $0) }
+    ) -> [WebDavConflict] {
+        guard !local.isEmpty else { return [] }
+        let byTitle = Dictionary(grouping: remote) { normalize($0.title) }
         var out: [WebDavConflict] = []
         for item in local {
             let localTitle = normalize(item.title)
-            guard !localTitle.isEmpty else { continue }
+            guard !missingTitles.contains(localTitle) else { continue }
             let localArtist = normalize(item.artist)
-            guard let match = remote.first(where: { song in
-                normalize(song.title) == localTitle && artistsAgree(localArtist, normalize(song.artist))
-            }) else { continue }
-            let attributes = try? FileManager.default.attributesOfItem(atPath: item.path)
-            let size = (attributes?[.size] as? NSNumber)?.int64Value
-            let modified = attributes?[.modificationDate] as? Date
+            guard !missingArtists.contains(localArtist), let songs = byTitle[localTitle] else { continue }
+            let album = normalize(item.album)
+            let hasAlbum = !missingAlbums.contains(album)
+            let candidates = songs.filter { song in
+                guard artistsAgree(localArtist, normalize(song.artist)) else { return false }
+                let remoteAlbum = normalizedAlbum(song, shareRoot: shareRoot)
+                return !hasAlbum || missingAlbums.contains(remoteAlbum) || remoteAlbum == album
+            }
+            // Never select the first of several possible recordings.
+            guard candidates.count == 1, let match = candidates.first else { continue }
+            let metadata = attributes(item.path)
+            if let type = metadata?[.type] as? FileAttributeType, type != .typeRegular { continue }
+            let size = (metadata?[.size] as? NSNumber)?.int64Value
+            let modified = metadata?[.modificationDate] as? Date
+            let exact = hasAlbum && normalizedAlbum(match, shareRoot: shareRoot) == album &&
+                sameLabel(item.album, match.albumName ?? "") && sameLabel(item.title, match.title) &&
+                sameLabel(item.artist, match.artist) && localArtist != "various artists"
             out.append(WebDavConflict(
                 id: "\(match.videoId)|\(item.path)",
                 title: item.title,
                 artist: item.artist,
+                localAlbum: item.album,
+                remoteArtist: match.artist,
                 remoteAlbum: match.albumName,
+                remoteID: match.videoId,
                 localPath: item.path,
                 localSize: size,
-                localModified: modified
+                localModified: modified,
+                localFileNumber: (metadata?[.systemFileNumber] as? NSNumber)?.uint64Value,
+                exactMetadata: exact
             ))
         }
         return out.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    }
+
+    static func canDeleteTogether(_ conflicts: [WebDavConflict]) -> Bool {
+        !conflicts.isEmpty && conflicts.allSatisfy {
+            $0.exactMetadata && ($0.localSize ?? 0) > 0 && $0.localModified != nil
+        } && Set(conflicts.map(\.remoteID)).count == conflicts.count &&
+            Set(conflicts.map(\.localPath)).count == conflicts.count
+    }
+
+    static func deletionTargets(
+        _ conflict: WebDavConflict, rest: [WebDavConflict], current: [WebDavConflict], batch: Bool
+    ) -> [WebDavConflict] {
+        let targets = batch ? [conflict] + rest : [conflict]
+        let existing = Set(current)
+        guard targets.allSatisfy(existing.contains) else { return [] }
+        guard batch else { return targets }
+        let ids = Set(targets.map(\.remoteID))
+        guard canDeleteTogether(targets),
+              current.filter({ ids.contains($0.remoteID) }).count == targets.count else { return [] }
+        return targets
+    }
+
+    private static func normalizedAlbum(_ song: Song, shareRoot: String) -> String {
+        // A file uploaded directly to the configured share only inherits that
+        // share's folder name. It supplies no independent album information.
+        if song.videoId.hasPrefix("webdav:"), let root = URL(string: shareRoot), !shareRoot.isEmpty,
+           let file = URL(string: String(song.videoId.dropFirst("webdav:".count))),
+           file.deletingLastPathComponent().path == root.path { return "" }
+        return normalize(song.albumName ?? "")
+    }
+
+    private static func sameLabel(_ a: String, _ b: String) -> Bool {
+        a.trimmingCharacters(in: .whitespacesAndNewlines)
+            .caseInsensitiveCompare(b.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
+    }
+
+    /// A busy file can remain queued for deletion. Only a confirmed absence of a
+    /// previously readable file counts as a completed deletion.
+    static func removalCompleted(_ conflict: WebDavConflict) -> Bool {
+        guard conflict.localSize != nil else { return false }
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: conflict.localPath)
+            return false
+        } catch let error as CocoaError {
+            return error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile
+        } catch {
+            return false
+        }
     }
 
     static func normalize(_ raw: String) -> String {
@@ -281,9 +359,12 @@ enum WebDavConflictDetector {
     }
 
     private static func artistsAgree(_ local: String, _ remote: String) -> Bool {
-        if local.isEmpty || remote.isEmpty { return true }
+        guard !missingArtists.contains(local), !missingArtists.contains(remote) else { return false }
         if local == remote { return true }
-        return local.contains(remote) || remote.contains(local)
+        // Only an explicit guest credit can extend a name for manual review.
+        return [" feat ", " ft ", " featuring "].contains {
+            remote.hasPrefix(local + $0) || local.hasPrefix(remote + $0)
+        }
     }
 }
 
@@ -303,49 +384,18 @@ struct WebDavConflictAlert: View {
     @Environment(ToastCenter.self) private var toast
     @State private var applyToAll = false
 
+    private var batchSelected: Bool { applyToAll && !rest.isEmpty }
+    private var needsIndividualReview: Bool {
+        batchSelected && !WebDavConflictDetector.canDeleteTogether([conflict] + rest)
+    }
+
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("“\(conflict.title)” is in two places")
-                    .font(.headline)
-                Text("This download and a track on your WebDAV share name the same song.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Group {
-                    HStack {
-                        Text("On this device").foregroundStyle(.secondary)
-                        Spacer()
-                        Text(localDetail).monospacedDigit()
-                    }
-                    HStack {
-                        Text("On the share").foregroundStyle(.secondary)
-                        Spacer()
-                        Text(remoteDetail)
-                    }
-                }
-                .font(.subheadline)
-                if !rest.isEmpty {
-                    Toggle("Apply to all \(rest.count + 1) conflicts", isOn: $applyToAll)
-                        .font(.subheadline)
-                }
-                Spacer(minLength: 8)
-                Button("Keep Both") {
-                    toast.show("Kept both copies of “\(conflict.title)”")
-                    advance(deletingLocal: false, applyEverywhere: true)
-                }
-                .buttonStyle(.borderedProminent)
-                .frame(maxWidth: .infinity)
-                Button("Keep Remote — Delete Local Copy", role: .destructive) {
-                    advance(deletingLocal: true, applyEverywhere: applyToAll)
-                }
-                .buttonStyle(.bordered)
-                .frame(maxWidth: .infinity)
-                Button("Skip", role: .cancel) {
-                    advance(deletingLocal: false, applyEverywhere: applyToAll)
-                }
-                .frame(maxWidth: .infinity)
+            ScrollView {
+                reviewContent
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(20)
             }
-            .padding(20)
             .navigationTitle("Sync Conflict")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -356,8 +406,57 @@ struct WebDavConflictAlert: View {
         #endif
     }
 
+    private var reviewContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("“\(conflict.title)” is in two places")
+                .font(.headline)
+            Text("This download and a track on your WebDAV share name the same song.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Group {
+                HStack {
+                    Text("On this device").foregroundStyle(.secondary)
+                    Spacer()
+                    Text(localDetail).monospacedDigit()
+                }
+                HStack {
+                    Text("On the share").foregroundStyle(.secondary)
+                    Spacer()
+                    Text(remoteDetail)
+                }
+            }
+            .font(.subheadline)
+            if !rest.isEmpty {
+                Toggle("Apply to all \(rest.count + 1) conflicts", isOn: $applyToAll)
+                    .font(.subheadline)
+                if needsIndividualReview {
+                    Text("Review these downloads individually before deleting local copies.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 8)
+            Button("Keep Both") {
+                toast.show("Kept both copies of “\(conflict.title)”")
+                advance(deletingLocal: false, applyEverywhere: batchSelected)
+            }
+            .buttonStyle(.borderedProminent)
+            .frame(maxWidth: .infinity)
+            Button("Keep Remote — Delete Local Copy", role: .destructive) {
+                advance(deletingLocal: true, applyEverywhere: batchSelected)
+            }
+            .disabled(needsIndividualReview)
+            .buttonStyle(.bordered)
+            .frame(maxWidth: .infinity)
+            Button("Skip", role: .cancel) {
+                advance(deletingLocal: false, applyEverywhere: batchSelected)
+            }
+            .frame(maxWidth: .infinity)
+        }
+    }
+
     private var localDetail: String {
-        var parts: [String] = []
+        var parts = [conflict.artist, conflict.localAlbum].filter { !$0.isEmpty }
         if let size = conflict.localSize {
             parts.append(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
         }
@@ -368,28 +467,35 @@ struct WebDavConflictAlert: View {
     }
 
     private var remoteDetail: String {
-        conflict.remoteAlbum ?? "On the share"
+        [conflict.remoteArtist, conflict.remoteAlbum ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     /// Resolve this conflict and, when asked, the rest behind it.
     ///
-    /// Keeping both is a no-op whatever the toggle says — coexistence needs no
-    /// work — so Apply to All only carries deletions and skips. Deletion is the
-    /// real file removal plus a Downloads refresh, which is also what makes the
-    /// resolved rows disappear from the list behind this sheet.
+    /// The downloads store owns deletion, including playback leases and sidecars.
     private func advance(deletingLocal: Bool, applyEverywhere: Bool) {
-        let targets = applyEverywhere && deletingLocal ? [conflict] + rest : [conflict]
         if deletingLocal {
-            var removed = 0
-            for target in targets {
-                if (try? FileManager.default.removeItem(atPath: target.localPath)) != nil {
-                    removed += 1
-                }
+            let downloads = DownloadStore.shared
+            let share = WebDavStore.shared
+            let current = WebDavConflictDetector.conflicts(
+                remote: share.albums.flatMap(\.songs), local: downloads.items, shareRoot: share.url
+            )
+            let targets = WebDavConflictDetector.deletionTargets(
+                conflict, rest: rest, current: current, batch: applyEverywhere
+            )
+            guard !targets.isEmpty else {
+                toast.show("Review these downloads individually before deleting local copies.", kind: .info)
+                onDone(nil)
+                return
             }
-            DownloadStore.shared.refresh()
-            toast.show(removed == 1
-                ? "Deleted the local copy of “\(conflict.title)”"
-                : "Deleted \(removed) local copies")
+            downloads.delete(Set(targets.map(\.localPath)))
+            if targets.allSatisfy(WebDavConflictDetector.removalCompleted) {
+                toast.show(targets.count == 1
+                    ? "Deleted the local copy of “\(conflict.title)”"
+                    : "Deleted \(targets.count) local copies")
+            } else {
+                toast.show("Some local copies are still on this device. Check Downloads.", kind: .info)
+            }
         }
         if applyEverywhere {
             onDone(nil)

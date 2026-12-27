@@ -91,6 +91,20 @@ private func until(_ check: () async -> Bool) async throws {
     }
 
     static func rangeChecks() async throws {
+        let known = VideoRangeDelivery.contentRange("Bytes 42-45/100")
+        expect(known?.start == 42 && known?.end == 45 && known?.total == 100, "valid Content-Range rejected")
+        let unknown = VideoRangeDelivery.contentRange("bytes 0-3/*")
+        expect(unknown?.end == 3 && unknown?.total == nil, "unknown-length response rejected")
+        for field in ["", "bytes 4-0/5", "bytes 0-5/5", "bytes 0-3/-4", "bytes 0-3/", "bytes 0-3//5",
+                      "bytes 0-3/9223372036854775808", "bytes -1-3/5", "bytes +0-3/5", "other 0-3/5"] {
+            expect(VideoRangeDelivery.contentRange(field) == nil, "malformed Content-Range accepted")
+        }
+        expect(!VideoRangeDelivery.allowsSource(URL(fileURLWithPath: "/tmp/example")), "non-network media source accepted")
+        expect(!VideoRangeDelivery.allowsSource(URL(string: "http://example.invalid/video")!), "plaintext external video accepted")
+        expect(!VideoRangeDelivery.allowsSource(URL(string: "https://name@example.invalid/video")!), "URL userinfo accepted")
+        expect(VideoRangeDelivery.publicHeaders(["User-Agent": "fixture", "Range": "bytes=0-1"]), "public media headers refused")
+        expect(!VideoRangeDelivery.publicHeaders(["AUTHORIZATION": "fixture"]), "private headers passed to automatic redirects")
+
         let gate = Gate(); let state = State()
         let task = Task {
             var output = Data()
@@ -133,10 +147,11 @@ private func until(_ check: () async -> Bool) async throws {
     static func indexChecks() async throws {
         checkIndexBoundaries()
         let head = makeIndex(); let state = State()
+        let validRange = ["Content-Range": "bytes 0-\(head.count - 1)/\(head.count + 2500)"]
         let cache = VideoIndexCache(fetch: { request in
             state.add("requests")
             try await Task.sleep(for: .milliseconds(120))
-            return (head, HTTPURLResponse(url: request.url!, statusCode: 206, httpVersion: nil, headerFields: [:])!)
+            return (head, HTTPURLResponse(url: request.url!, statusCode: 206, httpVersion: nil, headerFields: validRange)!)
         })
         let source = URL(string: "https://example.invalid/video")!
         let began = Date()
@@ -160,10 +175,41 @@ private func until(_ check: () async -> Bool) async throws {
         do { _ = try await malformed.index(source: source, headers: [:]); fatalError("invalid MP4 index accepted") }
         catch is URLError {}
         let complete = VideoIndexCache(fetch: { request in
-            (head, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: [:])!)
+            (head + Data(repeating: 0, count: 2500),
+             HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: [:])!)
         })
         let completeIndex = try await complete.index(source: source, headers: [:])
         expect(completeIndex == a, "small full-body MP4 fallback stopped parsing its valid index")
+        let partial = VideoIndexCache(fetch: { request in
+            let body = head + Data(repeating: 0, count: 2500)
+            return (body, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                headerFields: ["Content-Range": "bytes 0-\(body.count - 1)/\(body.count + 100)"])!)
+        })
+        do { _ = try await partial.index(source: source, headers: [:]); fatalError("partial 200 accepted as complete MP4") }
+        catch is URLError {}
+        for field in ["bytes 1-\(head.count)/4096", "bytes 0-\(head.count)/4096", "bytes 0-\(head.count - 1)/\(head.count)"] {
+            let invalid = VideoIndexCache(fetch: { request in
+                (head, HTTPURLResponse(url: request.url!, statusCode: 206, httpVersion: nil, headerFields: ["Content-Range": field])!)
+            })
+            do { _ = try await invalid.index(source: source, headers: [:]); fatalError("inconsistent startup index accepted") }
+            catch is URLError {}
+        }
+        let cancellable = VideoIndexCache(fetch: { request in
+            state.add("index-attempt")
+            if state.get("index-attempt") == 1 {
+                do { try await Task.sleep(for: .seconds(10)) }
+                catch { state.add("cancelled"); throw error }
+            }
+            return (head, HTTPURLResponse(url: request.url!, statusCode: 206, httpVersion: nil, headerFields: validRange)!)
+        })
+        let obsolete = Task { try await cancellable.index(source: source, headers: [:]) }
+        try await until { state.get("index-attempt") == 1 }
+        obsolete.cancel()
+        do { _ = try await obsolete.value; fatalError("cancelled startup probe returned data") }
+        catch is CancellationError {}
+        try await until { state.get("cancelled") == 1 }
+        let replacement = try await cancellable.index(source: source, headers: [:])
+        expect(replacement == a && state.get("index-attempt") == 2, "cancellation poisoned a new startup probe")
         print(String(format: "PASS shared startup index, credential isolation, eviction, malformed-index fallback; fixture cold %.1f ms, warm %.3f ms", cold * 1000, warmSeconds * 1000))
     }
 
@@ -208,7 +254,7 @@ private func until(_ check: () async -> Bool) async throws {
             let first = Int(pieces[0])!; let last = min(Int(pieces[1])!, input.count - 1)
             try await Task.sleep(for: .milliseconds(first == chunk ? 30 : 5))
             return (input.subdata(in: first..<last+1), HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil,
-                headerFields: ["Content-Range": "bytes \(first)-\(last)/\(input.count)"])!)
+                headerFields: ["Content-Range": "bytes \(first)-\(last)/\(input.count)", "ETag": "\"same\""])!)
         })
         let written = try Data(contentsOf: destination)
         expect(written == input, "parallel alignment download corrupted recording bytes")
@@ -226,7 +272,87 @@ private func until(_ check: () async -> Bool) async throws {
             })
             fatalError("truncated recording was published")
         } catch is URLError {}
-        expect(!FileManager.default.fileExists(atPath: bad.path) && !FileManager.default.fileExists(atPath: bad.path + ".part"), "failed alignment download left a usable partial file")
+        expect(!FileManager.default.fileExists(atPath: bad.path), "failed alignment download left a usable partial file")
+        let original = Data([7, 8, 9])
+        try original.write(to: bad)
+        for scenario in ["wrong-start", "wrong-second-range", "changed-length", "changed-recording"] {
+            do {
+                try await VideoAudioDownloader.download(source: url, headers: [:], to: bad, fetch: { request in
+                    let first = request.value(forHTTPHeaderField: "Range") == "bytes=0-\(chunk - 1)"
+                    let offset = (first ? 0 : chunk) + ((scenario == "wrong-start" && first) ||
+                        (scenario == "wrong-second-range" && !first) ? 1 : 0)
+                    let total = 2 * chunk + (scenario == "changed-length" && !first ? 1 : 0)
+                    let changed = scenario == "changed-recording" && !first
+                    return (Data(repeating: changed ? 1 : 0, count: chunk), HTTPURLResponse(url: url, statusCode: 206,
+                        httpVersion: nil, headerFields: [
+                            "Content-Range": "bytes \(offset)-\(offset + chunk - 1)/\(total)",
+                            "ETag": changed ? "\"second\"" : "\"first\""
+                        ])!)
+                })
+                fatalError("inconsistent alignment range published: \(scenario)")
+            } catch is URLError {}
+            let preserved = try Data(contentsOf: bad)
+            expect(preserved == original, "failed replacement destroyed a previous recording")
+        }
+        let unknownLength = directory.appendingPathComponent("unknown-length")
+        try await VideoAudioDownloader.download(source: url, headers: [:], to: unknownLength, fetch: { _ in
+            (Data([0, 1, 2, 3]), HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil,
+                headerFields: ["Content-Range": "bytes 0-3/*"])!)
+        })
+        let unknownData = try Data(contentsOf: unknownLength)
+        expect(unknownData == Data([0, 1, 2, 3]), "unknown-size short final range was rejected")
+        let prefix = Data(repeating: 5, count: chunk)
+        for scenario in ["partial-200", "early-416", "changed-total", "missing-tail"] {
+            do {
+                try await VideoAudioDownloader.download(source: url, headers: [:], to: bad, fetch: { request in
+                    let field = request.value(forHTTPHeaderField: "Range")
+                    if scenario == "partial-200" {
+                        return (prefix, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                            headerFields: ["Content-Range": "bytes 0-\(chunk - 1)/\(chunk * 2)"])!)
+                    }
+                    if field == "bytes=0-\(chunk - 1)" {
+                        return (prefix, HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil,
+                            headerFields: ["Content-Range": "bytes 0-\(chunk - 1)/*"])!)
+                    }
+                    if scenario == "early-416" {
+                        return (Data(), HTTPURLResponse(url: url, statusCode: 416, httpVersion: nil,
+                            headerFields: ["Content-Range": "bytes */\(chunk * 2)"])!)
+                    }
+                    if field == "bytes=\(chunk)-\(chunk * 2 - 1)" {
+                        return (prefix, HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil,
+                            headerFields: ["Content-Range": "bytes \(chunk)-\(chunk * 2 - 1)/\(chunk * 3)"])!)
+                    }
+                    let total = scenario == "missing-tail" ? "*" : "\(chunk * 2 + 1)"
+                    return (Data([1]), HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil,
+                        headerFields: ["Content-Range": "bytes \(chunk * 2)-\(chunk * 2)/\(total)"])!)
+                })
+                fatalError("incomplete recording accepted for \(scenario)")
+            } catch is URLError {}
+            let preserved = try Data(contentsOf: bad)
+            expect(preserved == original, "unknown-length failure replaced an existing recording")
+        }
+        for knownOnSecondRange in [true, false] {
+            try await VideoAudioDownloader.download(source: url, headers: [:], to: unknownLength, fetch: { request in
+                let field = request.value(forHTTPHeaderField: "Range")
+                if field == "bytes=0-\(chunk - 1)" {
+                    return (prefix, HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil,
+                        headerFields: ["Content-Range": "bytes 0-\(chunk - 1)/*"])!)
+                }
+                if field == "bytes=\(chunk)-\(chunk * 2 - 1)" {
+                    let total = knownOnSecondRange ? "\(chunk * 2)" : "*"
+                    return (prefix, HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil,
+                        headerFields: ["Content-Range": "bytes \(chunk)-\(chunk * 2 - 1)/\(total)"])!)
+                }
+                expect(!knownOnSecondRange, "reader fetched beyond a known end")
+                return (Data(), HTTPURLResponse(url: url, statusCode: 416, httpVersion: nil,
+                    headerFields: ["Content-Range": "bytes */\(chunk * 2)"])!)
+            })
+            let exact = try Data(contentsOf: unknownLength)
+            expect(exact == prefix + prefix, "exact multiple of a chunk lost its last bytes")
+        }
+        print("PASS unknown-length audio respects later totals, checks EOF, and preserves previous recordings")
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        expect(!remaining.contains(where: { $0.hasSuffix(".part") }), "failed alignment download left a temporary file")
         print("PASS bounded parallel alignment downloads, ordered bytes, provider headers, full-body fallback, and failed-file cleanup")
     }
 

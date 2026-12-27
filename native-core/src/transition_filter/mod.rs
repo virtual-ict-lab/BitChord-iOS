@@ -99,8 +99,16 @@ impl TransitionFilter {
     /// Aims the filter. `low_pass_hz` at or above [`OPEN_HZ`] and
     /// `high_pass_hz` at or below [`OFF_HZ`] mean "not filtering".
     pub fn set_cutoffs(&mut self, low_pass_hz: f32, high_pass_hz: f32) {
-        self.target_low_pass_hz = low_pass_hz.clamp(MIN_HZ, OPEN_HZ);
-        self.target_high_pass_hz = high_pass_hz.clamp(OFF_HZ, MAX_HIGH_PASS_HZ);
+        self.target_low_pass_hz = if low_pass_hz.is_finite() {
+            low_pass_hz.clamp(MIN_HZ, OPEN_HZ)
+        } else {
+            OPEN_HZ
+        };
+        self.target_high_pass_hz = if high_pass_hz.is_finite() {
+            high_pass_hz.clamp(OFF_HZ, MAX_HIGH_PASS_HZ)
+        } else {
+            OFF_HZ
+        };
     }
 
     /// Parks both filters. Glided, not snapped.
@@ -275,6 +283,17 @@ mod tests {
 
     fn rms(buf: &[f32]) -> f32 {
         (buf.iter().map(|v| v * v).sum::<f32>() / buf.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn invalid_filter_cutoffs_return_to_bypass() {
+        let mut filter = TransitionFilter::new(2, 48_000);
+        filter.set_cutoffs(1_000.0, 200.0);
+        filter.set_cutoffs(f32::NAN, f32::INFINITY);
+        filter.flush();
+        assert_eq!(filter.target_low_pass_hz, OPEN_HZ);
+        assert_eq!(filter.target_high_pass_hz, OFF_HZ);
+        assert!(!filter.active());
     }
 
     #[test]

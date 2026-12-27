@@ -8,4 +8,6 @@ xcrun swiftc -parse-as-library -O -module-cache-path "$work/modules" -o "$work/v
  -F "$fw" -framework NativeCoreFFI -framework CoreAudio -framework AudioToolbox \
  "$repo/AppleApp/Generated/NativeCore.swift" "$repo/AppleApp/Sources/PlaybackSession/HeadphoneRouting.swift" \
  "$repo/AppleApp/Sources/PlaybackSession/PlaybackDebugLog.swift" "$repo/scripts/headphones-verify/main.swift"
+source "$repo/scripts/verification-home.sh"
+prepare_verification_home "$work"
 "$work/verify"

@@ -8,8 +8,8 @@
 # account rather than a broken rule — so the rule is compiled from the app's own
 # source and asked directly.
 #
-# The rule is "a sign-in has no exits": every web page loads in place, and only a
-# scheme that is not http(s) is refused. The harness also reads the sign-in view's
+# Secure web pages load in place. Other schemes and embedded credentials are
+# refused. The harness also reads the sign-in view's
 # source and asserts it contains no call that can open anything outside the app,
 # because the bug was not "the wrong host was allowed" — it was "there was a
 # branch here that opened things elsewhere", and a host-level check passes happily
@@ -22,10 +22,8 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-CHECK_DIR="${TMPDIR:-/tmp}/bitchord-signin-check"
-
-rm -rf "$CHECK_DIR"
-mkdir -p "$CHECK_DIR"
+CHECK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bitchord-signin-check.XXXXXXXX")" || exit 2
+trap 'rm -rf -- "$CHECK_DIR"' EXIT
 
 xcrun swiftc \
   -module-cache-path "$CHECK_DIR/modules" \

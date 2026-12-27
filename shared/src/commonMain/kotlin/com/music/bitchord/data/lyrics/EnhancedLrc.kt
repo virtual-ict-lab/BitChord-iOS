@@ -18,7 +18,7 @@ object EnhancedLrc {
         var offsetMs = 0L
         val rows = lrc.lineSequence().mapNotNull { raw ->
             OFFSET.find(raw)?.let { match ->
-                offsetMs = match.groupValues[1].toLongOrNull() ?: 0L
+                offsetMs = match.groupValues[1].toIntOrNull()?.toLong() ?: 0L
                 return@mapNotNull null
             }
             val match = LINE.matchEntire(raw.trim()) ?: return@mapNotNull null
@@ -29,6 +29,9 @@ object EnhancedLrc {
             Triple(timeMs, words.map { it to offsetMs }, body.replace(WORD, "").trim())
         }.sortedBy { it.first }.toList()
         if (rows.none { it.second.isNotEmpty() }) return emptyList()
+        // A second line stamp belongs to another occurrence. The regular
+        // reader expands those stamps and also bounds the expanded word runs.
+        if (rows.any { LrcLib.hasLineStamp(it.third) }) return LrcLib.parseLrc(lrc)
 
         val parsed = rows.mapIndexedNotNull { index, (timeMs, offsetWords, plain) ->
             val wordMatches = offsetWords.map { it.first }

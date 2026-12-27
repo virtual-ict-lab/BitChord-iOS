@@ -1,5 +1,6 @@
 package com.music.bitchord.data.remote
 
+import com.music.bitchord.data.http.CredentialPolicy
 import com.music.bitchord.data.http.Http
 import com.music.bitchord.data.http.RawHttpText
 
@@ -85,25 +86,77 @@ object WebDavClient {
         if (!WebDavConfig.isConfigured(root)) {
             return WebDavFailure.Address("That is not a server address.")
         }
-        val response = Http.requestRaw(
-            url = root,
-            method = "PROPFIND",
-            body = PROP_FIND_BODY,
-            headers = headersFor(username, password, depth = "0"),
-        )
+        val response = try {
+            propfind(root, headersFor(root, username, password, depth = "0"))
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: WebDavException) {
+            return WebDavFailure.Address(e.message ?: COULD_NOT_READ)
+        } catch (_: Exception) {
+            // The Swift bridge declares WebDavException only. Do not let a platform
+            // transport error cross that boundary, or expose its URL in the UI.
+            return WebDavFailure.Unreachable(COULD_NOT_READ)
+        }
         // 207 is the multistatus a real WebDAV server answers with. A plain 200 is
         // accepted because some proxies rewrite it, and a proxy in front of a
         // WebDAV server is not unusual.
-        if (response.status == 207 || response.status in 200..299) return null
-        return WebDavFailure.describe(response, "Server answered")
+        return listingFailure(response)
     }
+
+    private suspend fun propfind(url: String, headers: Map<String, String>): RawHttpText =
+        Http.requestRaw(url = url, method = "PROPFIND", body = PROP_FIND_BODY, headers = headers)
+
+    // A sign-in page or a proxy's HTML error with a 200 status is not an empty share.
+    internal fun listingFailure(response: RawHttpText): WebDavFailure? = when {
+        response.status !in 200..299 -> WebDavFailure.describe(response, COULD_NOT_READ)
+        !response.body.orEmpty().hasMultistatusEnvelope() ->
+            WebDavFailure.Address("That address is not a WebDAV share.")
+        else -> null
+    }
+
+    // A partial XML response can contain usable rows, but it cannot confirm
+    // a connection or replace an entire library. Check the document envelope
+    // before consuming rows, allowing an XML declaration and comments.
+    private fun String.hasMultistatusEnvelope(): Boolean {
+        val start = skipXmlPreamble(0)
+        if (start < 0 || indexOfOpeningTag("multistatus", start) != start) return false
+        val end = indexOf('>', start)
+        if (end <= start) return false
+        val last = if (this[end - 1] == '/') end else {
+            val close = indexOfClosingTag("multistatus", end + 1) ?: return false
+            indexOf('>', close)
+        }
+        return last >= 0 && skipXmlPreamble(last + 1) == length
+    }
+
+    private fun String.skipXmlPreamble(from: Int): Int {
+        var offset = from
+        while (offset < length) {
+            if (this[offset].isWhitespace() || (offset == 0 && this[offset] == '\uFEFF')) {
+                offset++
+                continue
+            }
+            val terminator = when {
+                startsWith("<?", offset) -> "?>"
+                startsWith("<!--", offset) -> "-->"
+                else -> break
+            }
+            val end = indexOf(terminator, offset + 2)
+            if (end < 0) return -1
+            offset = end + terminator.length
+        }
+        return offset
+    }
+
+    // An audio count cannot bound a tree of empty directories or a photo archive.
+    private const val MAX_DIRECTORIES = 10_000
+    private const val MAX_IMAGES = 20_000
 
     /**
      * Everything under a share: the audio, and the pictures beside it.
      *
-     * Breadth-first, with a visited set keyed on the *lower-cased* directory address
-     * so a server that spells the same folder two ways — trailing slash, a percent
-     * escape, a different case — cannot send this into a loop.
+     * Breadth-first. Deduplicate decoded directory paths at enqueue time, preserving
+     * case on servers that have both an "Album" and an "album" folder.
      *
      * @param maxFiles a ceiling on the *audio* found, and the reason one is needed
      *   at all: a share with a symlink cycle or a misconfigured client that mirrors
@@ -116,28 +169,42 @@ object WebDavClient {
         username: String,
         password: String,
         maxFiles: Int = 10_000,
+    ): Result<Listing> = listLibraryWhile(baseUrl, username, password, maxFiles) { true }
+
+    internal suspend fun listLibraryWhile(
+        baseUrl: String,
+        username: String,
+        password: String,
+        maxFiles: Int = 10_000,
+        isCurrent: () -> Boolean,
+    ): Result<Listing> = readListing(baseUrl, maxFiles, isCurrent) { directory ->
+        propfind(directory, headersFor(directory, username, password, depth = "1"))
+    }
+
+    internal suspend fun readListing(
+        baseUrl: String,
+        maxFiles: Int,
+        isCurrent: () -> Boolean = { true },
+        read: suspend (String) -> RawHttpText,
     ): Result<Listing> {
         val root = WebDavConfig.normalizeUrl(baseUrl)
-        if (!WebDavConfig.isConfigured(root)) {
-            return Result.failure(WebDavException("WebDAV is not configured"))
-        }
+        val rootPath = root.takeIf(WebDavConfig::isConfigured)?.let(WebDavConfig::safeDirectoryPath)
+            ?: return Result.failure(WebDavException("WebDAV is not configured"))
         return try {
             val audio = LinkedHashMap<String, Entry>()
             val images = LinkedHashMap<String, Entry>()
-            val visited = HashSet<String>()
+            val visited = hashSetOf(rootPath)
             val queue = ArrayDeque<String>()
             queue.addLast(root)
 
             while (queue.isNotEmpty() && audio.size < maxFiles) {
+                // Swift discards stale callbacks, but the old account's credential
+                // must also stop being used for the remainder of the walk.
+                if (!isCurrent()) throw kotlinx.coroutines.CancellationException("WebDAV share changed")
                 val dir = queue.removeFirst()
-                if (!visited.add(dir.lowercase())) continue
-                val response = Http.requestRaw(
-                    url = dir,
-                    method = "PROPFIND",
-                    body = PROP_FIND_BODY,
-                    headers = headersFor(username, password, depth = "1"),
-                )
-                if (response.status != 207 && response.status !in 200..299) {
+                val response = read(dir)
+                if (!isCurrent()) throw kotlinx.coroutines.CancellationException("WebDAV share changed")
+                listingFailure(response)?.let { failure ->
                     // One unreadable folder fails the whole listing, and the reason is
                     // carried up. A share with one bad subfolder is otherwise a library
                     // that silently omits it, and a listener has no way to tell that
@@ -147,29 +214,43 @@ object WebDavClient {
                     // "Listing failed with 401" reaches a person as a status code, and
                     // the one thing worth saying about a 401 is that the password was
                     // not accepted.
-                    return Result.failure(
-                        WebDavException(WebDavFailure.describe(response, COULD_NOT_READ).message()),
-                    )
+                    return Result.failure(WebDavException(failure.message()))
                 }
-                for (entry in parseMultistatus(response.body.orEmpty(), dir)) {
-                    val name = entry.displayName.ifBlank { entry.url }
+                for (entry in entriesOf(response.body.orEmpty(), dir)) {
+                    if (entry.isCollection) {
+                        // PROPFIND carries the configured account. Only recurse within
+                        // the selected share, even when a response contains absolute URLs.
+                        if ('?' in entry.url || !CredentialPolicy.sameOrigin(root, entry.url)) continue
+                        val path = WebDavConfig.safeDirectoryPath(entry.url) ?: continue
+                        if (!path.startsWith("$rootPath/") || !visited.add(path)) continue
+                        if (visited.size > MAX_DIRECTORIES) {
+                            return Result.failure(WebDavException("That share has too many folders. Choose a smaller folder."))
+                        }
+                        queue.addLast(entry.url)
+                        continue
+                    }
+                    val name = WebDavConfig.fileNameOf(entry.url)
                     // `putIfAbsent` is a JVM-only method on `MutableMap`; the same
                     // "first one wins" in two lines. It is first-wins rather than
                     // last-wins because a server that lists a file twice has answered
                     // the same question twice, and the earlier answer is the one that
                     // matched the depth of the walk that found it.
                     when {
-                        WebDavConfig.isAudioFile(name) -> { if (entry.url !in audio) audio[entry.url] = entry }
-                        WebDavConfig.isImageFile(name) -> { if (entry.url !in images) images[entry.url] = entry }
-                    }
-                    if (entry.isCollection && !visited.contains(entry.url.lowercase())) {
-                        queue.addLast(entry.url)
+                        WebDavConfig.isAudioFile(name) || WebDavConfig.isAudioFile(entry.displayName) -> {
+                            if (audio.size < maxFiles && entry.url !in audio) audio[entry.url] = entry
+                        }
+                        WebDavConfig.isImageFile(name) || WebDavConfig.isImageFile(entry.displayName) -> {
+                            if (images.size < MAX_IMAGES && entry.url !in images) images[entry.url] = entry
+                        }
                     }
                 }
             }
+            if (!isCurrent()) throw kotlinx.coroutines.CancellationException("WebDAV share changed")
             Result.success(Listing(audio.values.toList(), images.values.toList()))
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
+        } catch (e: WebDavException) {
+            Result.failure(e)
         } catch (e: Throwable) {
             // The sentence rather than `e.message`: this one is shown to a person, and
             // a transport failure's own message is a URL, a host name and a framework
@@ -202,7 +283,7 @@ object WebDavClient {
         val response = Http.requestRaw(
             url = fileUrl,
             method = "HEAD",
-            headers = authHeaders(username, password),
+            headers = authHeaders(fileUrl, username, password),
         )
         when (response.status) {
             200 -> Result.success(true)
@@ -212,7 +293,7 @@ object WebDavClient {
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (e: Throwable) {
-        Result.failure(WebDavException(e.message ?: "Exists check failed"))
+        Result.failure(WebDavException("Exists check failed"))
     }
 
     /**
@@ -233,7 +314,7 @@ object WebDavClient {
         password: String,
         overwrite: Boolean,
     ): Result<PutResult> = try {
-        val headers = authHeaders(username, password).toMutableMap()
+        val headers = authHeaders(fileUrl, username, password).toMutableMap()
         if (!overwrite) headers["If-None-Match"] = "*"
         val response = Http.requestBytes(
             url = fileUrl,
@@ -250,7 +331,7 @@ object WebDavClient {
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (e: Throwable) {
-        Result.failure(WebDavException(e.message ?: "Upload failed"))
+        Result.failure(WebDavException("Upload failed"))
     }
 
     /**
@@ -267,7 +348,7 @@ object WebDavClient {
         val response = Http.requestRaw(
             url = dirUrl,
             method = "MKCOL",
-            headers = authHeaders(username, password),
+            headers = authHeaders(dirUrl, username, password),
         )
         if (response.status in 200..299 || response.status == 405) {
             Result.success(Unit)
@@ -277,18 +358,22 @@ object WebDavClient {
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (e: Throwable) {
-        Result.failure(WebDavException(e.message ?: "Could not create folder"))
+        Result.failure(WebDavException("Could not create folder"))
     }
 
     // ---- The wire --------------------------------------------------------
 
-    private fun authHeaders(username: String, password: String): Map<String, String> {
+    private fun authHeaders(url: String, username: String, password: String): Map<String, String> {
+        if (!WebDavConfig.isResourceUrl(url)) throw WebDavException("That is not a server address.")
         val header = WebDavConfig.basicAuthHeader(username, password) ?: return emptyMap()
+        if (!WebDavConfig.canSendCredentials(url)) {
+            throw WebDavException("Use HTTPS to send WebDAV credentials outside your local network.")
+        }
         return mapOf("Authorization" to header)
     }
 
-    private fun headersFor(username: String, password: String, depth: String): Map<String, String> =
-        authHeaders(username, password) + mapOf("Depth" to depth)
+    private fun headersFor(url: String, username: String, password: String, depth: String): Map<String, String> =
+        authHeaders(url, username, password) + mapOf("Depth" to depth)
 
     /**
      * The prefix on a refusal that is not one of the statuses with a sentence of its
@@ -326,26 +411,29 @@ object WebDavClient {
      * a server that answers with something this does not recognise is a server this
      * cannot read at all, which the caller reports from an empty listing.
      */
-    fun parseMultistatus(xml: String, dirUrl: String): List<Entry> {
-        if (xml.isBlank()) return emptyList()
-        val entries = mutableListOf<Entry>()
+    fun parseMultistatus(xml: String, dirUrl: String): List<Entry> = entriesOf(xml, dirUrl).toList()
+
+    // Stream entries through the listing limits. Retaining every response and
+    // every parsed Entry at once can be several times larger than the XML itself.
+    private fun entriesOf(xml: String, dirUrl: String): Sequence<Entry> = sequence {
         for (response in responsesOf(xml)) {
             val href = response.textOf(HREF)?.trim().orEmpty()
-            if (href.isEmpty()) continue
+            if (href.isEmpty() || href.length > WebDavConfig.MAX_URL_LENGTH) continue
             val url = resolveHref(dirUrl, href)
+            if (!WebDavConfig.isResourceUrl(url)) continue
+            if (dirUrl.startsWith("https://", ignoreCase = true) && url.startsWith("http://", ignoreCase = true)) continue
             // The server echoes the directory back, and a directory is not a track.
             if (isSameUrl(url, dirUrl)) continue
             val name = response.textOf(DISPLAY_NAME)?.trim()
-                ?.takeIf { it.isNotEmpty() }
+                ?.takeIf { it.isNotEmpty() && it.length <= 1024 }
                 ?: WebDavConfig.fileNameOf(url)
-            entries += Entry(
+            yield(Entry(
                 url = url,
                 displayName = name,
                 isCollection = response.hasChild(RESOURCE_TYPE, COLLECTION),
-                contentType = response.textOf(GET_CONTENT_TYPE)?.trim()?.takeIf { it.isNotEmpty() },
-            )
+                contentType = response.textOf(GET_CONTENT_TYPE)?.trim()?.takeIf { it.isNotEmpty() && it.length <= 256 },
+            ))
         }
-        return entries
     }
 
     /**
@@ -365,10 +453,14 @@ object WebDavClient {
     fun resolveHref(baseUrl: String, href: String): String {
         val trimmed = href.trim()
         val lower = trimmed.lowercase()
-        if (lower.startsWith("http://") || lower.startsWith("https://")) return trimmed
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            return lower.substringBefore(':') + ":" + trimmed.substringAfter(':')
+        }
         val base = WebDavConfig.normalizeUrl(baseUrl)
         val schemeEnd = base.indexOf("://")
         if (schemeEnd < 0) return trimmed
+        if (trimmed.startsWith("//")) return base.substring(0, schemeEnd + 1) + trimmed
+        if ("://" in trimmed.substringBefore('?')) return trimmed
         val afterScheme = base.substring(schemeEnd + 3)
         val schemeHost = if (afterScheme.contains('/')) {
             base.substring(0, schemeEnd + 3) + afterScheme.substringBefore('/')
@@ -410,8 +502,7 @@ object WebDavClient {
      * What it gives up is generality: this reads a multistatus and nothing else,
      * which is exactly what is asked of it.
      */
-    private fun responsesOf(xml: String): List<String> {
-        val bodies = mutableListOf<String>()
+    private fun responsesOf(xml: String): Sequence<String> = sequence {
         var index = 0
         while (index < xml.length) {
             val open = xml.indexOfOpeningTag(RESPONSE, index) ?: break
@@ -423,10 +514,9 @@ object WebDavClient {
                 continue
             }
             val bodyEnd = xml.indexOfClosingTag(RESPONSE, close + 1) ?: break
-            bodies += xml.substring(close + 1, bodyEnd)
+            yield(xml.substring(close + 1, bodyEnd))
             index = bodyEnd
         }
-        return bodies
     }
 
     /**
@@ -441,6 +531,20 @@ object WebDavClient {
         while (index < length) {
             val open = indexOf('<', index)
             if (open < 0) return null
+            // A comment or CDATA section can contain angle brackets and text
+            // resembling response elements. Skip the entire section.
+            val terminator = when {
+                startsWith("<!--", open) -> "-->"
+                startsWith("<![CDATA[", open) -> "]]>"
+                startsWith("<?", open) -> "?>"
+                else -> null
+            }
+            if (terminator != null) {
+                val end = indexOf(terminator, open + 2)
+                if (end < 0) return null
+                index = end + terminator.length
+                continue
+            }
             val close = indexOf('>', open)
             if (close < 0) return null
             val tag = substring(open + 1, close).trim()
@@ -448,8 +552,7 @@ object WebDavClient {
             if (!tag.startsWith("?") && !tag.startsWith("!")) {
                 val isClosingTag = tag.startsWith("/")
                 val local = tag.removePrefix("/")
-                    .substringBefore(' ')
-                    .substringBefore('/')
+                    .takeWhile { !it.isWhitespace() && it != '/' }
                     .substringAfterLast(':')
                 // A closing tag only matches a closing search and the other way
                 // round, so looking for `href` never lands on `</href>`.
@@ -472,6 +575,10 @@ object WebDavClient {
         val bodyStart = close + 1
         val bodyEnd = indexOfClosingTag(name, bodyStart) ?: return null
         return substring(bodyStart, bodyEnd).trim()
+            .replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&quot;", "\"").replace("&apos;", "'")
+            .replace("&#39;", "'").replace("&#x27;", "'")
+            .replace("&amp;", "&")
     }
 
     /** Whether a `<parent>` inside this body contains a `<child>`. */

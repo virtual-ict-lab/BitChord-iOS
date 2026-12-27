@@ -56,7 +56,8 @@ struct FriendProfile: Decodable, Identifiable {
     let id: String
     let nickname: String
     let nowPlaying: FriendTrack?
-    enum CodingKeys: String, CodingKey { case id, nickname, nowPlaying = "now_playing" }
+    let presenceExpiresIn: Int?
+    enum CodingKeys: String, CodingKey { case id, nickname, nowPlaying = "now_playing", presenceExpiresIn = "presence_expires_in" }
 }
 struct FriendRequest: Decodable, Identifiable { let id: String; let nickname: String }
 struct FriendPartyInvite: Decodable, Identifiable {
@@ -64,7 +65,8 @@ struct FriendPartyInvite: Decodable, Identifiable {
     let fromID: String
     let fromName: String
     let link: String
-    enum CodingKeys: String, CodingKey { case id, fromID = "from_id", fromName = "from_name", link }
+    let expiresIn: Int?
+    enum CodingKeys: String, CodingKey { case id, fromID = "from_id", fromName = "from_name", link, expiresIn = "expires_in" }
 }
 struct FriendMix: Decodable, Identifiable {
     let id: String
@@ -160,7 +162,38 @@ struct FriendsAPI {
     static func safeSegment(_ value: String) -> Bool {
         (1...128).contains(value.utf8.count) && value.utf8.allSatisfy(asciiID)
     }
-    func request(_ method: String, _ route: [String], body: Data? = nil, before: Int64? = nil) async throws -> Data {
+    /// Match the server's Unicode code point limits, including combining marks.
+    static func validLabel(_ value: String, limit: Int) -> Bool {
+        let scalars = value.unicodeScalars
+        return scalars.count <= limit &&
+            !scalars.contains { $0.properties.generalCategory == .control } &&
+            scalars.contains { !$0.properties.isWhitespace && $0.properties.generalCategory != .format }
+    }
+
+    private static let responseLimit = 4 * 1024 * 1024
+
+    private func receive(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        #if canImport(FoundationNetworking)
+        // The Linux test client has no URLSession.AsyncBytes.
+        return try await session.data(for: request)
+        #else
+        let (stream, response) = try await session.bytes(for: request)
+        guard response.url == request.url, response.expectedContentLength <= Int64(Self.responseLimit) else {
+            stream.task.cancel()
+            throw FriendsError.invalidResponse
+        }
+        var body = Data()
+        for try await byte in stream {
+            guard body.count < Self.responseLimit else {
+                stream.task.cancel()
+                throw FriendsError.invalidResponse
+            }
+            body.append(byte)
+        }
+        return (body, response)
+        #endif
+    }
+    private func request(_ method: String, _ route: [String], body: Data? = nil, before: Int64? = nil) async throws -> Data {
         try Task.checkCancellation()
         guard !route.isEmpty, route.allSatisfy(Self.safeSegment) else { throw FriendsError.input }
         var url = route.reduce(base.appendingPathComponent("v1")) { $0.appendingPathComponent($1) }
@@ -175,8 +208,8 @@ struct FriendsAPI {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if body != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         if let token { req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
-        let (bytes, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse, http.url == url, bytes.count <= 4_194_304 else {
+        let (bytes, response) = try await receive(req)
+        guard let http = response as? HTTPURLResponse, http.url == url, bytes.count <= Self.responseLimit else {
             throw FriendsError.invalidResponse
         }
         guard (200..<300).contains(http.statusCode) else {
@@ -185,7 +218,16 @@ struct FriendsAPI {
             let code = (try? JSONDecoder().decode(Failure.self, from: bytes))?.error ?? ""
             throw FriendsError.server(http.statusCode, Self.safeSegment(code) && code != token ? code : "request_failed")
         }
+        guard http.statusCode == 200 || (http.statusCode == 201 && method == "POST" && route == ["accounts"]) else {
+            throw FriendsError.invalidResponse
+        }
         return bytes
+    }
+    /// A proxy's success page must not erase a credential or acknowledge a withdrawal.
+    func write(_ method: String, _ route: [String], body: Data? = nil) async throws {
+        struct Receipt: Decodable { let ok: Bool }
+        let receipt: Receipt = try await read(method, route, body: body)
+        guard receipt.ok else { throw FriendsError.invalidResponse }
     }
     func read<T: Decodable>(_ method: String, _ route: [String], body: Data? = nil, before: Int64? = nil) async throws -> T {
         let data = try await request(method, route, body: body, before: before)

@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import stat
 import subprocess
 import sys
+import unicodedata
 from zipfile import ZipFile
 
 REPO = "virtual-ict-lab/BitChord-iOS"
@@ -58,25 +60,78 @@ def readme(text, version, build):
 
 
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    value = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            value.update(chunk)
+    return value.hexdigest()
+
+
+def verify_members(archive):
+    """Check the IPA received by the publisher, including names on case-insensitive volumes."""
+    seen = set()
+    for item in archive.infolist():
+        name = item.filename
+        path = name[:-1] if item.is_dir() else name
+        parts = path.split("/")
+        key = unicodedata.normalize("NFC", path.casefold())
+        mode = stat.S_IFMT(item.external_attr >> 16)
+        if (name != item.orig_filename or not path.isprintable() or "\\" in path or ":" in path
+                or any(p in ("", ".", "..") for p in parts) or key in seen
+                or mode not in (0, stat.S_IFDIR if item.is_dir() else stat.S_IFREG)
+                or (name != "Payload/" and not name.startswith("Payload/BitChord.app/"))):
+            raise ValueError("Unexpected, linked or ambiguous IPA member")
+        seen.add(key)
+        for i, part in enumerate(parts[2:], start=2):
+            lower = part.lower()
+            if (lower.endswith((".mobileprovision", ".provisionprofile", ".p8", ".p12", ".pfx"))
+                    or lower == ".env" or lower.startswith(".env.")):
+                raise ValueError("Signing material or private settings in IPA")
+            if lower.endswith((".app", ".appex", ".xpc")) and not (
+                    i == 3 and parts[2:4] == ["PlugIns", "BitChordWidget.appex"]):
+                raise ValueError("Unexpected application or extension in IPA")
+    if archive.testzip():
+        raise ValueError("Damaged IPA")
+
+
+def verify_bundles(archive, version, build, sha):
+    minimum, = re.findall(r'(?m)^    iOS: "([0-9]+(?:\.[0-9]+){1,2})"$', SPEC.read_text(encoding="utf-8"))
+    for name, executable, suffix in zip(PLISTS, ("BitChord", "BitChordWidget"), ("", ".widget")):
+        try:
+            p = plistlib.loads(archive.read(name))
+            binary = archive.getinfo(name.rsplit("/", 1)[0] + "/" + executable)
+        except (KeyError, plistlib.InvalidFileException) as error:
+            raise ValueError(f"Missing executable or bad metadata for {executable}") from error
+        mode = binary.external_attr >> 16
+        if not (stat.S_ISREG(mode) and mode & 0o111 and binary.file_size):
+            raise ValueError(f"Invalid packaged executable for {executable}")
+        if (not isinstance(p, dict) or p.get("CFBundleIdentifier") != BUNDLE + suffix
+                or p.get("CFBundleExecutable") != executable or p.get("MinimumOSVersion") != minimum
+                or p.get("DTPlatformName") != "iphoneos" or p.get("CFBundleSupportedPlatforms") != ["iPhoneOS"]
+                or p.get("CFBundleShortVersionString") != version or str(p.get("CFBundleVersion")) != str(build)
+                or p.get("BitChordRevision") != sha[:12] or p.get("BitChordFriendsServiceURL")):
+            raise ValueError(f"Unexpected bundle, version, revision or Friends endpoint in {name}")
+        if suffix:
+            extension = p.get("NSExtension")
+            if not isinstance(extension, dict) or extension.get("NSExtensionPointIdentifier") != "com.apple.widgetkit-extension":
+                raise ValueError("Unexpected WidgetKit extension")
+        elif not isinstance(p.get("UIBackgroundModes"), list) or "audio" not in p["UIBackgroundModes"]:
+            raise ValueError("Missing background audio mode")
 
 
 def verify(folder, version, build, sha):
     ipa = folder / f"BitChord-{version}-build{build}-ios-unsigned.ipa"
     checksum, source = folder / "SHA256.txt", folder / "SOURCE_COMMIT.txt"
     files = [ipa, checksum, source]
-    if set(folder.iterdir()) != set(files) or source.read_text().strip() != sha:
+    if (folder.is_symlink() or set(folder.iterdir()) != set(files)
+            or any(p.is_symlink() or not p.is_file() for p in files)
+            or source.read_text(encoding="utf-8-sig").strip() != sha):
         raise ValueError("Unexpected files or source commit")
-    if checksum.read_text().strip() != f"{digest(ipa)}  {ipa.name}":
+    if checksum.read_text(encoding="utf-8-sig").strip() != f"{digest(ipa)}  {ipa.name}":
         raise ValueError("IPA checksum mismatch")
     with ZipFile(ipa) as z:
-        if z.testzip() or any(n.endswith((".mobileprovision", ".provisionprofile")) for n in z.namelist()):
-            raise ValueError("Damaged IPA or embedded provisioning profile")
-        for name in PLISTS:
-            p = plistlib.loads(z.read(name))
-            if (p["CFBundleShortVersionString"] != version or str(p["CFBundleVersion"]) != str(build)
-                    or p.get("BitChordRevision") != sha[:12] or p.get("BitChordFriendsServiceURL")):
-                raise ValueError(f"Unexpected version, revision or Friends endpoint in {name}")
+        verify_members(z)
+        verify_bundles(z, version, build, sha)
     return files
 
 
@@ -133,11 +188,16 @@ def publish(files, version, build, sha):
         current = api("releases", "-f", f"tag_name={tag}", "-f", f"target_commitish={sha}",
                       "-f", f"name=BitChord iOS {version} (Build {build})",
                       "-f", f"body={notes}", "-F", "draft=true")
-    if current["target_commitish"] != sha or current["prerelease"]:
+    if current["tag_name"] != tag or current["target_commitish"] != sha or current["prerelease"]:
         raise ValueError("Release belongs to a different source or channel")
     expected = {p.name: "sha256:" + digest(p) for p in files}
+
     def assets(r):
-        return {a["name"]: a.get("digest") for a in r["assets"]}
+        entries = {a["name"]: a.get("digest") for a in r["assets"]}
+        if len(entries) != len(r["assets"]):
+            raise ValueError("Duplicate release assets")
+        return entries
+
     path = f"releases/{current['id']}"
     if current["draft"]:
         existing = assets(current)
@@ -146,8 +206,20 @@ def publish(files, version, build, sha):
         for file in files:
             if file.name not in existing:
                 run("gh", "release", "upload", tag, str(file), "--repo", REPO)
-        if assets(api(path)) != expected:
+        # A resumed draft or an upload can outlive a branch update, a new tag,
+        # or an edit in the release UI. Re-read before making the files public.
+        ready = api(path)
+        if (not ready["draft"] or ready["prerelease"] or ready["tag_name"] != tag
+                or ready["target_commitish"] != sha or ready["id"] != current["id"]):
+            raise ValueError("Draft changed during release preparation")
+        if assets(ready) != expected:
             raise ValueError("GitHub asset verification failed")
+        ref = f"refs/tags/{tag}"
+        existing_tag = run("git", "ls-remote", "--refs", "origin", ref)
+        if existing_tag and existing_tag != f"{sha}\t{ref}":
+            raise ValueError("Tag points to a different source")
+        if api("git/ref/heads/main")["object"]["sha"] != sha:
+            raise ValueError("main changed before publication")
         current = api(path, "-X", "PATCH", "-F", "draft=false", "-f", "make_latest=true")
     if current["draft"] or assets(current) != expected or api(f"git/ref/tags/{tag}")["object"]["sha"] != sha:
         raise ValueError("Published assets or tag do not match this build")

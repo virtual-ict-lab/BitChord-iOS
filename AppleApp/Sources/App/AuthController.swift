@@ -22,6 +22,14 @@ final class AuthController {
     }
 
     private var sessionExpiredObserver: NSObjectProtocol?
+    #if os(iOS)
+    private var unlockObserver: NSObjectProtocol?
+    #endif
+    private var acceptingSession = false
+    private(set) var restorePending = false
+    private(set) var sharedSessionRemovalPending = UserDefaults.standard.bool(forKey: "shared_session_removal_pending") {
+        didSet { UserDefaults.standard.set(sharedSessionRemovalPending, forKey: "shared_session_removal_pending") }
+    }
     private var sharedSessionPublishingEnabled: Bool {
         !UserDefaults.standard.bool(forKey: "shared_session_sync_suppressed")
     }
@@ -30,6 +38,13 @@ final class AuthController {
         // AccountStore reads its encrypted blob during restore. Install the
         // Keychain bridge before the first view (and its feed task) exists.
         SecretStoreWiring.install()
+        #if os(iOS)
+        unlockObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.retryPendingRestore() }
+        }
+        #endif
         // Apply the Keychain cookie before the first Home `.task` so the
         // signed-in browse is not raced by a guest fetch.
         restore()
@@ -38,28 +53,52 @@ final class AuthController {
         sessionExpiredObserver = NotificationCenter.default.addObserver(
             forName: .sessionExpired, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.noteSessionExpired() }
+            let generation = AuthBridge.shared.sessionGeneration()
+            Task { @MainActor in
+                guard PageSession.generation() == generation else { return }
+                self?.noteSessionExpired()
+            }
         }
     }
 
-    /// Why the session could not be read even though one is stored, if so.
-    ///
-    /// Only set when [AuthStore.isLocked] — the Keychain will not answer before
-    /// first unlock. Worth surfacing rather than treating as signed-out, because
-    /// "your session is saved but this device has not been unlocked yet" and "you
-    /// are not signed in" call for opposite actions.
+    /// An unavailable Keychain, failed verification or expired session.
     var sessionUnavailableReason: String?
 
+    func retryPendingRestore() {
+        guard restorePending, !signedIn, !acceptingSession, Innertube.shared.cookie == nil else { return }
+        restore()
+    }
+
+    private func unavailableStore() {
+        restorePending = true
+        sessionUnavailableReason = AuthStore.isLocked
+            ? "Your session is saved but this device has not been unlocked yet."
+            : "Your saved session could not be restored. Sign in again to continue."
+    }
+
     func restore() {
+        restorePending = false
+        sharedSessionOffer = nil
         sessionUnavailableReason = nil
-        AccountStore.shared.restore()
+        guard AccountStore.shared.restore() else {
+            // An unavailable account store must not silently select the stale
+            // single-account migration cookie.
+            unavailableStore()
+            return
+        }
         // Existing single-account installs only have the legacy cookie. Once a
         // validated account is recorded, the account store becomes authoritative.
-        guard let cookie = AccountStore.shared.activeAccount()?.cookie ?? AuthStore.cookie else {
-            if AuthStore.isLocked {
-                sessionUnavailableReason =
-                    "Your session is saved but this device has not been unlocked yet."
-            } else if let offer = AuthStore.sharedSession {
+        var stored = Innertube.shared.cookie
+        if stored == nil {
+            let legacy = AuthStore.legacyCookie
+            guard legacy.available else { unavailableStore(); return }
+            stored = legacy.value
+        }
+        guard let cookie = stored else {
+            guard sharedSessionPublishingEnabled, !sharedSessionRemovalPending else { return }
+            let shared = AuthStore.sharedSession
+            guard shared.available else { restorePending = true; return }
+            if let offer = shared.offer, AuthBridge.shared.hasApiSid(cookieHeader: offer.cookie) {
                 sharedSessionOffer = offer
                 // RootView already presents the sign-in sheet from this state;
                 // YtMusicLoginView presents the explicit adoption choice first.
@@ -126,8 +165,11 @@ final class AuthController {
     /// The screen stays open until `onComplete` fires, so a half-finished channel
     /// chooser can never become a durable broken account.
     func accept(_ session: SignInCapture, onComplete: ((Bool) -> Void)? = nil) {
-        let previousCookie = AccountStore.shared.activeAccount()?.cookie ?? AuthStore.cookie
-        guard session.loggedIn,
+        // Until validation finishes, the current cookie belongs to a candidate.
+        // A second attempt must not use it as the session to roll back to.
+        guard !acceptingSession else { onComplete?(false); return }
+        let previousCookie = signedIn ? Innertube.shared.cookie : nil
+        guard session.loggedIn, session.hasSafeHeaders,
               AuthBridge.shared.hasApiSid(cookieHeader: session.cookie),
               AuthBridge.shared.applyCookie(cookieHeader: session.cookie)
         else {
@@ -139,6 +181,11 @@ final class AuthController {
             onComplete?(false)
             return
         }
+        acceptingSession = true
+        let finish: (Bool) -> Void = { [weak self] accepted in
+            self?.acceptingSession = false
+            onComplete?(accepted)
+        }
         AuthBridge.shared.adoptSessionScope(
             pageId: session.pageId,
             dataSyncId: session.dataSyncId,
@@ -148,33 +195,38 @@ final class AuthController {
             loggedIn: true
         )
         let generation = PageSession.generation()
+        let epoch = sessionEpoch
         AuthBridge.shared.ensureSession(callback: SessionDoneAdapter { ok, _ in
             guard ok else {
                 Task { @MainActor in
-                    guard PageSession.generation() == generation else { onComplete?(false); return }
+                    guard self.sessionEpoch == epoch, PageSession.generation() == generation else { finish(false); return }
                     self.restorePreviousSession(cookie: previousCookie)
                     self.sessionUnavailableReason =
                         "Google gave a session this app could not use. Try signing in again."
-                    onComplete?(false)
+                    finish(false)
                 }
                 return
             }
             AccountBridge.shared.account(callback: AccountCallbackAdapter { json, _ in
                 Task { @MainActor in
-                    guard PageSession.generation() == generation else { onComplete?(false); return }
+                    guard self.sessionEpoch == epoch, PageSession.generation() == generation else { finish(false); return }
                     guard let json,
                           let info = try? JSONDecoder().decode(AccountInfo.self, from: Data(json.utf8))
                     else {
                         self.restorePreviousSession(cookie: previousCookie)
                         self.sessionUnavailableReason =
                             "Google gave a session this app could not use. Try signing in again."
-                        onComplete?(false)
+                        finish(false)
                         return
                     }
                     // The account's own channels are the page's choice, not the
                     // shell's default: the ids come from the confirmed page and
                     // only the display name comes from the server.
-                    let id = self.accounts.first(where: {
+                    // Expiry removes identities from the UI. Match the saved
+                    // records here so a refreshed cookie replaces the expired
+                    // account even when its fallback ID has changed.
+                    let stored = AccountStore.shared.accounts().map { AccountSummary($0) }
+                    let id = stored.first(where: {
                         !info.email.isEmpty && $0.email.caseInsensitiveCompare(info.email) == .orderedSame
                     })?.id ?? AccountSessionsKt.sessionIdOf(
                         cookie: session.cookie, dataSyncId: session.dataSyncId
@@ -183,7 +235,7 @@ final class AuthController {
                         pageId: session.pageId, dataSyncId: session.dataSyncId, name: info.name
                     )
                     let photo = SignInProfilePreview.safeAvatarURL(info.photoUrl)?.absoluteString
-                        ?? self.accounts.first { $0.id == id }?.profiles.first { $0.id == profileId }?.avatar
+                        ?? stored.first { $0.id == id }?.profiles.first { $0.id == profileId }?.avatar
                     guard self.record(account: AccountSummary(
                         id: id,
                         name: info.name,
@@ -201,13 +253,15 @@ final class AuthController {
                         self.restorePreviousSession(cookie: previousCookie)
                         self.sessionUnavailableReason =
                             "Your account was verified, but its session could not be saved. Try again."
-                        onComplete?(false)
+                        finish(false)
                         return
                     }
                     // The legacy single-cookie key is a migration mirror. The
                     // validated account store is the source of truth on launch.
                     _ = AuthStore.save(session.cookie)
                     self.sessionUnavailableReason = nil
+                    self.restorePending = false
+                    self.sharedSessionOffer = nil
                     UserDefaults.standard.removeObject(forKey: "shared_session_sync_suppressed")
                     self.signedIn = true
                     self.sessionEpoch += 1
@@ -216,7 +270,7 @@ final class AuthController {
                     self.accountPhotoUrl = photo
                     self.publishAccount()
                     Task { await self.refreshAccount() }
-                    onComplete?(true)
+                    finish(true)
                 }
             })
         })
@@ -243,10 +297,18 @@ final class AuthController {
     }
 
     private func restorePreviousSession(cookie: String?) {
-        if AccountStore.shared.activeAccount() != nil {
-            AccountStore.shared.restore()
+        // The rejected page may have installed a different scope and visitor
+        // for the *same* cookie. Reassigning an equal cookie preserves both.
+        _ = AuthBridge.shared.applyCookie(cookieHeader: nil)
+        // A refused sign-in after expiry must not reactivate the saved cookie.
+        guard let cookie else { return }
+        if AccountStore.shared.restore(), Innertube.shared.cookie == cookie { return }
+        _ = AuthBridge.shared.applyCookie(cookieHeader: cookie)
+        if let previous = listeningAs, previous.cookie == cookie, let profile = previous.activeProfile {
+            Innertube.shared.adoptPageScope(
+                pageId: profile.pageId, dataSyncId: profile.dataSyncId, authUser: profile.authUser
+            )
         } else {
-            _ = AuthBridge.shared.applyCookie(cookieHeader: cookie)
             AuthBridge.shared.clearChannelOverride()
         }
     }
@@ -279,6 +341,13 @@ final class AuthController {
         guard signedIn else { return }
         _ = AuthBridge.shared.applyCookie(cookieHeader: nil)
         signedIn = false
+        accountName = nil
+        accountEmail = nil
+        accountPhotoUrl = nil
+        accounts = []
+        listeningAs = nil
+        publishAccount()
+        Task { await PageRequestCoordinator.shared.invalidate() }
         sessionUnavailableReason = "Your session has expired. Sign in again to continue."
         sessionEpoch += 1
     }
@@ -288,10 +357,6 @@ final class AuthController {
         // credential is what the account is, so forgetting one is the same act.
         // Leaving a stored account behind after "sign out" would let a later
         // sign-in silently resume the old identity.
-        guard AuthStore.clearSharedSession() else {
-            sessionUnavailableReason = "The shared session could not be removed from iCloud Keychain. Try again after unlocking this device."
-            return
-        }
         guard AuthStore.clear() else {
             sessionUnavailableReason = "The session could not be removed from Keychain. Try again after unlocking this device."
             return
@@ -300,11 +365,16 @@ final class AuthController {
             sessionUnavailableReason = "The account could not be removed from Keychain. Try again after unlocking this device."
             return
         }
+        // A cloud outage must not keep this device signed in. Suppress offers
+        // before deleting, including when a stale item returns from another device.
         UserDefaults.standard.set(true, forKey: "shared_session_sync_suppressed")
+        sharedSessionOffer = nil
+        restorePending = false
+        sessionUnavailableReason = nil
+        sharedSessionRemovalPending = !AuthStore.clearSharedSession()
         Task { await PageRequestCoordinator.shared.invalidate() }
-        if let remaining = AccountStore.shared.activeAccount() {
-            AccountStore.shared.restore()
-            _ = AuthStore.save(remaining.cookie)
+        if let remaining = Innertube.shared.cookie {
+            _ = AuthStore.save(remaining)
             signedIn = true
             sessionEpoch += 1
             refreshAccounts()
@@ -320,10 +390,15 @@ final class AuthController {
         accountName = nil
         accountEmail = nil
         accountPhotoUrl = nil
-        sessionUnavailableReason = nil
         sessionEpoch += 1
-        refreshAccounts()
+        accounts = []
+        listeningAs = nil
         publishAccount()
+    }
+
+    func retrySharedSessionRemoval() {
+        guard sharedSessionRemovalPending else { return }
+        sharedSessionRemovalPending = !AuthStore.clearSharedSession()
     }
 
     // ---- Listening as --------------------------------------------------------
@@ -365,7 +440,7 @@ final class AuthController {
             email: account.email,
             profiles: profiles
         )
-        refreshAccounts()
+        if saved { refreshAccounts() }
         return saved
     }
 
@@ -375,8 +450,10 @@ final class AuthController {
     /// the "listening as" label and the request headers cannot be updated by two
     /// different paths and left disagreeing.
     func select(accountId: String?, profileId: String?) {
+        guard signedIn, !acceptingSession, let accountId, let profileId else { return }
         let previous = AccountStore.shared.activeSelection()
-        AccountStore.shared.select(accountId: accountId, profileId: profileId)
+        guard AccountStore.shared.selectExisting(accountId: accountId, profileId: profileId)
+        else { return }
         refreshAccounts()
         if previous?.account.accountId != AccountStore.shared.activeSelection()?.account.accountId
             || previous?.profile.profileId != AccountStore.shared.activeSelection()?.profile.profileId {
@@ -393,6 +470,7 @@ final class AuthController {
     /// past the last one does nothing visible rather than wrapping.
     @discardableResult
     func stepProfile(forward: Bool) -> Bool {
+        guard signedIn, !acceptingSession else { return false }
         let moved = AccountStore.shared.step(forward: forward)
         if moved {
             refreshAccounts()
@@ -409,26 +487,46 @@ final class AuthController {
     private func refreshAccounts() {
         let summaries: [AccountSummary] = AccountStore.shared.accounts().map { AccountSummary($0) }
         accounts = summaries
-        if let selection = AccountStore.shared.activeSelection() {
+        if let selection = AccountStore.shared.activeSelection(), selection.account.cookie == Innertube.shared.cookie {
             listeningAs = AccountSummary(selection.account, active: selection.profile)
+        } else if let active = AccountStore.shared.activeAccount(), active.cookie == Innertube.shared.cookie {
+            // An older account may have no channel metadata. Its session can
+            // still be active even when it is not the first item in the list.
+            listeningAs = AccountSummary(active)
         } else {
-            listeningAs = summaries.first
+            listeningAs = nil
+        }
+    }
+
+    private func refreshFailed(_ message: String?) {
+        // Transport exceptions can contain full URLs. Only the known expiry
+        // signal is actionable here, and it must clear the live identity.
+        if Self.isSessionExpired(message) {
+            noteSessionExpired()
+        } else {
+            sessionUnavailableReason = "Your saved session could not be verified."
         }
     }
 
     private func refreshAccount() async {
         let epoch = sessionEpoch
+        let generation = PageSession.generation()
+        guard signedIn, !acceptingSession,
+              Innertube.shared.cookie == listeningAs?.cookie || listeningAs == nil else { return }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             AuthBridge.shared.ensureSession(callback: SessionDoneAdapter { ok, message in
                 guard ok else {
                     Task { @MainActor in
-                        if self.sessionEpoch == epoch { self.sessionUnavailableReason = message ?? "Your saved session could not be verified." }
+                        if self.sessionEpoch == epoch, PageSession.generation() == generation {
+                            self.refreshFailed(message)
+                        }
                         cont.resume()
                     }
                     return
                 }
                 AccountBridge.shared.account(callback: AccountCallbackAdapter { json, message in
                     Task { @MainActor in
+                        guard PageSession.generation() == generation else { cont.resume(); return }
                         if self.signedIn, self.sessionEpoch == epoch,
                            let json, let info = try? JSONDecoder().decode(AccountInfo.self, from: Data(json.utf8)) {
                             self.accountName = info.name
@@ -445,7 +543,7 @@ final class AuthController {
                             self.publishAccount()
                             self.publishSharedSession(info: info)
                         } else if self.signedIn, self.sessionEpoch == epoch {
-                            self.sessionUnavailableReason = message ?? "Your saved session could not be verified."
+                            self.refreshFailed(message)
                         }
                         cont.resume()
                     }
@@ -459,7 +557,7 @@ final class AuthController {
     private func publishSharedSession(info: AccountInfo) {
         guard sharedSessionPublishingEnabled,
               let account = AccountStore.shared.activeAccount(),
-              !account.cookie.isEmpty
+              !account.cookie.isEmpty, account.cookie == Innertube.shared.cookie
         else { return }
         let profile = listeningAs?.activeProfile
         let credential = SharedSessionCredential(
@@ -467,14 +565,17 @@ final class AuthController {
             cookie: account.cookie,
             accountName: info.name,
             email: info.email,
-            avatarURL: info.photoUrl,
+            avatarURL: SignInProfilePreview.safeAvatarURL(info.photoUrl)?.absoluteString,
             pageId: profile?.pageId,
             dataSyncId: profile?.dataSyncId,
             authUser: profile?.authUser,
             deviceName: Self.localDeviceName,
             createdAt: Date()
         )
-        _ = AuthStore.saveSharedSession(credential)
+        if AuthStore.saveSharedSession(credential), sharedSessionRemovalPending {
+            // An explicit subsequent sign-in has replaced the previous item.
+            sharedSessionRemovalPending = false
+        }
     }
 
     private static var localDeviceName: String {
@@ -593,7 +694,7 @@ struct AccountProfile: Identifiable, Hashable {
         id = profile.profileId
         name = profile.name
         handle = profile.handle
-        avatar = profile.avatar
+        avatar = SignInProfilePreview.safeAvatarURL(profile.avatar)?.absoluteString
         pageId = profile.pageId
         dataSyncId = profile.dataSyncId
         authUser = profile.authUser

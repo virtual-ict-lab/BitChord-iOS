@@ -13,18 +13,15 @@ import AppKit
 // Engine callbacks: state, handoffs, track ends, durations and errors.
 extension PlaybackController {
     func handleState(_ newState: PlaybackState) {
-        guard dolbyRenderer == nil else { return }
-#if os(iOS)
-        let protectTransportIntent = true
-#else
-        let protectTransportIntent = false
-#endif
+        guard dolbyRenderer == nil, let loaded = engineLoadedId, loaded == current?.id else { return }
+        // Stopped is untagged and can arrive after a different selection
+        // started. The mixer follows a real EOF with a source-tagged end.
+        if newState == .stopped && state == .playing && loadedSourcePath != nil { return }
         guard PlaybackEngineEventPolicy.acceptsState(
             newState, current: state,
-            awaitingSelection: loadingGeneration == playGeneration || deferredNetworkRecovery?.generation == playGeneration,
-            protectTransportIntent: protectTransportIntent,
-            liveSearchOwnsLoadedVoice: liveSearchQueue != nil && engineLoadedId != nil
-                && engineLoadedId == current?.id && loadedSourcePath != nil
+            awaitingSelection: loadingGeneration == playGeneration || pendingStartGeneration == playGeneration
+                || deferredNetworkRecovery?.generation == playGeneration,
+            protectTransportIntent: true
         ) else { return }
         state = newState
         if let current {
@@ -44,6 +41,7 @@ extension PlaybackController {
     }
 
     func handleHandoff(_ info: TrackInfoRec) {
+        guard engineLoadedId != nil, pendingStartGeneration != playGeneration else { return }
         // The engine flipped to the incoming track. Trust-but-verify: the
         // mixer only arms what the gated queueNext asked for, but a manual
         // skip promotes on reply and flips the index itself, so a handoff
@@ -71,7 +69,7 @@ extension PlaybackController {
                 // A stale voice from a superseded arm (e.g. a blend abandoned
                 // by a manual skip). Acting on it would move or stop the wrong
                 // track.
-                NSLog("[BitChord] ignoring handoff for untracked voice %@ — %@", info.title, info.artist)
+                NSLog("[BitChord] ignoring handoff for untracked voice")
                 return
             }
         }
@@ -158,7 +156,8 @@ extension PlaybackController {
 
     func handleTrackEnded(_ reason: TrackEndReason, source: String) {
         guard liveSearchQueue?.waitingAtNaturalEnd != true else { return }
-        guard state != .paused, !hasDeferredNetworkRecovery else { return }
+        guard state != .paused, !hasDeferredNetworkRecovery, pendingStartGeneration != playGeneration else { return }
+        if state == .stopped, engineLoadedId == nil { return }
         // A drained mixer can emit an end with no source after the failed voice
         // was stopped. The pending selection has no voice of its own to end yet.
         if loadingGeneration != nil && loadedSourcePath == nil { return }
@@ -179,10 +178,7 @@ extension PlaybackController {
             PlaybackTrackerBridge.shared.onPlaybackFinished(positionSeconds: Int64(position))
         }
         if sleepAfterTrack {
-            sleepAfterTrack = false
-            pausePlayback(releaseAudioSession: true)
-            try? engine.holdTrackEnd(hold: false)
-            try? engine.setSleepGain(gain: 1)
+            pauseAtSleepBoundary()
             return
         }
         if let current, !scrobbleSent {
@@ -222,6 +218,23 @@ extension PlaybackController {
             }
             if !waitForLiveSearchAtNaturalEnd() { finishNaturalRun() }
         }
+    }
+
+    func pauseAtSleepBoundary() {
+        // Both players have reached EOF. A later Play must reopen the selected
+        // track instead of resuming the exhausted decoder and ending immediately.
+        sleepAfterTrack = false
+        pausePlayback(releaseAudioSession: true, at: 0)
+        dolbyRenderer?.stop()
+        dolbyRenderer = nil
+        engineLoadedId = nil
+        loadedSourcePath = nil
+        restoredStart = nil
+        playGeneration &+= 1
+        let engine = self.engine
+        loadSubmissionGate.advance(to: playGeneration) { try? engine.stop() }
+        try? engine.holdTrackEnd(hold: false)
+        try? engine.setSleepGain(gain: 1)
     }
 
     func finishNaturalRun() {
@@ -283,7 +296,8 @@ extension PlaybackController {
     }
 
     func handleDuration(_ seconds: Double) {
-        guard QueueEntry.supportedDuration.contains(seconds) else { return }
+        guard let loaded = engineLoadedId, loaded == current?.id,
+              loadingGeneration != playGeneration, QueueEntry.supportedDuration.contains(seconds) else { return }
         duration = seconds
         publishSmartWindow()
         // The lyric lookup may have gone out before the container said how long
@@ -311,11 +325,10 @@ extension PlaybackController {
     }
 
     func handleError(_ message: String) {
+        // Untagged errors can concern the upcoming voice, a seek or even
+        // diagnostics. A confirmed failure of the active source is handled
+        // separately in recordSourceFailure.
         lastError = message
-        if let id = current?.id, QualityUpgrade.forcedStream(id) != nil {
-            QualityUpgrade.refuseUpgrades(id)
-            debugLog.record("broke on its upgrade; no more swaps", about: id)
-        }
     }
 
     /// The track that plays after this one, for work done ahead of it (the
@@ -339,6 +352,11 @@ extension PlaybackController {
     }
 
     func recordSourceFailure(_ id: String, skipUntil: Date? = nil, reason: PlaybackFailureHistory.Reason = .playback) {
+        if reason == .playback, engineLoadedId == id, current?.id == id,
+           resolvedOrigin[id] == .substitute, QualityUpgrade.forcedStream(id) != nil {
+            QualityUpgrade.refuseUpgrades(id)
+            debugLog.record("broke on its upgrade; no more swaps", about: id)
+        }
         // Previous can bring back tracks outside the current rolling window.
         let reachable = Set(playbackContextEntries.lazy.map(\.id)).union(queue.lazy.map(\.id))
         failedSources.record(id, inQueue: reachable, skipUntil: skipUntil, reason: reason)

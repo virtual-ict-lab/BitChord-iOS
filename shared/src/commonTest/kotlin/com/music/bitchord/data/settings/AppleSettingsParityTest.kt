@@ -9,6 +9,154 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.*
 
 class AppleSettingsParityTest {
+    @Test fun restoredPinsRespectTheUiLimitAndLoudnessIgnoresStaleLegacyFlags() {
+        val previousPins = AppSettings.pinnedPlaylists.value
+        val previousMode = AppSettings.loudnessMode.value
+        try {
+            assertTrue(AppSettings.importPrefsJson("""{"pinned_playlists":" A,A,B,C,D,E,F ","loudness_mode":"OFF","loudness_normalization":true}"""))
+            assertEquals("A,B,C,D,E", AppSettings.pinnedPlaylists.value)
+            assertFalse(AppSettings.togglePinnedPlaylist("F"))
+            assertEquals(LoudnessMode.OFF, AppSettings.loudnessMode.value)
+            assertFalse(AppSettings.loudnessNormalization.value)
+            assertTrue(AppSettings.importPrefsJson("""{"loudness_normalization":false,"loudness_mode":"ALBUM"}"""))
+            assertEquals(LoudnessMode.ALBUM, AppSettings.loudnessMode.value)
+            assertTrue(AppSettings.loudnessNormalization.value)
+            assertTrue(AppSettings.importPrefsJson("""{"loudness_normalization":false}"""))
+            assertEquals(LoudnessMode.OFF, AppSettings.loudnessMode.value)
+        } finally {
+            AppSettings.setPinnedPlaylists(previousPins)
+            AppSettings.setLoudnessMode(previousMode)
+        }
+    }
+
+    @Test fun onlyPublicArtistEndpointsAreStoredAndExported() {
+        val old = AppSettings.artistSignaturesWikimediaUrl.value
+        val publicEndpoint = "https://wiki.example/api?uselang=ja"
+        try {
+            AppSettings.setArtistSignaturesWikimediaUrl(publicEndpoint)
+            assertEquals(publicEndpoint, AppSettings.artistSignaturesWikimediaUrl.value)
+            for (invalid in listOf("https://user@wiki.example/api", "https://wiki.example/api?access_token=example",
+                "https://wiki.example/api?Api%5FKey=example", "https://wiki.example/api#fragment")) {
+                AppSettings.setArtistSignaturesWikimediaUrl(invalid)
+                assertEquals(publicEndpoint, AppSettings.artistSignaturesWikimediaUrl.value)
+                assertFalse(AppSettings.importPrefsJson("""{"artist_signatures_wikimedia_url":"$invalid"}"""))
+                val exported = Json.parseToJsonElement(AppSettings.exportPrefsJson()).jsonObject
+                assertEquals(publicEndpoint, exported.getValue("artist_signatures_wikimedia_url").jsonPrimitive.content)
+            }
+        } finally {
+            AppSettings.setArtistSignaturesWikimediaUrl(old)
+        }
+    }
+
+    @Test fun legacyPcmAndDuplicateLyricsPrioritiesUseTheSameRulesOnRestoreAndLaunch() {
+        val previousPcm = AppSettings.outputPcmMode.value
+        val previousOrder = AppSettings.lyricsSourceOrder.value
+        try {
+            assertTrue(AppSettings.importPrefsJson("""{"output_pcm_mode":"PCM_24","lyrics_source_order":"LRCLIB,LRCLIB"}"""))
+            assertEquals("FLOAT_32", AppSettings.outputPcmMode.value)
+            val order = AppSettings.lyricsSourceOrderList()
+            assertEquals("LRCLIB", order.first().name)
+            assertEquals(order.distinct(), order)
+        } finally {
+            AppSettings.setOutputPcmMode(previousPcm)
+            AppSettings.setLyricsSourceOrder(previousOrder)
+        }
+    }
+
+    @Test fun invalidFieldsNeverClearAShareOrPartiallyApplyTheBackup() {
+        val original = AppSettings.webDavConnection
+        val speed = AppSettings.playbackSpeed.value
+        val percent = AppSettings.scrobbleDelayPercent.value
+        val background = AppSettings.stopWhenBackgrounded.value
+        try {
+            assertTrue(AppSettings.saveWebDav("https://music.example/old", "Alice", "original") { true })
+            val malformed = listOf(
+                """"playback_speed":"NaN"""",
+                """"scrobble_delay_percent":"Infinity"""",
+                """"clarity_wet":"1e999"""",
+                """"clarity_trims":"1,2,NaN"""",
+                """"wifi_only_downloads":"not-a-boolean"""",
+                """"audio_quality_cellular":"unknown"""",
+                """"crossfade_seconds":"ten"""",
+                """"webdav_url":true""",
+                """"webdav_url":"https://user@music.example/path"""",
+                """"webdav_url":"https://music.example/path?query"""",
+                """"webdav_url":"https://music.example/path#fragment"""",
+                """"webdav_url":"///"""",
+            )
+            for (field in malformed) {
+                val json = """{"stop_when_backgrounded":${!background},"webdav_username":"Bob",$field}"""
+                assertFalse(AppSettings.restorePrefsJson(json) { error("Must validate before detaching the old share") })
+                assertEquals("Alice", AppSettings.webDavUsername.value)
+                assertEquals(background, AppSettings.stopWhenBackgrounded.value)
+                assertEquals(speed, AppSettings.playbackSpeed.value)
+                assertEquals(percent, AppSettings.scrobbleDelayPercent.value)
+            }
+            assertFalse(AppSettings.saveWebDav("https://user@music.example/path", "Bob", "replacement") {
+                error("An invalid address cannot replace a credential")
+            })
+            assertEquals("https://music.example/old", AppSettings.webDavConnection.url)
+            assertEquals("original", AppSettings.webDavConnection.password)
+        } finally {
+            AppSettings.saveWebDav(original.url, original.username, original.password) { true }
+            AppSettings.setPlaybackSpeed(speed)
+            AppSettings.setScrobbleDelayPercent(percent)
+            AppSettings.setStopWhenBackgrounded(background)
+        }
+    }
+
+    @Test fun secretOnlyAndUnrecognizedPreferenceFilesAreNotSuccessfulRestores() {
+        for (invalid in listOf("{}", """{"unrecognized":"value"}""", """{"webdav_password":"ignored"}""",
+            """{"custom_source_url":"ignored"}""", """{"autoplay":null}""")) {
+            assertFalse(AppSettings.restorePrefsJson(invalid) { error("Unexpected credential mutation") })
+        }
+        val old = AppSettings.autoplay.value
+        try {
+            assertTrue(AppSettings.importPrefsJson("""{"autoplay":${!old},"future_option":true}"""))
+            assertEquals(!old, AppSettings.autoplay.value)
+            assertTrue(AppSettings.importPrefsJson(AppSettings.exportPrefsJson()))
+        } finally {
+            AppSettings.setAutoplay(old)
+        }
+    }
+
+    @Test fun missingOrStaleCustomSourceMigratesOnlyAfterDurableStorage() {
+        var removed = false
+        var written: String? = null
+        fun migrate(saved: SecretRead, succeeds: Boolean) = migrateCustomSourceUrl(
+            legacy = " https://old.example/source ", saved = saved,
+            write = { written = it; succeeds }, removeLegacy = { removed = true },
+        )
+        assertEquals(SecretRead(null, false), migrate(SecretRead(null, false), true))
+        assertFalse(removed)
+        assertNull(written)
+        assertEquals(SecretRead(null, false), migrate(SecretRead(null, true), false))
+        assertFalse(removed)
+        assertEquals(SecretRead("https://old.example/source", true), migrate(SecretRead(null, true), true))
+        assertTrue(removed)
+        assertEquals("https://old.example/source", written)
+        removed = false
+        written = null
+        assertEquals(SecretRead("https://new.example/source", true), migrate(SecretRead("https://new.example/source", true), true))
+        assertTrue(removed)
+        assertNull(written)
+    }
+
+    @Test fun nonFinitePlaybackValuesHaveSafeDefaultsAndCanBeExportedAgain() {
+        val oldSpeed = AppSettings.playbackSpeed.value
+        val oldPercent = AppSettings.scrobbleDelayPercent.value
+        try {
+            AppSettings.setPlaybackSpeed(Float.NaN)
+            AppSettings.setScrobbleDelayPercent(Float.NEGATIVE_INFINITY)
+            assertEquals(1f, AppSettings.playbackSpeed.value)
+            assertEquals(0.5f, AppSettings.scrobbleDelayPercent.value)
+            assertTrue(AppSettings.importPrefsJson(AppSettings.exportPrefsJson()))
+        } finally {
+            AppSettings.setPlaybackSpeed(oldSpeed)
+            AppSettings.setScrobbleDelayPercent(oldPercent)
+        }
+    }
+
     @Test fun invalidBackupDoesNotReachPlatformCodeOrMutatePreferences() {
         val oldBackground = AppSettings.stopWhenBackgrounded.value
         for (invalid in listOf("[", "[]", "null", """{"stop_when_backgrounded":""")) {

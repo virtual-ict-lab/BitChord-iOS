@@ -23,4 +23,14 @@ class MusicLinkTextTest {
         assertEquals(query, value.getValue("query").jsonPrimitive.content)
         assertNull(MusicLink.takePendingJson())
     }
+
+    @Test fun catalogIdsAreDistinctFromPathsAndFreeText() {
+        assertEquals(LinkRequest.Track("A-b_1"), MusicLink.parseUrlString("HTTPS://YouTu.Be/A-b_1"))
+        assertEquals(LinkRequest.Page("VLPL_123"), MusicLink.parseUrlString("music.youtube.com/playlist?list=PL_123"))
+        assertNull(MusicLink.parseUrlString("https://music.youtube.com/watch?v=folder%2Fsong"))
+        assertNull(MusicLink.parseUrlString("https://music.youtube.com/watch?v=one%0Atwo"))
+        assertNull(MusicLink.parseUrlString("https://music.youtube.com/playlist?list=one%23two"))
+        assertNull(MusicLink.parseUrlString("https://youtu.be/" + "a".repeat(129)))
+        assertNull(MusicLink.parseUrlString("https://http://youtu.be/song"))
+    }
 }

@@ -39,17 +39,11 @@ func profile(
 func store() -> AccountStore { AccountStore.shared }
 func innertube() -> Innertube { Innertube.shared }
 
-// The shared module reaches the Keychain through a seam the app installs at
-// launch; without it every secret read answers nil and every write is dropped,
-// which looks exactly like a store that does not work. The app's own wiring and
-// its own `Keychain` are compiled in rather than reimplemented here, so this
-// harness cannot pass against a Keychain the app does not actually use.
+// Install the in-memory credential bridge before the first account read.
 let secrets = HarnessSecretStore()
 SecretStoreBridge.shared.setImpl(value: secrets)
 
-// Start from nothing, and leave nothing behind. The store is the Keychain the
-// app itself reads, so a harness that left a pin in it would be a real change to
-// the machine it ran on.
+// Each run starts from isolated credentials and preferences.
 let savedCookie = innertube().cookie
 func reset() {
     for account in store().accounts() { store().forget(accountId: account.accountId) }
@@ -63,20 +57,13 @@ defer {
 }
 
 print("accounts: the store, and the headers a selection produces")
-if secrets.usingKeychain {
-    print("  · credentials in the Keychain, as the app stores them")
-} else {
-    print("  · NOTE: this binary is not entitled for the data-protection keychain, so the")
-    print("    store\'s logic is checked against a isolated in-memory substitute. That is a")
-    print("    property of an unentitled harness, not of the app — see HarnessSecretStore.")
-    check("a probe value survives the secret store", {
-        secrets.put(key: "harness.roundtrip", value: "x")
-        let back = secrets.get(key: "harness.roundtrip")
-        secrets.put(key: "harness.roundtrip", value: nil)
-        return back == "x"
-    }())
-}
-
+print("  · Account credentials are held in memory for this check.")
+check("a probe value survives the secret store", {
+    secrets.put(key: "harness.roundtrip", value: "x")
+    let back = secrets.get(key: "harness.roundtrip")
+    secrets.put(key: "harness.roundtrip", value: nil)
+    return back == "x" && secrets.get(key: "harness.roundtrip") == nil
+}())
 // 1. Nothing stored, nothing selected, and — the part that matters — no
 //    identity claimed by the request path.
 check("a fresh store has no accounts", store().accounts().isEmpty)
@@ -206,28 +193,10 @@ print(failures == 0 ? "\nall \(checks) checks passed" : "\n\(failures) of \(chec
 exit(failures == 0 ? 0 : 1)
 
 
-/// The app's [SecretStoreWiring.Impl], lifted to file scope so this file can hold
-/// it. Identical behaviour — the point of the harness is to exercise the real
-/// seam, and a second implementation would make that untrue.
-/// The store this harness puts behind the shared module's secret seam.
-///
-/// Normally the app's own [Keychain]. An unentitled command-line binary cannot
-/// use the data-protection keychain, though: the app is signed with a
-/// `keychain-access-groups` entitlement and puts itself on it, and a binary
-/// without one lands on macOS's legacy keychain — where `kSecAttrAccessible`,
-/// and therefore [Keychain.put]\'s whole accessibility contract, is silently
-/// unsupported. `SecItemAdd` returns `errSecParam` there and `put` discards the
-/// status, so every write vanishes and the store looks broken when nothing is.
-///
-/// So the backing store is always isolated and substituted — with the substitution said out loud. The alternative is
-/// reporting a failure that is a property of the harness, or (worse) a pass that
-/// came from not checking. What is under test here is the store\'s logic: the id
-/// chains, the ordering, the selection, and the identity the requests end up
-/// carrying. The Keychain\'s own three lines are the app\'s, exercised by the app.
+/// Synthetic credentials for the production account store and request builder.
 final class HarnessSecretStore: SecretStoreBridgeImpl {
     // Synthetic requests must never read, delete, or replace a real account.
     private var values: [String: String] = [:]
-    var usingKeychain: Bool { false }
     func get(key: String) -> String? { values[key] }
     func put(key: String, value: String?) { values[key] = value }
     func read(key: String) -> SecretRead { SecretRead(value: values[key], available: true) }

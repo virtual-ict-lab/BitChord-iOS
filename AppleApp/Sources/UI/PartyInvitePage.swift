@@ -8,6 +8,7 @@ struct PartyInvitePage {
     init?(_ address: String?) {
         guard let address, let page = URLComponents(string: address),
               page.scheme?.lowercased() == "https", page.host?.isEmpty == false,
+              (1...65535).contains(page.port ?? 443),
               page.user == nil, page.password == nil, page.query == nil, page.fragment == nil,
               page.url != nil else { return nil }
         self.page = page
@@ -30,8 +31,8 @@ struct PartyInvitePage {
         // URLSearchParams on the landing page treats literal '+' as space. Encoded %2B survives.
         let query = fragment.replacingOccurrences(of: "+", with: "%20")
         let items = URLComponents(string: "?" + query)?.queryItems ?? []
-        let codes = items.filter { $0.name == "code" }
-        let servers = items.filter { $0.name == "server" }
+        let codes = items.filter { $0.name.lowercased() == "code" }
+        let servers = items.filter { $0.name.lowercased() == "server" }
         guard codes.count == 1, let code = codes[0].value, servers.count <= 1 else { return nil }
         let server = servers.first?.value
         if !servers.isEmpty {
@@ -50,6 +51,7 @@ struct PartyInvitePage {
         guard server.removingPercentEncoding != nil,
               let base = URLComponents(string: server), let scheme = base.scheme?.lowercased(),
               scheme == "http" || scheme == "https", base.host?.isEmpty == false,
+              (1...65535).contains(base.port ?? 443),
               base.user == nil, base.password == nil, base.query == nil, base.fragment == nil,
               server.rangeOfCharacter(from: .whitespacesAndNewlines) == nil, !server.contains("\\"),
               base.percentEncodedPath.split(separator: "/").allSatisfy({ segment in

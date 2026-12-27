@@ -1,6 +1,7 @@
 import concurrent.futures
 import http.client
 import json
+import socket
 import sqlite3
 import tempfile
 import threading
@@ -35,14 +36,18 @@ class FriendsHTTPTest(unittest.TestCase):
         self.thread.join()
         self.server.server_close()
 
-    def call(self, method, route, data=None, who=None, expected=200, extra_headers=None):
+    def call(self, method, route, data=None, who=None, expected=200, extra_headers=None, *, end_write=False):
         headers = {"Content-Type": "application/json"}
         headers.update(extra_headers or {})
         if who is not None:
             headers["Authorization"] = "Bearer " + who["token"]
         conn = http.client.HTTPConnection(*self.server.server_address, timeout=5)
         try:
-            conn.request(method, "/v1" + route, None if data is None else json.dumps(data).encode(), headers)
+            if data is not None and not isinstance(data, bytes):
+                data = json.dumps(data).encode()
+            conn.request(method, "/v1" + route, data, headers)
+            if end_write:
+                conn.sock.shutdown(socket.SHUT_WR)
             response = conn.getresponse()
             value = json.loads(response.read())
             self.assertEqual(response.status, expected, value)
@@ -75,10 +80,14 @@ class FriendsHTTPTest(unittest.TestCase):
         self.assertEqual(self.me(self.b)["friends"][0]["now_playing"], self.song)
         self.assertEqual(self.me(self.c)["friends"], [])
         view = self.me(self.b)
+        self.assertEqual(view["friends"][0]["presence_expires_in"], PRESENCE_TTL)
         for key in (self.a["code"], self.a["token"], '"taste"'):
             self.assertNotIn(key, json.dumps(view))
-        self.now += PRESENCE_TTL
+        self.now += PRESENCE_TTL - 1
+        self.assertEqual(self.me(self.b)["friends"][0]["presence_expires_in"], 1)
+        self.now += 1
         self.assertIsNone(self.me(self.b)["friends"][0]["now_playing"])
+        self.assertNotIn("presence_expires_in", self.me(self.b)["friends"][0])
         self.call("PUT", "/presence", {"track": self.other}, self.a)
         self.call("PUT", "/presence", {"track": None}, self.a)
         self.assertIsNone(self.me(self.b)["friends"][0]["now_playing"])
@@ -93,24 +102,59 @@ class FriendsHTTPTest(unittest.TestCase):
         self.befriend(self.a, self.b)
         for invalid in ("https://other.example/invite/ABC123", "bitchord://party/ABC123?server=http://u:p@example.test",
                         "bitchord://party/ABC123?server=https%3A%2F%2Fmusic.test%2F%252e%252e",
-                        "bitchord://party/ABC123?server=https://music.test&server=https://other.test"):
+                        "bitchord://party/ABC123?server=https://music.test&server=https://other.test",
+                        "bitchord://party/ABC123?server=https://[::1]extra",
+                         "bitchord://party/ABC123?server=https://192.168.1",
+                         "bitchord://party/ABC123?server=https://192.168.0.001",
+                         "bitchord://party/ABC123?server=https://192.168.0.256",
+                        "bitchord://party/ABC123?server=https://music.test/path%25C2%2581"):
             self.call("POST", endpoint, {"link": invalid}, self.a, 400)
         self.call("POST", endpoint, {"link": link}, self.a)
         self.call("POST", endpoint, {"link": link}, self.a)
         invites = self.me(self.b)["invites"]
         self.assertEqual(len(invites), 1)
         inv = invites[0]
-        self.assertEqual(inv, {"id": inv["id"], "from_id": self.a["id"], "from_name": "Alice", "link": link})
+        self.assertEqual(inv, {"id": inv["id"], "from_id": self.a["id"], "from_name": "Alice",
+                               "link": link, "expires_in": INVITE_TTL})
         self.assertFalse(self.me(self.c)["invites"])
         self.call("DELETE", "/invites/" + inv["id"], who=self.c)
         self.assertEqual(self.me(self.b)["invites"], invites)
         self.call("DELETE", "/invites/" + inv["id"], who=self.b)
         self.call("POST", endpoint, {"link": link}, self.a)
         self.assertFalse(self.me(self.b)["invites"])
-        self.call("POST", endpoint, {"link": "bitchord://party/DET456"}, self.a)
+        self.call("POST", endpoint, {"link": "bitchord://party/DET456?server=https://[::1]:8765"}, self.a)
         self.assertEqual(len(self.me(self.b)["invites"]), 1)
-        self.now += INVITE_TTL
+        self.now += INVITE_TTL - 1
+        self.assertEqual(self.me(self.b)["invites"][0]["expires_in"], 1)
+        self.now += 1
         self.assertFalse(self.me(self.b)["invites"])
+
+    def test_crossed_requests_and_concurrent_removal(self):
+        pairs = ((self.a, self.b), (self.b, self.a))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as workers:
+            def both(action):
+                jobs = [workers.submit(action, me, peer) for me, peer in pairs]
+                for job in jobs:
+                    self.assertEqual(job.result(), {"ok": True})
+
+            both(lambda me, peer: self.call("POST", "/requests", {"code": peer["code"]}, me))
+            both(lambda me, peer: self.call("POST", "/requests/" + peer["id"] + "/accept", who=me))
+            for me, peer in pairs:
+                view = self.me(me)
+                self.assertEqual([f["id"] for f in view["friends"]], [peer["id"]])
+                self.assertFalse(view["requests"])
+                self.call("PUT", "/presence", {"track": self.song}, me)
+                self.call("POST", "/friends/" + peer["id"] + "/party",
+                          {"link": "bitchord://party/ABC123?server=http://192.168.0.2:8080"}, me)
+            both(lambda me, peer: self.call("DELETE", "/friends/" + peer["id"], who=me))
+
+        for me, peer in pairs:
+            view = self.me(me)
+            for key in ("friends", "requests", "invites", "mixes"):
+                self.assertFalse(view[key])
+            self.call("POST", "/requests/" + peer["id"] + "/accept", who=me, expected=404)
+            self.call("POST", "/friends/" + peer["id"] + "/party", {"link": "bitchord://party/ABC123"}, me, 403)
+            self.call("POST", "/friends/" + peer["id"] + "/mix", {"request_id": "late"}, me, 403)
 
     def test_durable_mix_and_opt_in(self):
         self.befriend(self.a, self.b)
@@ -139,9 +183,60 @@ class FriendsHTTPTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/friends/" + self.c["id"] + "/mix", req, self.a, 409)["error"], "request_id_conflict")
         self.call("DELETE", "/friends/" + self.b["id"], who=self.a)
         self.assertFalse(self.me(self.b)["mixes"])
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT request_id,mix_id,supplied_title FROM mix_requests").fetchall(),
+                             [(req["request_id"], None, None)])
         self.call("POST", endpoint, req, self.a, 403)
         self.befriend(self.a, self.b)
         self.assertEqual(self.call("POST", endpoint, req, self.a, 410)["error"], "mix_removed")
+
+    def test_ambiguous_or_incomplete_updates_preserve_presence(self):
+        self.befriend(self.a, self.b)
+        self.call("PUT", "/presence", {"track": self.song}, self.a)
+        self.call("PUT", "/presence", {"track": None}, self.a, 400,
+                  extra_headers={"authorization": "Bearer " + self.c["token"]})
+        self.call("PUT", "/presence", {"track": None}, self.a, 400,
+                  extra_headers={"content-type": "text/plain"})
+        self.call("PUT", "/presence", b'{"track":null}', self.a, 400,
+                  extra_headers={"Content-Length": "20"}, end_write=True)
+        for body in (b'{"track":{},"track":null}', b'{"track":null,"x":NaN}',
+                     b'{"track":{"id":"aBcD12345_-","title":"A","title":"B","artist":""}}'):
+            self.call("PUT", "/presence", body, self.a, 400)
+        self.assertEqual(self.me(self.b)["friends"][0]["now_playing"], self.song)
+
+    def test_track_title_must_remain_visible_after_client_cleaning(self):
+        for title in ("\u0081foo", "\u200b", " \u200d \ufeff "):
+            self.call("PUT", "/presence", {"track": dict(self.song, title=title)}, self.a, 400)
+        self.call("PUT", "/presence", {"track": dict(self.song, title="👩\u200d🎤")}, self.a)
+
+    def test_existing_database_ignores_unreadable_tracks_and_scrubs_removed_titles(self):
+        self.befriend(self.a, self.b)
+        for who in (self.a, self.b):
+            self.call("PUT", "/taste", {"tracks": [self.song]}, who)
+        endpoint = "/friends/" + self.b["id"] + "/mix"
+        req = {"request_id": "live", "title": "still shared"}
+        live = self.call("POST", endpoint, req, self.a)
+
+        # Recreate rows written by the older server, then open the same DB.
+        unreadable = dict(self.other, title="\u200b")
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("""INSERT INTO mix_requests(sender,request_id,recipient,supplied_title,created_at)
+                          VALUES(?,'old',?,'removed',?)""", (self.a["id"], self.b["id"], self.now))
+            db.execute("UPDATE accounts SET taste=?, presence=?, presence_until=? WHERE id=?",
+                       (json.dumps([unreadable]), json.dumps(unreadable), self.now + 100, self.a["id"]))
+            db.execute("UPDATE mixes SET tracks=?", (json.dumps([unreadable, self.song]),))
+            db.commit()
+        self.stop()
+        self.start()
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(dict(db.execute("SELECT request_id,supplied_title FROM mix_requests")),
+                             {"old": None, "live": req["title"]})
+        view = self.me(self.b)
+        self.assertIsNone(view["friends"][0]["now_playing"])
+        self.assertEqual(view["mixes"], [live])
+        self.assertEqual(self.call("POST", endpoint, req, self.a), live)
+        self.assertEqual(self.call("POST", endpoint, {"request_id": "old"}, self.a, 410)["error"], "mix_removed")
+        self.assertEqual(self.call("POST", endpoint, {"request_id": "new"}, self.a, 409)["error"], "taste_required")
 
     def test_input_bounds_and_mix_pagination(self):
         self.befriend(self.a, self.b)
@@ -161,6 +256,28 @@ class FriendsHTTPTest(unittest.TestCase):
         self.assertIsNone(earlier["next_mixes_before"])
         self.call("DELETE", "/account", who=self.a)
         self.assertFalse(self.me(self.b)["mixes"])
+
+    def test_removal_preserves_daily_mix_limit_until_expiry(self):
+        self.befriend(self.a, self.b)
+        for who in (self.a, self.b):
+            self.call("PUT", "/taste", {"tracks": [self.song]}, who)
+        endpoint = "/friends/" + self.b["id"] + "/mix"
+        for i in range(20):
+            req = {"request_id": str(i), "title": "Shared"}
+            last = self.call("POST", endpoint, req, self.a)
+        self.assertEqual(self.call("POST", endpoint, req, self.a), last)
+        self.call("DELETE", "/friends/" + self.a["id"], who=self.b)
+        self.befriend(self.a, self.b)
+        self.now += 86400 - 1
+        new = {"request_id": "new"}
+        self.assertEqual(self.call("POST", endpoint, new, self.a, 429)["error"], "mix_rate_limit")
+        self.now += 1
+        self.call("POST", endpoint, new, self.a)
+        self.assertEqual(self.call("POST", endpoint, req, self.a, 410)["error"], "mix_removed")
+        self.call("DELETE", "/account", who=self.b)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM mix_requests").fetchone(), (0,))
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_mix_skips_shared_song_before_taking_next_turn(self):
         self.befriend(self.a, self.b)

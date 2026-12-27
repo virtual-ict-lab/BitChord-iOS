@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// Where a song's moments fall in its music video, for the video toggle.
 ///
@@ -82,8 +83,11 @@ actor VideoVersionAlignment {
     /// The map for this pair, measuring it if no earlier play did. Nil when the
     /// song never finished downloading or the video's audio could not be had.
     func map(songId: String, videoId: String) async -> Map? {
-        guard !Task.isCancelled else { return nil }
-        let key = "\(songId)_\(videoId)"
+        guard !Task.isCancelled, !songId.isEmpty, !videoId.isEmpty else { return nil }
+        // A pair can contain underscores and provider IDs must never be
+        // interpreted as filesystem paths. Keep the filename case-insensitive.
+        let identity = "\(songId.utf8.count):\(songId)\(videoId)"
+        let key = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
         if let known = maps[key] { return known }
         let file = directory.appendingPathComponent("\(key).json")
         if let data = try? Data(contentsOf: file),
@@ -115,7 +119,7 @@ actor VideoVersionAlignment {
                 async let video: Void = Self.download(videoId: videoId, to: videoAudio)
                 _ = try await (song, video)
             } catch {
-                PlaybackDebugLog.shared.record("video align: the audio for \(videoId) failed: \(error)", about: songId)
+                PlaybackDebugLog.shared.record("video align: audio fetch failed, code=\((error as NSError).code)", about: songId)
                 return nil
             }
             let songPath = songAudio.path
@@ -134,7 +138,7 @@ actor VideoVersionAlignment {
             }
             guard !Task.isCancelled else { return nil }
             guard let rec else {
-                PlaybackDebugLog.shared.record("video align: \(videoId) could not be decoded", about: songId)
+                PlaybackDebugLog.shared.record("video align: audio could not be decoded", about: songId)
                 return nil
             }
             let map = Map(
@@ -143,8 +147,8 @@ actor VideoVersionAlignment {
                 minimumWindowSimilarity: rec.minimumWindowSimilarity
             )
             PlaybackDebugLog.shared.record(String(
-                format: "video align: %@ %@ in %.1fs (similarity %.2f, baseline %.2f, window minimum %.2f, coverage %.2f): %@",
-                videoId, rec.confident ? "aligned" : "NOT confident", Date().timeIntervalSince(started),
+                format: "video align: %@ in %.1fs (similarity %.2f, baseline %.2f, window minimum %.2f, coverage %.2f): %@",
+                rec.confident ? "aligned" : "NOT confident", Date().timeIntervalSince(started),
                 rec.similarity, rec.baseline, rec.minimumWindowSimilarity, rec.coverage, map.summary
             ), about: songId)
             if let data = try? JSONEncoder().encode(map) { try? data.write(to: file, options: .atomic) }

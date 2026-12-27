@@ -19,7 +19,7 @@ def section(text, start, end):
 with tempfile.TemporaryDirectory(prefix="bitchord-live-queue-") as temp:
     work = Path(temp)
     # Keep actual selection/party ownership. Substitute the engine load only.
-    methods = section(queue, "    func play(\n", "        let entry = entries[index]") + """
+    methods = section(queue, "    func play(\n", "        let useShuffle = shuffleRequested") + """
         queue = entries.enumerated().map { i, item in var value = item; value.contextOrder = i; return value }
         playingIndex = index; playbackContextID = contextID; state = .playing
     }

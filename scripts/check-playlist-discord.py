@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Run production Swift gateway/removal code with offline service boundaries.
+"""Run the offline presence lifecycle and production playlist behavior.
 
 Requires swiftc (macOS or Linux). The gateway uses an in-memory socket; the
 library bridge returns controlled success/error responses. No accounts/network.
 """
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 
@@ -28,6 +29,19 @@ with tempfile.TemporaryDirectory(prefix='bitchord-review-') as scratch:
     scratch = Path(scratch)
     gateway = (root / 'AppleApp/Sources/PlaybackSession/DiscordGateway.swift').read_text()
     (scratch / 'Gateway.swift').write_text(gateway.replace('import BitChordShared', ''))
+    # Compile the real process-local consent boundary next to the offline socket.
+    account = (root / 'AppleApp/Sources/UI/DiscordLoginView.swift').read_text()
+    for path in ('App/BitChordApp.swift', 'PlaybackSession/PlaybackController.swift',
+                 'UI/Settings/AccountIntegrationsView.swift'):
+        source = (root / 'AppleApp/Sources' / path).read_text()
+        assert 'DiscordGateway.shared.connect(' not in source
+        assert 'getSecret(key: "discord_token")' not in source
+    assert 'discord_rpc_enabled' not in gateway
+    assert 'if let id = request, session.isCurrent(id)' in account and 'guard acceptsRisk' in account
+    assert '.nonPersistent()' in account and '\n        .onDisappear { cancelPending() }' in account
+    assert account.index('.onDisappear { cancelPending() }') > account.index('.confirmationDialog(')
+    (scratch / 'Consent.swift').write_text('import Foundation\nimport Observation\n' +
+        declaration(account, '@MainActor @Observable final class DiscordSession'))
     library = (root / 'AppleApp/Sources/App/LibraryActions.swift').read_text()
     addition = declaration(library, 'static func addToPlaylist(')
     batch = declaration(library, 'static func addToPlaylists(')
@@ -37,7 +51,7 @@ with tempfile.TemporaryDirectory(prefix='bitchord-review-') as scratch:
     add_callback = declaration(library, 'private final class PlaylistAddCB:')
     (scratch / 'Library.swift').write_text(
         'import Foundation\n@MainActor enum LibraryActions {\n' + addition + '\n' + batch + '\n' + removal + '\n}\n' + callback + '\n' + add_callback + '\n' + dto)
-    files = [str(scratch / 'Gateway.swift'), str(scratch / 'Library.swift'),
+    files = [str(scratch / 'Gateway.swift'), str(scratch / 'Consent.swift'), str(scratch / 'Library.swift'),
              str(tests / 'Stubs.swift'), str(tests / 'Checks.swift')]
     model = (root / 'AppleApp/Sources/App/InnertubeDetail.swift').read_text()
     (scratch / 'Model.swift').write_text('import Foundation\n' + declaration(model, 'struct DetailPageModel:'))
@@ -46,19 +60,25 @@ with tempfile.TemporaryDirectory(prefix='bitchord-review-') as scratch:
     (scratch / 'Detail.swift').write_text('import Foundation\n@MainActor final class DetailHarness {\n'
         'var page: DetailPageModel?; var browseId = "VLtest"\n'
         'var controller = ContextFixture(); var continuation: String?\n'
-        'var consumedTokens = Set<String>(); var loadingMore = false; var pageRequestID = UUID()\n'
+        'var consumedTokens = Set<String>(); var pageRequestID = UUID()\n'
+        'private var pageAccount: DetailAccount?; var loadMoreTask: Task<Void, Never>?\n'
+        'func trigger() { if pageAccount == nil { pageAccount = currentAccount }; requestMoreIfNeeded() }\n'
+        'struct Auth { var sessionEpoch = 0 }; var auth = Auth()\n'
         'var suggested: [DetailPageModel.SongPayload] = []\n'
         'var addedSongsNeedReload = false\n'
         'func canAddSongs(_ page: DetailPageModel) -> Bool { page.playlistOwned == true }\n'
         'func add(_ song: QueueEntry) async throws { try await addRecommendedSong(song) }\n'
         'func refresh() { mirrorPlaybackContext() }\n'
-        'func more() async { await loadMore() }\n'
+        'func more() async { await loadMore(request: pageRequestID, account: currentAccount) }\n'
+        + declaration(detail, 'private struct DetailAccount:') + '\n'
+        + declaration(detail, 'private var currentAccount:') + '\n'
         + declaration(picker, 'static func candidates(') + '\n'
         + declaration(detail, 'private func addRecommendedSong(') + '\n'
         + declaration(detail, 'private var playbackOwnsPaging:') + '\n'
+        + declaration(detail, 'private func requestMoreIfNeeded()') + '\n'
         + declaration(detail, 'private func mirrorPlaybackContext()') + '\n'
         + declaration(detail, 'private func applyingPlaylistEdits(') + '\n'
-        + declaration(detail, 'private func loadMore()') + '\n}\n' + declaration(picker, 'struct PlaylistAddError:'))
+        + declaration(detail, 'private func loadMore(') + '\n}\n' + declaration(picker, 'struct PlaylistAddError:'))
     (scratch / 'Picker.swift').write_text('import Foundation\n@MainActor final class PickerHarness {\n'
         'var saving: String?; var added = Set<String>(); var saveError: String?\n'
         'var accountGeneration: Int64? = PageSession.generation(); var receiptScope: String?; var uncertainSong: QueueEntry?\n'
@@ -78,7 +98,10 @@ with tempfile.TemporaryDirectory(prefix='bitchord-review-') as scratch:
     controller = (root / 'AppleApp/Sources/PlaybackSession/PlaybackController.swift').read_text()
     presence = (root / 'AppleApp/Sources/PlaybackSession/PlaybackController+Autoplay.swift').read_text()
     (scratch / 'Controller.swift').write_text('import Foundation\n@MainActor final class PresenceHarness {\n'
+        'struct WidgetFixture { func publish(entry: QueueEntry?, isPlaying: Bool, canNext: Bool, canPrevious: Bool) {} }\n'
+        'let widgetPublisher = WidgetFixture(); var canPlayNext = false; var canPlayPrevious = false\n'
         'var liveSearchQueue: UUID?\n'
+        'var pendingStartGeneration: UInt64?; var playGeneration: UInt64 = 1\n'
         'var current: QueueEntry?; var position = 0.0; var duration = 100.0; var playbackRate = 1.0\n'
         'var isPlaying: Bool { state == .playing }; var sharedPartyPlaybackIsPlaying: Bool?\n'
         + declaration(controller, 'var state: PlaybackState') + '\n'
@@ -100,4 +123,5 @@ with tempfile.TemporaryDirectory(prefix='bitchord-review-') as scratch:
         files.append(str(edits))
     executable = str(scratch / 'checks')
     subprocess.run(['swiftc', '-swift-version', '5', '-parse-as-library', *files, '-o', executable], check=True)
-    subprocess.run([executable], check=True)
+    subprocess.run([executable], check=True, env=dict(os.environ, HOME=str(scratch),
+                   CFFIXED_USER_HOME=str(scratch), XDG_CONFIG_HOME=str(scratch)))

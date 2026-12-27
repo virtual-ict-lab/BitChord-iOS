@@ -26,7 +26,11 @@ struct TestPage { var songs: [TestSong]; var continuation: String?; var thumbnai
 @MainActor final class InnertubeDetail {
     static let shared = InnertubeDetail()
     var pages: [TestPage] = []; var fails = false
-    func browse(browseId: String, force: Bool = false) async throws -> TestPage { try take() }
+    var onBrowse: (() -> Void)?
+    func browse(browseId: String, force: Bool = false) async throws -> TestPage {
+        onBrowse?()
+        return try take()
+    }
     func more(token: String) async throws -> TestPage { try take() }
     private func take() throws -> TestPage {
         if fails || pages.isEmpty { throw CocoaError(.fileReadUnknown) }
@@ -85,9 +89,16 @@ final class FixtureBackend: DownloadBackend, @unchecked Sendable {
         let other = QueueEntry.youtube(videoId: "bbbbbbbbbbb", title: entry.title, artist: entry.artist)
         let quality = PlatformSettings.shared.getString(key: "download_quality", default: "LOSSLESS")
         let request = DownloadStore.digest(entry.source + "|" + entry.id + "|" + quality)
-        let path = root.appendingPathComponent("private.wav").path
+        func managedFile(in directory: URL, name: String) throws -> URL {
+            let audio = directory.appendingPathComponent("audio")
+            try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
+            let file = audio.appendingPathComponent(name)
+            try Data("audio fixture".utf8).write(to: file)
+            return file
+        }
+        let path = try managedFile(in: root, name: "recording.wav").path
         let exported = root.appendingPathComponent("export.wav").path
-        try Data("audio fixture".utf8).write(to: URL(fileURLWithPath: path)); try Data("export".utf8).write(to: URL(fileURLWithPath: exported))
+        try Data("export".utf8).write(to: URL(fileURLWithPath: exported))
         let asset = DownloadStore.Asset(id: "recording", path: path, provider: "youtube", recordingIdentity: entry.id, codec: "PCM", kbps: 1411, lossless: true, youtubeVideoId: entry.id, bytes: 13, sha256: DownloadStore.hashFile(path)!, entry: entry, managed: true)
         var fixture = FixtureIndex()
         fixture.assets[asset.id] = asset; fixture.bindings[request] = asset.id
@@ -100,13 +111,16 @@ final class FixtureBackend: DownloadBackend, @unchecked Sendable {
         assert(store.ratingIDsByPath[path] == entry.id && store.ratingIDsByPath[exported] == nil,
                "only the indexed managed file carries a catalogue rating")
         let absent = QueueEntry.youtube(videoId: "missing-file", title: entry.title, artist: entry.artist)
-        var missingAsset = asset; missingAsset.id = "missing"; missingAsset.entry = absent; missingAsset.path = root.appendingPathComponent("absent.wav").path
+        var missingAsset = asset; missingAsset.id = "missing"; missingAsset.entry = absent; missingAsset.path = root.appendingPathComponent("audio/missing.wav").path
         var missingFixture = fixture; missingFixture.assets[missingAsset.id] = missingAsset
         let missingRoot = root.appendingPathComponent("missing")
         try FileManager.default.createDirectory(at: missingRoot, withIntermediateDirectories: true)
         try JSONEncoder().encode(missingFixture).write(to: missingRoot.appendingPathComponent("index.json"))
         let missingStore = DownloadStore(directory: missingRoot, startWorker: false)
         assert(!missingStore.isDownloaded(absent), "row presence index excludes missing files on restore")
+        try await checkDownloadPaths(root: root, asset: asset)
+        try await checkStagingRecovery(root: root)
+        try await checkReplacedLegacyFile(root: root)
         let rowInvalidated = ObservationFlag()
         withObservationTracking { _ = store.isDownloaded(entry) } onChange: { rowInvalidated.set() }
         store.jobs.append(.init(id: "progress", runID: "fixture", title: "Progress", status: .running, entry: other, quality: "HIGH"))
@@ -119,32 +133,34 @@ final class FixtureBackend: DownloadBackend, @unchecked Sendable {
         var substitute = asset
         substitute.youtubeVideoId = nil
         substitute.provider = "lossless-substitute"
+        let substituteRoot = root.appendingPathComponent("substitute")
+        substitute.path = try managedFile(in: substituteRoot, name: "recording.wav").path
         var substituted = fixture
         substituted.assets[asset.id] = substitute
-        let substituteRoot = root.appendingPathComponent("substitute")
-        try FileManager.default.createDirectory(at: substituteRoot, withIntermediateDirectories: true)
         try JSONEncoder().encode(substituted).write(to: substituteRoot.appendingPathComponent("index.json"))
         let substituteStore = DownloadStore(directory: substituteRoot, startWorker: false)
-        assert(substituteStore.selectedYouTubeVideoId(for: path) == entry.videoId, "history retains the selected YouTube song for a saved lossless substitute")
-        assert(substituteStore.ratingIDsByPath[path] == entry.id, "a verified catalogue selection rates its original song, including substitute audio")
+        assert(substituteStore.selectedYouTubeVideoId(for: substitute.path) == entry.videoId, "history retains the selected YouTube song for a saved lossless substitute")
+        assert(substituteStore.ratingIDsByPath[substitute.path] == entry.id, "a verified catalogue selection rates its original song, including substitute audio")
         var ambiguous = substitute
         ambiguous.entryKeys = [entry.source + "|" + entry.id, other.source + "|" + other.id]
+        let alternativesRoot = root.appendingPathComponent("aliases")
+        ambiguous.path = try managedFile(in: alternativesRoot, name: "recording.wav").path
         var alternatives = fixture
         alternatives.assets[asset.id] = ambiguous
-        let alternativesRoot = root.appendingPathComponent("aliases")
-        try FileManager.default.createDirectory(at: alternativesRoot, withIntermediateDirectories: true)
         try JSONEncoder().encode(alternatives).write(to: alternativesRoot.appendingPathComponent("index.json"))
-        assert(DownloadStore(directory: alternativesRoot, startWorker: false).ratingIDsByPath[path] == nil,
+        let alternateStore = DownloadStore(directory: alternativesRoot, startWorker: false)
+        assert(alternateStore.isDownloaded(entry) && alternateStore.ratingIDsByPath[ambiguous.path] == nil,
                "a local path shared by two catalogue tracks does not inherit either rating")
         let rejecting = FixtureBackend(); rejecting.verificationFails = true
         let rejectedStore = DownloadStore(directory: substituteRoot, startWorker: false, backend: rejecting)
         let rejectedAsset = await rejectedStore.playbackAsset(for: entry)
-        assert(rejectedAsset == nil && FileManager.default.fileExists(atPath: path), "legacy substitutions fail closed without deleting the user's saved file")
+        assert(rejectedAsset == nil && FileManager.default.fileExists(atPath: substitute.path), "legacy substitutions fail closed without deleting the user's saved file")
         let acceptingStore = DownloadStore(directory: substituteRoot, startWorker: false, backend: FixtureBackend())
         let acceptedAsset = await acceptingStore.playbackAsset(for: entry)
         let acceptedIndex = try JSONDecoder().decode(FixtureIndex.self, from: Data(contentsOf: substituteRoot.appendingPathComponent("index.json")))
         assert(acceptedAsset?.recordingVerified == true && acceptedIndex.assets[asset.id]?.recordingVerified == true, "a verified legacy substitution persists its recording check")
         var originalAsset = asset; originalAsset.id = "original"; originalAsset.lossless = false; originalAsset.kbps = 128
+        originalAsset.path = try managedFile(in: substituteRoot, name: "original.wav").path
         substituted.assets[originalAsset.id] = originalAsset
         try JSONEncoder().encode(substituted).write(to: substituteRoot.appendingPathComponent("index.json"))
         let pinnedStore = DownloadStore(directory: substituteRoot, startWorker: false, backend: rejecting)
@@ -152,17 +168,22 @@ final class FixtureBackend: DownloadBackend, @unchecked Sendable {
         assert(pinnedAsset?.id == originalAsset.id, "reverting to original chooses saved YouTube bytes even when a higher-quality substitute also exists")
         assert(store.asset(for: other) == nil, "identical title is not recording identity")
         assert(store.download(entry) == .alreadyExists, "individual ownership reuses quality-compatible asset")
+        store.refresh(); await store.waitForRefresh()
         store.removeOwner("first"); assert(FileManager.default.fileExists(atPath: path), "overlapping owner preserves audio")
         store.removeOwner("second"); assert(FileManager.default.fileExists(atPath: path), "individual ownership survives collection removal")
         store.retainPlayback(paths: [path])
         store.removeOwner("single:" + request); assert(FileManager.default.fileExists(atPath: path), "reader reservation defers deletion")
         store.retainPlayback(paths: []); assert(!FileManager.default.fileExists(atPath: path), "last owner and reader release deletes private copy")
+        await store.waitForRefresh()
+        assert(store.items.isEmpty, "the last playback lease release removes the deleted row")
         assert(!store.isDownloaded(entry) && rowInvalidated.value, "asset removal updates observable row presence")
         assert(FileManager.default.fileExists(atPath: exported), "export survives private asset cleanup")
         let legacyRoot = root.appendingPathComponent("legacy")
         try FileManager.default.createDirectory(at: legacyRoot, withIntermediateDirectories: true)
         let oldFile = legacyRoot.appendingPathComponent("Same title.wav")
+        let oldLyrics = legacyRoot.appendingPathComponent("Same title.lrc")
         try Data("legacy bytes".utf8).write(to: oldFile)
+        try Data("personal lyrics".utf8).write(to: oldLyrics)
         let migrationRoot = root.appendingPathComponent("migration")
         let migrated = DownloadStore(directory: migrationRoot, startWorker: false, legacyDirectory: legacyRoot)
         migrated.refresh()
@@ -173,13 +194,12 @@ final class FixtureBackend: DownloadBackend, @unchecked Sendable {
         assert(migrated.isDownloaded(legacyEntry), "legacy migration populates row presence")
         assert(migrated.provenance(for: oldFile.path) == nil, "legacy names do not establish YouTube provenance")
         migrated.retainPlayback(paths: [oldFile.path]); migrated.delete(oldFile.path)
-        let delayed = DownloadStore(directory: migrationRoot, startWorker: false)
+        let delayed = DownloadStore(directory: migrationRoot, startWorker: false, legacyDirectory: legacyRoot)
         delayed.retainPlayback(paths: [])
         assert(!FileManager.default.fileExists(atPath: oldFile.path), "explicit legacy deletion survives relaunch and waits for readers")
+        assert(FileManager.default.fileExists(atPath: oldLyrics.path), "removing a legacy song preserves unrelated user sidecars")
         let qualityRoot = root.appendingPathComponent("quality")
-        try FileManager.default.createDirectory(at: qualityRoot, withIntermediateDirectories: true)
-        let lowPath = qualityRoot.appendingPathComponent("low.m4a")
-        try Data("audio fixture".utf8).write(to: lowPath)
+        let lowPath = try managedFile(in: qualityRoot, name: "low-recording.m4a")
         var low = asset; low.id = "low-recording"; low.path = lowPath.path
         low.codec = "AAC"; low.kbps = 96; low.lossless = false
         var qualityIndex = FixtureIndex(); qualityIndex.assets[low.id] = low
@@ -208,6 +228,11 @@ final class FixtureBackend: DownloadBackend, @unchecked Sendable {
         _ = await recovered.downloadCollection(browseId: "playlist")
         let membership = try JSONDecoder().decode(FixtureIndex.self, from: Data(contentsOf: index)).owners.values.first { $0.browseId == "playlist" }!
         assert(membership.requests.count == 1, "successful refresh commits ordered membership")
+        InnertubeDetail.shared.pages = [TestPage(songs: [TestSong(entry: other)], continuation: nil)]
+        InnertubeDetail.shared.onBrowse = { recovered.removeOwner(membership.id) }
+        _ = await recovered.downloadCollection(browseId: "playlist")
+        InnertubeDetail.shared.onBrowse = nil
+        assert(!recovered.hasCollection("playlist"), "an in-flight refresh cannot restore a collection removed while browsing")
         try Data("corrupt index".utf8).write(to: index)
         let corrupt = DownloadStore(directory: root, startWorker: false); corrupt.clearDownloads()
         assert(try! String(contentsOf: index, encoding: .utf8) == "corrupt index", "corrupt index neither overwrites nor authorizes deletion")
@@ -222,6 +247,17 @@ final class FixtureBackend: DownloadBackend, @unchecked Sendable {
         assert(entries.allSatisfy { worker.isDownloaded($0) }, "completed downloads populate row presence")
         assert(worker.activity(for: entries[0])?.phase == .saved, "song activity becomes downloaded after publication")
         assert(backend.counts().0 == 2 && backend.counts().1 == 3, "worker permits exactly two concurrent transfers")
+        let firstPath = worker.asset(for: entries[0])!.path
+        let secondPath = worker.asset(for: entries[1])!.path
+        worker.retainPlayback(paths: [firstPath])
+        worker.delete([firstPath, secondPath, exported])
+        assert(FileManager.default.fileExists(atPath: firstPath) && !FileManager.default.fileExists(atPath: secondPath)
+               && FileManager.default.fileExists(atPath: exported) && worker.isDownloaded(entries[2]),
+               "bulk deletion respects playback leases, unrelated files and unselected downloads")
+        worker.retainPlayback(paths: [])
+        await worker.waitForRefresh()
+        assert(!FileManager.default.fileExists(atPath: firstPath) && worker.items.count == 1,
+               "bulk deletions finish when playback releases the selected file")
         let joiningBackend = FixtureBackend(); joiningBackend.sharedRecording = true
         let joining = DownloadStore(directory: root.appendingPathComponent("joining"), legacyDirectory: legacyRoot, backend: joiningBackend)
         _ = joining.download(entries[0]); _ = joining.download(entries[1])
@@ -277,7 +313,10 @@ final class FixtureBackend: DownloadBackend, @unchecked Sendable {
         assert(SponsorBlockStore.parse(Data("not JSON".utf8)).isEmpty, "malformed SponsorBlock responses fail open")
         let logDirectory = root.appendingPathComponent("diagnostics")
         try FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
-        for n in 0..<6 { try Data("RUN START interrupted".utf8).write(to: logDirectory.appendingPathComponent("old-\(n).log")) }
+        for n in 0..<6 {
+            let filename = "160000000\(n).000000-\(UUID().uuidString).log"
+            try Data("RUN START interrupted".utf8).write(to: logDirectory.appendingPathComponent(filename))
+        }
         let log = PlaybackDebugLog(directory: logDirectory)
         log.record("Authorization: Bearer secret credential")
         log.record("url=https://example.com/audio?signature=secret accountId=secret /Users/private/Music/file.wav")
@@ -298,4 +337,142 @@ final class FixtureBackend: DownloadBackend, @unchecked Sendable {
         print("Download and diagnostic persistence checks complete")
     }
     @MainActor static func otherJobId(_ store: DownloadStore) -> String { store.jobs[0].id }
+
+    @MainActor static func checkDownloadPaths(root: URL, asset: DownloadStore.Asset) async throws {
+        let files = FileManager.default
+        let location = root.appendingPathComponent("isolated-index")
+        let audio = location.appendingPathComponent("audio")
+        try files.createDirectory(at: audio, withIntermediateDirectories: true)
+        var index = FixtureIndex()
+        index.assets[asset.id] = asset // Valid file owned by another Downloads container.
+        let linked = audio.appendingPathComponent("linked.wav")
+        try files.createSymbolicLink(at: linked, withDestinationURL: URL(fileURLWithPath: asset.path))
+        var link = asset; link.id = "linked"; link.path = linked.path
+        index.assets[link.id] = link
+        let directory = audio.appendingPathComponent("folder.wav")
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        let marker = directory.appendingPathComponent("keep")
+        try Data([1]).write(to: marker)
+        var folder = asset; folder.id = "folder"; folder.path = directory.path
+        index.assets[folder.id] = folder
+        var external = asset
+        external.managed = false; external.provider = "legacy"
+        external.id = "legacy:" + DownloadStore.digest(asset.path)
+        index.assets[external.id] = external; index.pendingDeletes = [external.id]
+        try JSONEncoder().encode(index).write(to: location.appendingPathComponent("index.json"))
+        let store = DownloadStore(directory: location, legacyDirectory: location.appendingPathComponent("legacy"))
+        await store.waitUntilReady()
+        precondition(!store.isDownloaded(asset.entry))
+        store.clearDownloads()
+        precondition(files.fileExists(atPath: asset.path) && files.fileExists(atPath: linked.path)
+                     && files.fileExists(atPath: marker.path))
+        print("PASS restored download records cannot claim unrelated files, symlinks, or directories")
+    }
+
+    @MainActor static func checkReplacedLegacyFile(root: URL) async throws {
+        let files = FileManager.default
+        let legacy = root.appendingPathComponent("legacy-links")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let first = legacy.appendingPathComponent("selected.wav")
+        let second = legacy.appendingPathComponent("unselected.wav")
+        try Data("selected".utf8).write(to: first)
+        let original = Data("unselected".utf8)
+        try original.write(to: second)
+        let store = DownloadStore(directory: root.appendingPathComponent("links-index"), startWorker: false, legacyDirectory: legacy)
+        try files.removeItem(at: first)
+        try files.createSymbolicLink(at: first, withDestinationURL: second)
+        let alias = QueueEntry(id: "alias", title: "alias", artist: "", source: first.path, isLocal: true)
+        precondition(store.asset(for: alias)?.path == second.path)
+        store.delete([first.path, legacy.appendingPathComponent("missing.wav").path])
+        await store.waitForRefresh()
+        let remaining = try Data(contentsOf: second)
+        precondition(remaining == original && store.items.map(\.path) == [second.path])
+        print("PASS deleting a replaced legacy file preserves its unselected playback alias target")
+        store.delete(legacy.path + "/./unselected.wav")
+        precondition(!files.fileExists(atPath: second.path))
+        print("PASS deletion matches a normalized path to a directly selected legacy file")
+
+        try original.write(to: second)
+        let fixed = Date(timeIntervalSince1970: 1_700_000_000)
+        try files.setAttributes([.modificationDate: fixed], ofItemAtPath: second.path)
+        let pending = DownloadStore(directory: root.appendingPathComponent("replaced-index"), startWorker: false, legacyDirectory: legacy)
+        let local = QueueEntry(id: "local", title: "local", artist: "", source: second.path, isLocal: true)
+        precondition(pending.asset(for: local) != nil)
+        pending.retainPlayback(paths: [second.path])
+        pending.delete(second.path)
+        let replacement = Data(repeating: 0x41, count: original.count)
+        try replacement.write(to: second, options: .atomic)
+        try files.setAttributes([.modificationDate: fixed], ofItemAtPath: second.path)
+        pending.retainPlayback(paths: [])
+        let remainingBytes = try Data(contentsOf: second)
+        precondition(remainingBytes == replacement)
+        print("PASS deferred deletion preserves a same-size legacy replacement with an unchanged modification date")
+    }
+
+    @MainActor static func checkStagingRecovery(root: URL) async throws {
+        let files = FileManager.default
+        let directory = root.appendingPathComponent("staged-downloads")
+        let audio = directory.appendingPathComponent("audio")
+        try files.createDirectory(at: audio, withIntermediateDirectories: true)
+        func staged(in folder: URL, suffix: String = "") -> URL {
+            folder.appendingPathComponent(".incoming-" + UUID().uuidString + suffix)
+        }
+        func exists(_ file: URL) -> Bool { files.fileExists(atPath: file.path) }
+        let data = Data(repeating: 7, count: 128 * 1024)
+        let stale = staged(in: audio, suffix: ".wav")
+        let link = staged(in: audio, suffix: ".wav")
+        let hardLink = staged(in: audio, suffix: ".wav")
+        let subdirectory = staged(in: audio, suffix: ".wav")
+        let unsupported = staged(in: audio, suffix: ".txt")
+        let unrelated = audio.appendingPathComponent(".incoming-personal.wav")
+        let unnamed = audio.appendingPathComponent(UUID().uuidString + ".wav")
+        let legacy = root.appendingPathComponent("staged-legacy")
+        try files.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let personal = staged(in: legacy, suffix: ".wav")
+        for item in [stale, personal, unsupported, unrelated, unnamed] { try data.write(to: item) }
+        try files.createSymbolicLink(at: link, withDestinationURL: personal)
+        try files.linkItem(at: personal, to: hardLink)
+        try files.createDirectory(at: subdirectory, withIntermediateDirectories: true)
+        let store = DownloadStore(directory: directory, startWorker: false, legacyDirectory: legacy)
+        precondition(!exists(stale) && [personal, link, hardLink, subdirectory, unsupported, unrelated, unnamed].allSatisfy(exists))
+        print("PASS restoration reclaims only private, unlinked, UUID-named download staging files")
+        let active = staged(in: audio, suffix: ".flac")
+        let lease = try DiskCache.stagingLease(in: audio)
+        try data.write(to: active)
+        _ = DownloadStore(directory: directory, startWorker: false, legacyDirectory: legacy)
+        precondition(exists(active))
+        print("PASS a second store restoring the folder skips a live staging file")
+        store.clearDownloads()
+        precondition(exists(active) && exists(personal))
+        try lease.close()
+        store.clearDownloads()
+        precondition(!exists(active) && exists(personal) && exists(unrelated) && exists(unnamed))
+        print("PASS clearing downloads skips a live writer and recovers the staging file after its lease ends")
+
+        let cacheRoot = root.appendingPathComponent("staged-streams")
+        let cache = StreamFileCache(directory: cacheRoot)
+        let source = root.appendingPathComponent("tiny-source.wav")
+        try Data([1,2,3]).write(to: source)
+        await cache.store("keep", path: source.path, codec: "PCM")
+        let orphan = staged(in: cacheRoot)
+        let foreign = staged(in: cacheRoot, suffix: ".wav")
+        try data.write(to: orphan)
+        try data.write(to: foreign)
+        await cache.trim(limitBytes: 64 * 1024)
+        let playable = await cache.path(for: "keep")
+        precondition(!exists(orphan) && exists(foreign) && playable != nil)
+        print("PASS trimming reclaims abandoned cache copies before evicting playable songs")
+        let writing = staged(in: cacheRoot)
+        let writingLease = try DiskCache.stagingLease(in: cacheRoot)
+        try data.write(to: writing)
+        await cache.trim(limitBytes: 64 * 1024)
+        let kept = await cache.path(for: "keep")
+        precondition(exists(writing) && kept != nil)
+        await cache.clear()
+        precondition(exists(writing) && exists(foreign))
+        try writingLease.close()
+        await cache.clear()
+        precondition(!exists(writing) && exists(foreign))
+        print("PASS cache trim and clear protect active writes and non-cache staging names")
+    }
 }

@@ -17,7 +17,6 @@ native-core/src/analyzer/beat.rs.
 from __future__ import annotations
 
 import argparse
-import json
 import subprocess
 import sys
 import tempfile
@@ -39,13 +38,21 @@ def aggregate_chunks(outputs, chunks, frames):
     """Copy the same frame ranges beat.rs copies, no padding and no overlap."""
     beat = np.zeros(frames, dtype=np.float32)
     downbeat = np.zeros(frames, dtype=np.float32)
-    for (start, length, keep_from, keep_to), (chunk_beat, chunk_downbeat) in zip(chunks, outputs):
-        for index in range(keep_from, min(keep_to, length)):
-            target = start + index
-            if target >= frames:
-                break
-            beat[target] = chunk_beat[index]
-            downbeat[target] = chunk_downbeat[index]
+    covered = 0
+    for (start, length, keep_from, keep_to), (chunk_beat, chunk_downbeat) in zip(
+        chunks, outputs, strict=True
+    ):
+        if not (0 <= keep_from < keep_to <= length and 0 <= start <= frames - length):
+            raise ValueError("invalid chunk bounds")
+        if start + keep_from != covered:
+            raise ValueError("gap or overlap between chunks")
+        for dest, values in ((beat, chunk_beat), (downbeat, chunk_downbeat)):
+            if values.shape != (length,) or not np.isfinite(values).all():
+                raise ValueError("unexpected chunk shape or non-finite logits")
+            dest[covered : start + keep_to] = values[keep_from:keep_to]
+        covered = start + keep_to
+    if covered != frames:
+        raise ValueError("incomplete chunk coverage")
     return beat, downbeat
 
 
@@ -65,7 +72,7 @@ def run_coreml(model, mel, chunks):
         if length != common.TARGET_FRAMES:
             raise ValueError("Core ML only accepts fixed 1500-frame chunks")
         x = np.ascontiguousarray(mel[start : start + length][None]).copy()
-        result = model.predict({"spectrogram": x})
+        result = common.predict_coreml(model, x)
         outputs.append((result["beat"][0], result["downbeat"][0]))
     return aggregate_chunks(outputs, chunks, len(mel))
 
@@ -141,6 +148,13 @@ def main(argv=None):
     parser.add_argument("--cores", type=int, default=4)
     args = parser.parse_args(argv)
 
+    common.require_prediction_runtime()
+    if args.tracks:
+        mels = [args.mels / f"{name}.bin" for name in args.tracks]
+    else:
+        mels = sorted(args.mels.glob("*.bin"))
+    if not mels:
+        raise SystemExit("no mel dumps to compare")
     torch.set_num_threads(max(1, args.cores))
     args.out.mkdir(parents=True, exist_ok=True)
     checkpoint = common.ensure_checkpoint(args.cache_dir, args.checkpoint)
@@ -153,11 +167,9 @@ def main(argv=None):
         str(args.coreml_dir / "BeatThisFinal0.int8.mlpackage"),
         compute_units=ct.ComputeUnit.CPU_AND_NE,
     )
+    common.validate_coreml_model(fp16)
+    common.validate_coreml_model(int8)
 
-    if args.tracks:
-        mels = [args.mels / f"{name}.bin" for name in args.tracks]
-    else:
-        mels = sorted(args.mels.glob("*.bin"))
     report = {"tracks": {}}
     for mel_path in mels:
         mel = common.read_mel(mel_path)
@@ -213,8 +225,9 @@ def main(argv=None):
             flush=True,
         )
 
-    common.write_json(args.out / "parity.json", report)
-    print(json.dumps(report, indent=2, sort_keys=True))
+    if not report["tracks"]:
+        raise SystemExit("no mel dumps with at least 1500 frames to compare")
+    print(common.write_json(args.out / "parity.json", report))
 
 
 if __name__ == "__main__":

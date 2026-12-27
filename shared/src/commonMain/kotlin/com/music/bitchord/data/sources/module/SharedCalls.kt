@@ -1,14 +1,14 @@
 package com.music.bitchord.data.sources.module
 
-import com.music.bitchord.data.DebugLog
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlin.concurrent.Volatile
 import kotlin.time.Duration
-import kotlin.time.Duration.Companion.minutes
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
@@ -66,7 +66,9 @@ internal class SharedCalls<T>(
      */
     private class Pending<T>(val work: Deferred<Result<T>>, val startedAt: TimeMark)
 
-    private val entries = HashMap<String, Pending<T>>()
+    // Synchronous cache invalidation can race a producer finishing on another
+    // dispatcher. Publish immutable snapshots so nobody mutates a map being read.
+    private val entries = MutableStateFlow<Map<String, Pending<T>>>(emptyMap())
 
     /**
      * Held across the lookup *and* the insert. Two coroutines missing together
@@ -81,31 +83,35 @@ internal class SharedCalls<T>(
         produce: suspend () -> Result<T>,
     ): Result<T> {
         val entry = lock.withLock {
-            val live = entries[key]?.takeIf {
-                it.work.isActive || it.startedAt.elapsedNow() < ttl
+            val live = entries.value[key]?.takeIf {
+                !it.work.isCompleted || (!it.work.isCancelled && it.startedAt.elapsedNow() < ttl)
             }
             if (live != null) {
                 log(describe() + if (live.work.isActive) " — ALREADY RUNNING" else " — CACHE HIT")
                 live
             } else {
-                if (entries.size >= MAX_ENTRIES) prune()
-                Pending(scope.async { produce() }, TimeSource.Monotonic.markNow()).also {
-                    entries[key] = it
+                // The producer owns cleanup. The original waiter may already have
+                // cancelled by the time an independent provider request fails.
+                lateinit var pending: Pending<T>
+                val work = scope.async(start = CoroutineStart.LAZY) {
+                    var keep = false
+                    try {
+                        produce().also { keep = it.isSuccess }
+                    } finally {
+                        if (!keep) entries.update { if (it[key] === pending) it - key else it }
+                    }
                 }
+                pending = Pending(work, TimeSource.Monotonic.markNow())
+                entries.update { prune(it) + (key to pending) }
+                work.start()
+                pending
             }
         }
-        return entry.work.await().also { result ->
-            // By identity, so a retry that has already replaced this entry is not
-            // thrown away along with the failure it replaced. `HashMap` has no
-            // two-argument `remove`, so the identity check is explicit — removing
-            // blind would drop a *newer* entry that a retry had already installed
-            // for this key, and with it a call that is still in flight.
-            if (result.isFailure && entries[key] === entry) entries.remove(key)
-        }
+        return entry.work.await()
     }
 
     /** Everything held, dropped — the configuration it was all about is gone. */
-    fun clear() = entries.clear()
+    fun clear() { entries.value = emptyMap() }
 
     /**
      * Drops answers that have already completed, while preserving work still in
@@ -117,11 +123,11 @@ internal class SharedCalls<T>(
      * joins running work and starts fresh for everything else.
      */
     fun clearCompleted() {
-        entries.entries.removeAll { !it.value.work.isActive }
+        entries.update { snapshot -> snapshot.filterValues { !it.work.isCompleted } }
     }
 
     /** For diagnostics: how many answers are being held. */
-    internal fun size(): Int = entries.size
+    internal fun size(): Int = entries.value.size
 
     /**
      * Drops the entries nearest expiry.
@@ -130,11 +136,12 @@ internal class SharedCalls<T>(
      * check is a backstop against an unbounded key space (a search typed per
      * keystroke would otherwise be one entry each), not a routine cost.
      */
-    private fun prune() {
-        entries.entries.sortedBy { it.value.startedAt.elapsedNow() }
-            .take(entries.size / 4)
-            .forEach { entries.remove(it.key) }
-        if (entries.size >= MAX_ENTRIES) entries.clear()
+    private fun prune(snapshot: Map<String, Pending<T>>): Map<String, Pending<T>> {
+        if (snapshot.size < MAX_ENTRIES) return snapshot
+        val oldest = snapshot.entries.filter { it.value.work.isCompleted }
+            .sortedByDescending { it.value.startedAt.elapsedNow() }
+            .take(snapshot.size / 4)
+        return snapshot - oldest.map { it.key }
     }
 
     private companion object {

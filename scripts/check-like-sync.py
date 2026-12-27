@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory(prefix="bitchord-like-sync-") as temp:
                     str(root / "AppleApp/Sources/App/LikeStore.swift"),
                     str(root / "scripts/like-sync-verify/Checks.swift"),
                     "-o", str(binary)], check=True)
-    env = dict(os.environ, XDG_CONFIG_HOME=temp)
+    env = dict(os.environ, HOME=temp, CFFIXED_USER_HOME=temp, XDG_CONFIG_HOME=temp)
     suite = "BitChord.LikeSync.Relaunch." + uuid.uuid4().hex
     for arguments in (["seed", suite], ["restore", suite], []):
         subprocess.run([str(binary), *arguments], check=True, timeout=35, env=env)

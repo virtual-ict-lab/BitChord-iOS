@@ -51,14 +51,13 @@ extension PlaybackController {
                 guard let json, let data = json.data(using: .utf8),
                       let payload = try? JSONDecoder().decode(CanvasPayload.self, from: data),
                       let url = URL(string: payload.url) else {
-                    NSLog("[BitChord] no animated artwork found for '%@' by '%@'", entry.title, entry.artist)
+                    NSLog("[BitChord] no animated artwork found")
                     return
                 }
                 self.canvasURL = url
                 self.canvasFallbackURL = payload.fallbackUrl.flatMap(URL.init(string:))
                 self.canvasSource = payload.source
-                NSLog("[BitChord] animated artwork source=%@ host=%@ for '%@'",
-                      payload.source, url.host ?? "unknown", entry.title)
+                NSLog("[BitChord] animated artwork found")
             }
         })
         if entry.albumName == nil {
@@ -77,15 +76,13 @@ extension PlaybackController {
                               let data = json.data(using: .utf8),
                               let payload = try? JSONDecoder().decode(CanvasPayload.self, from: data),
                               let url = URL(string: payload.url) else {
-                            NSLog("[BitChord] no animated artwork found for '%@' by '%@' after album metadata arrived",
-                                  latest.title, latest.artist)
+                            NSLog("[BitChord] no animated artwork found after album metadata arrived")
                             return
                         }
                         self.canvasURL = url
                         self.canvasFallbackURL = payload.fallbackUrl.flatMap(URL.init(string:))
                         self.canvasSource = payload.source
-                        NSLog("[BitChord] animated artwork source=%@ host=%@ for '%@' after album metadata arrived",
-                              payload.source, url.host ?? "unknown", latest.title)
+                        NSLog("[BitChord] animated artwork found after album metadata arrived")
                     }
                 })
             }

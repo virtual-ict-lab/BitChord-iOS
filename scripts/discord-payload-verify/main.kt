@@ -18,6 +18,10 @@ fun main() {
         DiscordBridge.resolveArtwork("test-only", url) { asset, _ -> result.complete(asset) }
         return result.get(5, java.util.concurrent.TimeUnit.SECONDS)
     }
+    verify("no artwork request before consent") {
+        lookup(cover) == null && com.music.bitchord.data.http.Http.urls.isEmpty()
+    }
+    DiscordBridge.beginSession()
     verify("lookup exchanges only the public URL at the application's Discord endpoint") {
         lookup(cover) == "mp:external/sample/https/i.ytimg.com/cover.jpg" &&
             com.music.bitchord.data.http.Http.urls == listOf(cover)
@@ -26,9 +30,21 @@ fun main() {
         lookup("file:///private/local.jpg") == null && lookup("https://example.net/private") == null &&
             com.music.bitchord.data.http.Http.urls == listOf(cover)
     }
+    verify("signed or private catalogue paths never leave the device") {
+        listOf("?signature=fixture", "#private", "%3Ftoken=fixture", "\\private").all {
+            lookup(cover + it) == null && DiscordBridge.artworkCandidates(cover + it, null, null).isEmpty()
+        } && com.music.bitchord.data.http.Http.urls == listOf(cover)
+    }
+    DiscordBridge.endSession()
+    verify("no artwork request after disconnection") {
+        lookup(cover) == null && com.music.bitchord.data.http.Http.urls == listOf(cover)
+    }
     val path = "external/hash-123/https/lh3.googleusercontent.com/cover"
     verify("external asset response becomes a gateway media proxy reference") {
         DiscordBridge.artworkResult(200, """[{"external_asset_path":"$path"}]""") == ("mp:$path" to 0.0)
+    }
+    verify("the proxy response cannot restore a private query") {
+        DiscordBridge.artworkResult(200, """[{"external_asset_path":"$path?private"}]""").first == null
     }
     verify("invalid or unavailable assets yield text-only activity") {
         listOf("[]", "not JSON", """[{"external_asset_path":"https://example.org/cover"}]""")

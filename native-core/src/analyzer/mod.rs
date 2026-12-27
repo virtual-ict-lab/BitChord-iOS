@@ -39,6 +39,8 @@ fn active_generation() -> Option<u64> {
 
 pub use beat::Grid;
 pub use models::analyzer_ready;
+#[cfg(test)]
+pub(crate) use models::vocal_ready;
 pub(crate) use models::InferenceBudget;
 pub use plan::{
     last_analysis_sources, last_transition_edges, next_energy_dip, plan_pair,
@@ -94,6 +96,8 @@ pub const BEAT_SPECTROGRAM_MELS: usize = 128;
 pub const BEAT_SPECTROGRAM_FFT: usize = 1024;
 pub const BEAT_SPECTROGRAM_HOP: usize = 441;
 const RESAMPLER_ZERO_CROSSINGS: f64 = 32.0;
+/// Per offline PCM buffer, including buffers returned through UniFFI (128 MiB).
+pub(crate) const MAX_ANALYSIS_SAMPLES: usize = 32 * 1024 * 1024;
 const MIN_HZ: f64 = 30.0;
 const MAX_HZ: f64 = 11_000.0;
 const LOG_MULTIPLIER: f64 = 1000.0;
@@ -110,11 +114,15 @@ pub fn resample(input: &[f32], input_rate: f64, output_rate: f64) -> Vec<f32> {
 /// `zero_crossings`, and a caller that needs no studio-grade stopband (the
 /// version aligner's chroma) can trade it for speed.
 pub fn resample_with(input: &[f32], input_rate: f64, output_rate: f64, zero_crossings: f64) -> Vec<f32> {
-    if input.is_empty() || input_rate <= 0.0 || output_rate <= 0.0 {
+    if input.is_empty()
+        || !input_rate.is_finite() || input_rate <= 0.0
+        || !output_rate.is_finite() || output_rate <= 0.0
+        || !zero_crossings.is_finite() || zero_crossings <= 0.0
+    {
         return Vec::new();
     }
     if (input_rate - output_rate).abs() < 1e-6 {
-        return input.to_vec();
+        return if input.len() <= MAX_ANALYSIS_SAMPLES { input.to_vec() } else { Vec::new() };
     }
 
     let ratio = output_rate / input_rate;
@@ -122,7 +130,9 @@ pub fn resample_with(input: &[f32], input_rate: f64, output_rate: f64, zero_cros
     let half_width = zero_crossings / (2.0 * cutoff);
 
     let output_count = (input.len() as f64 * ratio).floor() as usize;
-    if output_count == 0 {
+    // Reject invalid rate ratios before the kernel-size cast or allocation.
+    // 4096 taps per side accommodates 128:1 downsampling at the default quality.
+    if output_count == 0 || output_count > MAX_ANALYSIS_SAMPLES || half_width > 4096.0 {
         return Vec::new();
     }
 
@@ -351,7 +361,7 @@ pub fn compute_beat_spectrogram(samples: &[f32], sample_rate: f64) -> BeatSpectr
         frames: 0,
         values: Vec::new(),
     };
-    if (sample_rate - BEAT_SPECTROGRAM_SAMPLE_RATE).abs() > 1.0 {
+    if !sample_rate.is_finite() || (sample_rate - BEAT_SPECTROGRAM_SAMPLE_RATE).abs() > 1.0 {
         return result;
     }
 
@@ -415,6 +425,18 @@ pub fn compute_beat_spectrogram(samples: &[f32], sample_rate: f64) -> BeatSpectr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_resampling_parameters_and_excessive_outputs_are_rejected() {
+        let samples = [1.0; 1024];
+        for rate in [f64::NAN, f64::INFINITY, -1.0, 0.0] {
+            assert!(resample(&samples, rate, 44_100.0).is_empty());
+            assert!(resample(&samples, 44_100.0, rate).is_empty());
+        }
+        assert!(resample(&samples, 1.0, 44_100.0).is_empty());
+        assert!(resample_with(&samples, 44_100.0, 22_050.0, f64::MAX).is_empty());
+        assert_eq!(compute_beat_spectrogram(&samples, f64::NAN).frames, 0);
+    }
 
     #[test]
     fn resample_passthrough_on_equal_rates() {

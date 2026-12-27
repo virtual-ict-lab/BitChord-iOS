@@ -73,13 +73,13 @@ object VideoVersionBridge {
     ) {
         val generation = Innertube.sessionGeneration
         bridgeScope.launch {
-            val known = cacheLock.withLock { cached(videoId, Clock.System.now().toEpochMilliseconds()) }
-            if (known != null) {
-                callback.onResult(encode(known), null)
-                return@launch
-            }
             try {
+                val known = cacheLock.withLock { cached(videoId, Clock.System.now().toEpochMilliseconds()) }
                 Innertube.checkSession(generation)
+                if (known != null) {
+                    callback.onResult(encode(known), null)
+                    return@launch
+                }
                 val counterpart = try {
                     parseCounterpart(Innertube.next(videoId), videoId)
                 } catch (error: CancellationException) {
@@ -93,7 +93,10 @@ object VideoVersionBridge {
                     searchOfficialVideos(videoId, title, artist, durationText, generation)
                 }
                 Innertube.checkSession(generation)
-                cacheLock.withLock { store(videoId, found, Clock.System.now().toEpochMilliseconds()) }
+                cacheLock.withLock {
+                    Innertube.checkSession(generation)
+                    store(videoId, found, Clock.System.now().toEpochMilliseconds())
+                }
                 callback.onResult(encode(found), null)
             } catch (e: Throwable) {
                 callback.onResult(null, e.message ?: e.toString())

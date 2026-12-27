@@ -83,12 +83,13 @@ struct SpotifyCanvasAuthView: View {
     var body: some View {
         Form {
             Section {
-                SecureField("sp_dc cookie", text: $cookie)
-                    .textContentType(.password)
+                IntegrationCredentialField(title: "sp_dc cookie", value: $cookie) {
+                    AppSettings.shared.setSpotifySpdc(value: $0)
+                }
             } header: {
                 Text("Spotify Canvas Setup")
             } footer: {
-                Text("Paste the sp_dc cookie from an open Spotify web session. BitChord uses it only to look up looping motion art. Leave blank to skip.")
+                Text("The optional sp_dc cookie lets BitChord look up looping motion art and access your Spotify playlists for import. Leave blank to skip.")
             }
         }
         .formStyle(.grouped)

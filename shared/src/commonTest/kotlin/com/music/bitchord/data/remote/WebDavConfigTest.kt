@@ -60,6 +60,27 @@ class WebDavConfigTest {
     fun `a real address is configured`() {
         assertTrue(WebDavConfig.isConfigured("cloud.example.com"))
         assertTrue(WebDavConfig.isConfigured("https://cloud.example.com/remote.php/dav/files/me/Music"))
+        assertTrue(WebDavConfig.isConfigured("HTTP://localhost:8080/Music"))
+        assertTrue(WebDavConfig.isConfigured("https://[2001:db8::1]:8443/dav"))
+        assertTrue(WebDavConfig.isConfigured("https://cloud.example.com/DJ%20Music"))
+    }
+
+    @Test
+    fun savedDirectoriesCannotContainCredentialsQueryFragmentsOrAmbiguousPaths() {
+        for (address in listOf(
+            "ftp://example.org/music", "https://example.org:0", "https://example.org:65536",
+            "https://example.org:", "https://example.org:bad", "https://[::1]unused/dav",
+            "https://user@example.org", "https://user:pass@example.org",
+            "https://example.org/path?value=1", "https://example.org/path#item",
+            "https://example.org/path\\name", "https://example.org/%2e%2e/music",
+            "https://example.org/music%2Falbum", "https://example.org/\u0000",
+        )) {
+            assertFalse(WebDavConfig.isConfigured(address), address)
+        }
+        assertNull(WebDavConfig.fileUrlOf("webdav:https://user@example.org/clip.flac"))
+        val signed = "https://cdn.example.org/clip.flac?expires=1&test=true"
+        assertEquals(signed, WebDavConfig.fileUrlOf(WebDavConfig.idFor(signed)))
+        assertEquals("", WebDavConfig.fileNameOf("https://example.org?path=a/b.flac"))
     }
 
     // ---- The host ---------------------------------------------------------
@@ -71,9 +92,7 @@ class WebDavConfigTest {
 
     @Test
     fun `a host and no port is the same host as a host and a port`() {
-        // The credential is attached by host, so a share on 8443 has to get the same
-        // secret as one on 443 — and matching on the port too would send it to a host
-        // it does not belong to.
+        // Host names alone are for display. Credential checks include the port.
         assertEquals(WebDavConfig.hostOf("https://cloud.example.com/dav"), WebDavConfig.hostOf("https://cloud.example.com:8443/dav"))
     }
 
@@ -111,6 +130,22 @@ class WebDavConfigTest {
     }
 
     // ---- The credential ---------------------------------------------------
+
+    @Test
+    fun credentialsRequireHttpsExceptOnExplicitLocalShares() {
+        assertTrue(WebDavConfig.canSendCredentials("https://cloud.example.org/Music"))
+        for (host in listOf("localhost:8081", "127.0.0.1", "nas.local:5000", "10.1.2.3",
+                            "172.16.0.1", "172.31.255.254", "192.168.1.20", "[::1]", "[fd31::1]")) {
+            assertTrue(WebDavConfig.canSendCredentials("http://$host/dav"), host)
+        }
+        for (host in listOf("cloud.example.org", "localhost.example.org", "nas.local.example.org",
+                            "192.168.1.1.example.org", "10.1.2.300", "010.1.2.3", "172.15.255.254",
+                            "172.32.0.1", "[2001:db8::1]", "user@localhost")) {
+            val address = "http://$host/dav"
+            assertFalse(WebDavConfig.canSendCredentials(address), host)
+        }
+        assertTrue(WebDavConfig.isConfigured("http://cloud.example.org/Music"))
+    }
 
     @Test
     fun `a credential is basic auth over base64`() {

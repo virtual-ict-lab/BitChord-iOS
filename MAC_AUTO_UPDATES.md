@@ -1,10 +1,11 @@
 # macOS automatic updates
 
-BitChord uses Sparkle 2.10 for macOS updates. It checks the `appcast.xml` feed
-in this repository, downloads the DMG attached to a GitHub Release, and verifies
-Sparkle's EdDSA signature before installing it. iPhone and iPad builds instead
-show an update alert and link to the same repository's release notes; the user
-updates through the channel they originally used to install BitChord.
+BitChord uses Sparkle 2.11.1 for macOS updates. The macOS target checks the
+[upstream appcast](https://raw.githubusercontent.com/bagumamartin/BitChord/main/appcast.xml)
+declared in `AppleApp/project.yml`. It requires a signed feed and verifies the
+download before extraction. Packaging checks the exported feed URL and public
+key against that manifest. iPhone and iPad builds use the separate
+[BitChord-iOS release channel](https://github.com/virtual-ict-lab/BitChord-iOS/releases).
 
 ## Preferences
 

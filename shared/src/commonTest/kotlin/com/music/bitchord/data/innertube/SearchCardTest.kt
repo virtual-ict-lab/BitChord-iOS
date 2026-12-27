@@ -2,6 +2,7 @@ package com.music.bitchord.data.innertube
 
 import com.music.bitchord.data.model.BrowseType
 import com.music.bitchord.data.model.SearchResult
+import com.music.bitchord.data.settings.AppSettings
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -285,6 +286,19 @@ class SearchCardTest {
             assertTrue(InnertubeParser.parseSearchPage(body).isEmpty())
             val result = InnertubeParser.parseSearchPage(body, includeVideos = true).single()
             assertEquals(videoId, (result as? SearchResult.Track)?.song?.videoId)
+        }
+    }
+
+    @Test
+    fun videoSearchWorksWithConversionDisabled() {
+        val previous = AppSettings.convertVideoToAudio.value
+        try {
+            AppSettings.setConvertVideoToAudio(false)
+            val video = row("ccccccccccc", "Video", "UCabcdefghijklmnop", true, type = "動画")
+            val results = InnertubeParser.parseSearchPage(searchPage(emptyList(), listOf(video)), includeVideos = true)
+            assertEquals("ccccccccccc", (results.single() as SearchResult.Track).song.videoId)
+        } finally {
+            AppSettings.setConvertVideoToAudio(previous)
         }
     }
 

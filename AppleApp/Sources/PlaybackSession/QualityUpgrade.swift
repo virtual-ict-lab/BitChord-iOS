@@ -53,6 +53,7 @@ enum QualityUpgrade {
     }
 
     private struct Pending {
+        let id = UUID()
         var target: Target
         var inFlight: Task<Candidate?, Never>?
         var playing: Format?
@@ -90,6 +91,9 @@ enum QualityUpgrade {
 
     static func shelve(_ mediaId: String, stream: Candidate) {
         store.lock.lock(); defer { store.lock.unlock() }
+        // A cancelled lookup can finish after the mixer rejected this track.
+        // Never re-offer a rejected copy through the shelf on a route change.
+        guard !store.refused.contains(mediaId) else { return }
         store.shelved[mediaId] = stream
         store.asked.remove(mediaId)
     }
@@ -124,9 +128,11 @@ enum QualityUpgrade {
             inFlight?.cancel()
             return false
         }
+        let previous = store.pending[mediaId]?.inFlight
         store.pending[mediaId] = Pending(target: target, inFlight: inFlight, playing: playing)
         store.racing.insert(mediaId)
         store.lock.unlock()
+        if previous != inFlight { previous?.cancel() }
         return true
     }
 
@@ -153,25 +159,19 @@ enum QualityUpgrade {
     }
 
     static func refuseUpgrades(_ mediaId: String) {
-        store.lock.lock(); defer { store.lock.unlock() }
-        store.refused.insert(mediaId)
+        discard(mediaId, refuse: true)
     }
 
     static func resetAutomaticAttemptForRoute(_ mediaId: String) {
-        store.lock.lock(); defer { store.lock.unlock() }
-        store.asked.remove(mediaId)
-        store.refused.remove(mediaId)
-    }
-
-    static func couldStillUpgrade(
-        mediaId: String,
-        canSubstitute: Bool
-    ) -> Bool {
-        store.lock.lock(); defer { store.lock.unlock() }
-        if store.upgraded.contains(mediaId) { return false }
-        if store.asked.contains(mediaId) || store.refused.contains(mediaId) { return false }
-        if store.pending[mediaId] != nil { return false }
-        return canSubstitute
+        // Providers that require a lossless output skipped the previous query.
+        // A failed verification remains refused until an explicit user request.
+        let task = store.lock.withLock { () -> Task<Candidate?, Never>? in
+            store.asked.remove(mediaId)
+            guard let old = store.pending[mediaId] else { return nil }
+            store.pending[mediaId] = Pending(target: old.target, inFlight: nil, playing: old.playing)
+            return old.inFlight
+        }
+        task?.cancel()
     }
 
     static func adoptUnresolved(
@@ -181,25 +181,17 @@ enum QualityUpgrade {
         playing: Format?,
         canSubstitute: Bool
     ) -> Bool {
-        guard couldStillUpgrade(mediaId: mediaId, canSubstitute: canSubstitute) else {
-            return false
-        }
-        if Format.isLosslessCodec(playingCodec) {
-            store.lock.lock()
+        let unavailable = Format.isLosslessCodec(playingCodec)
+            || target.title.trimmingCharacters(in: .whitespaces).isEmpty
+        store.lock.lock(); defer { store.lock.unlock() }
+        guard canSubstitute, !store.upgraded.contains(mediaId), !store.asked.contains(mediaId),
+              !store.refused.contains(mediaId), store.pending[mediaId] == nil else { return false }
+        if unavailable {
             store.asked.insert(mediaId)
-            store.lock.unlock()
             return false
         }
-        if target.title.trimmingCharacters(in: .whitespaces).isEmpty {
-            store.lock.lock()
-            store.asked.insert(mediaId)
-            store.lock.unlock()
-            return false
-        }
-        store.lock.lock()
         store.pending[mediaId] = Pending(target: target, inFlight: nil, playing: playing)
         store.racing.insert(mediaId)
-        store.lock.unlock()
         return true
     }
 
@@ -210,31 +202,28 @@ enum QualityUpgrade {
         playingDurationSec: Int?,
         search: () async -> Candidate?
     ) async -> Candidate? {
-        let snapshot = store.lock.withLock { () -> (Task<Candidate?, Never>?, Format?)? in
-            guard let waiting = store.pending[mediaId] else { return nil }
-            return (waiting.inFlight, waiting.playing)
-        }
-        guard let (inFlight, playing) = snapshot else { return nil }
+        guard !Task.isCancelled, let waiting = store.lock.withLock({ store.pending[mediaId] }) else { return nil }
 
         var found: Candidate?
         var answered = false
         defer {
-            if answered {
-                store.lock.withLock {
+            store.lock.withLock {
+                // A route change or a new selection of the same recording can
+                // replace this query before the previous provider returns.
+                guard store.pending[mediaId]?.id == waiting.id else { return }
+                if answered {
                     store.pending.removeValue(forKey: mediaId)
                     store.asked.insert(mediaId)
                 }
-            }
-            if found == nil {
-                onRaceEnd(mediaId)
+                if found == nil { store.racing.remove(mediaId) }
             }
         }
 
-        if let lookup = inFlight {
+        if let lookup = waiting.inFlight {
             let late = await lookup.value
-            guard !Task.isCancelled else { return nil }
+            guard !Task.isCancelled, store.lock.withLock({ store.pending[mediaId]?.id == waiting.id }) else { return nil }
             if let late,
-               worthSwapping(late.format, playing: playing),
+               worthSwapping(late.format, playing: waiting.playing),
                sameRecordingAs(late.durationSec, playingDurationSec)
             {
                 found = late
@@ -243,7 +232,7 @@ enum QualityUpgrade {
             }
         }
         let next = await search()
-        guard !Task.isCancelled else { return nil }
+        guard !Task.isCancelled, store.lock.withLock({ store.pending[mediaId]?.id == waiting.id }) else { return nil }
         found = next
         answered = true
         return next
@@ -272,7 +261,12 @@ enum QualityUpgrade {
     }
 
     static func forget(_ mediaId: String) {
+        discard(mediaId, refuse: false)
+    }
+
+    private static func discard(_ mediaId: String, refuse: Bool) {
         store.lock.lock()
+        if refuse { store.refused.insert(mediaId) }
         let inflight = store.pending.removeValue(forKey: mediaId)?.inFlight
         store.forced.removeValue(forKey: mediaId)
         store.shelved.removeValue(forKey: mediaId)
@@ -299,6 +293,7 @@ enum QualityUpgrade {
 
     static func force(_ mediaId: String, stream: Candidate) {
         store.lock.lock(); defer { store.lock.unlock() }
+        guard !store.refused.contains(mediaId) else { return }
         store.forced[mediaId] = stream
     }
 
@@ -335,9 +330,12 @@ enum QualityUpgrade {
         // The shared signature is `Int?` (a nullable boxed `Int32`), so the bridge
         // takes an optional boxed integer and Swift will not silently widen a nil
         // into a zero — which would read as "both runtimes are 0s, so they agree".
-        SourceResolverBridge.shared.sameRecordingAs(
-            candidateSec: candidateSec.map { KotlinInt(value: Int32($0)) },
-            playingSec: playingSec.map { KotlinInt(value: Int32($0)) }
+        let candidate = candidateSec.flatMap(Int32.init(exactly:))
+        let playing = playingSec.flatMap(Int32.init(exactly:))
+        guard candidateSec == nil || candidate != nil, playingSec == nil || playing != nil else { return false }
+        return SourceResolverBridge.shared.sameRecordingAs(
+            candidateSec: candidate.map { KotlinInt(value: $0) },
+            playingSec: playing.map { KotlinInt(value: $0) }
         )
     }
 

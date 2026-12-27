@@ -80,7 +80,10 @@ object JamInviteLink {
 
         val path = raw.substringBefore('?').substringAfter("://", "").substringAfter('/', "")
         val query = raw.substringAfter('?', "").substringBefore('#')
-        val servers = query.split('&').filter { percentDecode(it.substringBefore('=')).equals("server", ignoreCase = true) }
+        val fields = query.split('&').groupBy { percentDecode(it.substringBefore('='), strict = true)?.lowercase() }
+        if (null in fields) return null
+        val servers = fields["server"].orEmpty()
+        val codes = fields["code"].orEmpty()
         val server = when (servers.size) {
             0 -> null
             1 -> sanitizeServerUrl(percentDecode(servers.single().substringAfter('=', ""), strict = true)) ?: return null
@@ -89,15 +92,18 @@ object JamInviteLink {
 
         // A custom scheme: `bitchord://party/<CODE>` or `bitchord://party?code=<CODE>`.
         if (scheme == CUSTOM_SCHEME && host == CUSTOM_HOST) {
-            val fromPath = path.trim('/').takeIf { it.isNotEmpty() }
-            val candidate = fromPath ?: queryParam(query, "code") ?: return null
-            if ('/' in candidate) return null
-            val code = cleanCode(candidate) ?: return null
+            val fromPath = path.removeSuffix("/").takeIf { it.isNotEmpty() }
+            val candidate = when {
+                fromPath != null && codes.isEmpty() -> fromPath
+                fromPath == null && codes.size == 1 -> codes.single().substringAfter('=', "")
+                else -> return null
+            }
+            val code = percentDecode(candidate, strict = true)?.let(::strictCode) ?: return null
             return ParsedJamInvite(code = code, serverUrl = server)
         }
 
         // The web domain: `https://bitchord.kushagrasingh.in/invite/<CODE>`.
-        if (scheme == "https" && host == HOST) {
+        if (scheme == "https" && host == HOST && codes.isEmpty()) {
             val match = INVITE_PATH.matchEntire(path) ?: return null
             return ParsedJamInvite(code = match.groupValues[1].uppercase(), serverUrl = server)
         }
@@ -125,10 +131,9 @@ object JamInviteLink {
      * what stops a whole sentence being accepted as a code and then failing
      * silently against the server.
      */
-    internal fun cleanCode(raw: String): String? {
-        val letters = raw.filter { it.isLetterOrDigit() }
-        return letters.takeIf { INVITE_CODE.matches(it) }?.uppercase()
-    }
+    internal fun cleanCode(raw: String): String? = strictCode(raw.filter { it.isLetterOrDigit() })
+
+    internal fun strictCode(raw: String): String? = raw.takeIf { INVITE_CODE.matches(it) }?.uppercase()
 
     /**
      * The server an invite names, or null when it names none or names nonsense.
@@ -138,15 +143,8 @@ object JamInviteLink {
      * produces. A missing *host* is refused, because that is not a server address.
      */
     internal fun sanitizeServerUrl(raw: String?): String? {
-        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val authorityAndPath = trimmed.substringAfter("://")
-        if ('@' in authorityAndPath.substringBefore('/') ||
-            '\\' in trimmed || trimmed.any { it.isISOControl() }) return null
-        for (segment in authorityAndPath.substringAfter('/', "").split('/')) {
-            val decoded = percentDecode(segment, strict = true) ?: return null
-            if (decoded == "." || decoded == ".." || decoded.any { it == '/' || it == '\\' || it.isISOControl() }) return null
-        }
-        return ServerUrl.parseAndNormalize(trimmed).normalizedOrNull?.takeIf { it.isNotEmpty() }
+        if (raw == null || raw.any { it.isISOControl() }) return null
+        return ServerUrl.parseAndNormalize(raw).normalizedOrNull?.takeIf { it.isNotEmpty() }
     }
 
     /** A query parameter, percent-decoded, matching the name case-insensitively. */
@@ -160,7 +158,7 @@ object JamInviteLink {
     }
 
     /** Keep literal plus signs. Server addresses require well-formed escapes at both encoding layers. */
-    private fun percentDecode(value: String, strict: Boolean = false): String? {
+    internal fun percentDecode(value: String, strict: Boolean = false): String? {
         if ('%' !in value) return value
         val out = StringBuilder(value.length)
         val bytes = ByteArray(value.length)

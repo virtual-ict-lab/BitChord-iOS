@@ -1,6 +1,5 @@
 import Foundation
 import AppKit
-import JavaScriptCore
 import ImageIO
 import UniformTypeIdentifiers
 import BitChordShared
@@ -31,25 +30,35 @@ private final class Callback: EngineCallback, @unchecked Sendable {
     @MainActor static func main() async throws {
         setbuf(stdout, nil)
         for _ in 0..<40 {
-            weak var released: JSContext?
+            weak var released: ModuleJsEngine.Engine?
             autoreleasepool {
-                let engine = ModuleJsEngine.Engine(moduleId: "memory", script: "module.exports.searchTracks = function(q) { return [{title:q}]; };", fetchBase: "https://example.invalid/")
-                released = engine.context
-                expect(engine.context.evaluateScript("__bch_mod.searchTracks('fixture')[0].title")?.toString() == "fixture", "module exports changed")
-                engine.context.evaluateScript("var timerFired = false; setTimeout(function() { timerFired = true; }, 0);")
-                expect(engine.context.evaluateScript("timerFired")?.toBool() == true, "timer binding stopped executing callbacks")
+                let reply = ModuleReply { _, _ in }
+                let code = """
+                var count = 0;
+                module.exports.searchTracks = async function(q) {
+                    await new Promise(done => setTimeout(function(n) { count += n; done(); }, 1, 2));
+                    return q + count;
+                };
+                """
+                guard let engine = ModuleJsEngine.Engine(script: code, fetchBase: "https://example.invalid/", starting: reply)
+                else { fatalError("Module interpreter initialization failed") }
+                released = engine
+                let first = engine.run(export: "searchTracks", input: "fixture", quality: "", reply: reply)
+                let second = engine.run(export: "searchTracks", input: "fixture", quality: "", reply: reply)
+                expect(first == "fixture2" && second == "fixture4", "lost timer, module state or closure")
+                expect(engine.reusable, "healthy module not reusable")
+                reply.finish(nil, nil)
             }
-            expect(released == nil, "module interpreter leaked after its engine was released")
+            expect(released == nil, "module worker leaked after its last caller")
         }
         print("PASS 40 interpreter lifecycles, module exports, and timer execution")
-
-        let paths = AutomixModelPolicy.paths(beat: "beat", vocal: "vocal", playbackStarted: false, enabled: true, efficient: false)
+        let paths = AutomixModelPolicy.paths(beat: "beat", vocal: "vocal", accelerator: nil, playbackStarted: false, enabled: true, efficient: false)
         expect(paths.beat.isEmpty && paths.vocal.isEmpty, "browsing loaded models")
-        let disabled = AutomixModelPolicy.paths(beat: "beat", vocal: "vocal", playbackStarted: true, enabled: false, efficient: false)
+        let disabled = AutomixModelPolicy.paths(beat: "beat", vocal: "vocal", accelerator: nil, playbackStarted: true, enabled: false, efficient: false)
         expect(disabled.beat.isEmpty && disabled.vocal.isEmpty, "disabled Automix retained models")
-        let efficient = AutomixModelPolicy.paths(beat: "beat", vocal: "vocal", playbackStarted: true, enabled: true, efficient: true)
+        let efficient = AutomixModelPolicy.paths(beat: "beat", vocal: "vocal", accelerator: nil, playbackStarted: true, enabled: true, efficient: true)
         expect(efficient.beat == "beat" && efficient.vocal.isEmpty, "Efficient mode loaded vocals")
-        let enabled = AutomixModelPolicy.paths(beat: "beat", vocal: "vocal", playbackStarted: true, enabled: true, efficient: false)
+        let enabled = AutomixModelPolicy.paths(beat: "beat", vocal: "vocal", accelerator: nil, playbackStarted: true, enabled: true, efficient: false)
         expect(enabled.beat == "beat" && enabled.vocal == "vocal", "normal Automix lost models")
         print("PASS model lifetime policy for browsing, disabled, Efficient, and normal playback")
 

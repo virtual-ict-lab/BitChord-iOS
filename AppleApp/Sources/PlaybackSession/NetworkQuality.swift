@@ -35,7 +35,7 @@ final class NetworkQuality {
                     // their offsets, rather than waiting out a socket timeout.
                     if self.pathSignature != nil && self.connected {
                         if wasConnected { StreamDownloadBridge.shared.networkChanged() }
-                        DiscordGateway.shared.artworkNetworkChanged()
+                        if DiscordBridge.shared.isAllowed() { DiscordGateway.shared.artworkNetworkChanged() }
                     }
                 }
                 self.pathSignature = signature

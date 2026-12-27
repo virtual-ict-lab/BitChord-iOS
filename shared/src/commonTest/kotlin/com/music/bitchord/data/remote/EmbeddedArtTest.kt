@@ -1,6 +1,8 @@
 package com.music.bitchord.data.remote
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
+import kotlin.io.encoding.Base64
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -172,6 +174,48 @@ class EmbeddedArtTest {
         assertNull(extract(reader(file)))
     }
 
+    @Test
+    fun flacImageLengthCannotBorrowTrailingBytesFromTheNextBlock() {
+        val bytes = flacWithPicture("image/jpeg", JPEG)
+        val declared = bytes.size - 8 - 8
+        u24(declared - 1).copyInto(bytes, destinationOffset = 5)
+        assertNull(extract(reader(bytes)))
+    }
+
+    @Test
+    fun flacDescriptionMustFitTheBlockBeforeReadingAnotherRange() {
+        val bytes = flacWithPicture("image/jpeg", JPEG)
+        u32be(Int.MAX_VALUE).copyInto(bytes, destinationOffset = 16 + "image/jpeg".length)
+        val file = reader(bytes)
+        assertNull(extract(file))
+        assertTrue(file.requests.all { it.first < file.size })
+    }
+
+    @Test
+    fun oggCommentsAreReadAcrossPacketsAndPages() {
+        fun page(table: ByteArray, data: ByteArray, continued: Boolean = false): ByteArray {
+            val header = ByteArray(27)
+            "OggS".encodeToByteArray().copyInto(header)
+            if (continued) header[5] = 1
+            header[26] = table.size.toByte()
+            return header + table + data
+        }
+        val picture = flacWithPicture("image/png", PNG).let { it.copyOfRange(8, it.size - 8) }
+        val field = ("METADATA_BLOCK_PICTURE=" + Base64.Default.encode(picture)).encodeToByteArray()
+        fun comments(vendorLength: Int) = u32be(vendorLength).reversedArray() + ByteArray(vendorLength) +
+            byteArrayOf(1, 0, 0, 0) + u32be(field.size).reversedArray() + field
+        val first = byteArrayOf(1) + "vorbis".encodeToByteArray()
+        val tag = byteArrayOf(3) + "vorbis".encodeToByteArray() + comments(0)
+        val combined = page(byteArrayOf(first.size.toByte(), tag.size.toByte()), first + tag)
+        assertTrue(PNG.contentEquals(assertNotNull(extract(reader(combined))).bytes))
+
+        val opus = "OpusTags".encodeToByteArray() + comments(240)
+        val start = page(byteArrayOf(255.toByte()), opus.copyOfRange(0, 255))
+        val end = page(byteArrayOf((opus.size - 255).toByte()), opus.copyOfRange(255, opus.size), true)
+        assertTrue(PNG.contentEquals(assertNotNull(extract(reader(start + end))).bytes))
+        assertNull(extract(reader(start)))
+    }
+
     // ---- ID3 --------------------------------------------------------------
 
     @Test
@@ -309,6 +353,15 @@ class EmbeddedArtTest {
             override suspend fun read(offset: Long, length: Int): ByteArray = throw IllegalStateException("gone")
         }
         assertNull(extract(broken))
+    }
+
+    @Test
+    fun cancelledArtworkReadIsNotConvertedToAMissingCover() = runTest {
+        val cancelled = object : EmbeddedArt.Reader {
+            override val size: Long = 1_000
+            override suspend fun read(offset: Long, length: Int): ByteArray = throw CancellationException()
+        }
+        kotlin.test.assertFailsWith<CancellationException> { EmbeddedArt.extract(cancelled) }
     }
 
     @Test

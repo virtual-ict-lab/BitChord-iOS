@@ -19,6 +19,7 @@ extension PlaybackController {
                     }
                     return
                 }
+                recoveringEntryID = pending.entryID
                 loadCurrent(playingIndex, startAt: pending.position, refreshAutoplay: false, freshResolution: true)
                 return
             }

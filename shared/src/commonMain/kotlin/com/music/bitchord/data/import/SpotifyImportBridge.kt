@@ -41,7 +41,7 @@ object SpotifyImportBridge {
     /** A playlist's name and every track in it. */
     fun playlist(input: String, callback: ResultCallback) = deliver(callback) {
         val id = SpotifyImport.playlistId(input)
-            ?: error("That link is not a Spotify playlist. Paste a playlist link or its id.")
+            ?: throw SpotifyImportProblem("That link is not a Spotify playlist. Paste a playlist link or its id.")
         val playlist = SpotifyImport.loadPlaylist(id)
         buildJsonObject {
             put("id", playlist.id)
@@ -83,23 +83,30 @@ object SpotifyImportBridge {
         privacy: String,
         videoIds: List<String>,
         callback: ResultCallback,
-    ) = deliver(callback) {
+    ) {
         val generation = Innertube.sessionGeneration
-        Innertube.checkSession(generation)
-        val policy = PlaylistPrivacy.entries.firstOrNull { it.name.equals(privacy, ignoreCase = true) }
-            ?: PlaylistPrivacy.PRIVATE
-        val id = Innertube.createPlaylist(name, policy, videoIds = videoIds)
-        Innertube.checkSession(generation)
-        buildJsonObject { put("playlistId", id) }.toString()
+        deliver(callback) {
+            Innertube.checkSession(generation)
+            val policy = PlaylistPrivacy.entries.firstOrNull { it.name.equals(privacy, ignoreCase = true) }
+                ?: PlaylistPrivacy.PRIVATE
+            val id = Innertube.createPlaylist(name, policy, videoIds = videoIds, generation = generation)
+            Innertube.checkSession(generation)
+            buildJsonObject { put("playlistId", id) }.toString()
+        }
     }
 
     private fun deliver(callback: ResultCallback, block: suspend () -> String) {
         scope.launch {
-            try {
-                callback.onResult(block(), null)
-            } catch (e: Throwable) {
-                callback.onResult(null, e.message ?: e.toString())
+            val result = runCatching { block() }
+            val problem = result.exceptionOrNull()
+            // Transport and decoder exceptions can include URLs or response
+            // fragments. Keep them out of the user-visible import sheet.
+            val message = when (problem) {
+                null -> null
+                is SpotifyImportProblem -> problem.message
+                else -> "Could not complete the Spotify import. Please try again."
             }
+            callback.onResult(result.getOrNull(), message)
         }
     }
 }

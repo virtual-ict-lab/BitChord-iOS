@@ -4,7 +4,7 @@ enum State { case playing, paused, buffering, stopped }
 enum TrackEndReason { case natural, error }
 enum RepeatMode { case off, one }
 enum Command { case toggle, seek(Double) }
-struct Entry { let id = "song", source = "yt:song" }
+struct Entry { let id = "song", source = "yt:song", title = "Test", albumName: String? = nil }
 enum Origin: String { case cache }
 struct Failure { let source: String }
 final class NetworkQuality {
@@ -16,12 +16,15 @@ final class Engine {
     func seek(seconds: Double) { seeks.append(seconds) }
     func pause() throws {}
     func stop() throws {}
+    func holdTrackEnd(hold: Bool) throws {}
+    func setSleepGain(gain: Float) throws {}
     var sourceErrors: [Failure] = []
     func drainSourceErrors() -> [Failure] { defer { sourceErrors.removeAll() }; return sourceErrors }
     struct Output { let bufferedFrames: UInt64 = 0 }
     func outputHealth() -> Output { Output() }
 }
 struct OutputStubs {
+    func publish(entry: Entry?, isPlaying: Bool, canNext: Bool, canPrevious: Bool) {}
     func begin() {}
     func end() {}
     func pause() {}
@@ -35,10 +38,23 @@ struct OutputStubs {
 enum AudioSessionManager { static let isActive = false }
 enum QualityUpgrade { static func forget(_ id: String) {} }
 struct VideoPlayback { static let shared = Self(); func transportClockChanged() {} }
-struct PlaybackTrackerBridge {
-    static let shared = Self()
+final class PlaybackTrackerBridge {
+    static let shared = PlaybackTrackerBridge()
+    var starts: [String] = []
     func onTrackChanged(positionSeconds: Int64) {}
-    func onPlaying(videoId: String) {}
+    func onPlaying(videoId: String) { starts.append(videoId) }
+}
+final class QueueBuilderBridge {
+    static let shared = QueueBuilderBridge()
+    var played: [String] = []
+    func rememberPlayed(videoId: String) { played.append(videoId) }
+}
+final class ScrobbleBridge {
+    static let shared = ScrobbleBridge()
+    var durations: [Int32] = []
+    func nowPlaying(artist: String, title: String, album: String?, durationSec: Int32, positionMs: Int64) {
+        durations.append(durationSec)
+    }
 }
 enum HeadphoneRouting { static let shared = OutputStubs() }
 extension OutputStubs { func releaseWhenIdle() async {} }
@@ -49,6 +65,7 @@ final class PlaybackController {
     func toggleWaitingLiveSearch() -> Bool { false }
     static let backRestartsAfter = 3.0
     let engine = Engine(), nowPlaying = OutputStubs(), debugLog = OutputStubs()
+    let widgetPublisher = OutputStubs(), canPlayNext = false, canPlayPrevious = true
     let loadBackgroundTime = OutputStubs(), loadSubmissionGate = OutputStubs()
     var dolbyRenderer: OutputStubs?
     var state: State = .playing, repeatMode: RepeatMode = .off
@@ -57,6 +74,12 @@ final class PlaybackController {
     var engineLoadedId: String? = "song", loadedSourcePath: String? = "https://example.invalid/song"
     var historyVideoID: String?, lastError: String?, recoveringEntryID: String?
     var playGeneration: UInt64 = 2, resumeGeneration: UInt64 = 0, loadingGeneration: UInt64?
+    var pendingStartGeneration: UInt64?
+    var pendingFirstListenGeneration: UInt64?
+    var sleepAfterTrack = false
+    var scrobbleArmed = false, scrobbleSent = false, presenceUpdates = 0
+    func scrobbleArtist(for entry: Entry) -> String { "Test" }
+    func publishPresence() { presenceUpdates += 1 }
     var deferredNetworkRecovery: (entryID: String, position: Double, generation: UInt64)?
     var resolvedOrigin: [String: Origin] = [:], sourceDecisionNotes: [String: String] = [:]
     var streamRecovery = PlaybackRecoveryPolicy(), streamRecoveryPathChanges = 0
@@ -95,6 +118,81 @@ final class PlaybackController {
             print("\(ok ? "PASS" : "FAIL") \(description)")
             if !ok { failures += 1 }
         }
+        let held = PlaybackController()
+        held.historyVideoID = "song"
+        held.duration = .infinity
+        held.holdAfterLoad = true
+        held.finishLoadedTransport(held: true, restoredStream: false)
+        held.reportPlaybackStartIfNeeded()
+        check(held.state == .paused && !held.holdAfterLoad && held.presenceUpdates == 0
+              && PlaybackTrackerBridge.shared.starts.isEmpty && QueueBuilderBridge.shared.played.isEmpty
+              && ScrobbleBridge.shared.durations.isEmpty, "a prepared paused track reports no playback")
+        held.beginLoadedResume()
+        held.handleTrackEnded(.natural, source: "")
+        check(held.isPlaying && held.pendingStartGeneration == held.playGeneration && held.acceptedEndEvents == 0,
+              "resume intent ignores stale EOF during session activation")
+        held.reportPlaybackStartIfNeeded()
+        held.reportPlaybackStartIfNeeded()
+        check(held.presenceUpdates == 1 && PlaybackTrackerBridge.shared.starts == ["song"]
+              && QueueBuilderBridge.shared.played == ["song"] && ScrobbleBridge.shared.durations == [0],
+              "first successful resume announces once with a safe unknown duration")
+        held.pausePlayback()
+        held.beginLoadedResume()
+        let cancelledIntent = held.resumeGeneration
+        held.pausePlayback()
+        held.reportPlaybackStartIfNeeded()
+        check(cancelledIntent != held.resumeGeneration && held.presenceUpdates == 1,
+              "cancelling ordinary resume cannot announce playback")
+        held.beginLoadedResume()
+        check(held.pendingStartGeneration == held.playGeneration && held.presenceUpdates == 1,
+              "ordinary resume waits for successful audio activation")
+        check(!held.canCompleteLoadedResume(intent: cancelledIntent, selection: held.playGeneration)
+              && held.canCompleteLoadedResume(intent: held.resumeGeneration, selection: held.playGeneration),
+              "only the latest resume may prepare output for the same track")
+        held.reportPlaybackStartIfNeeded()
+        held.reportPlaybackStartIfNeeded()
+        check(held.pendingStartGeneration == nil && held.presenceUpdates == 2 &&
+              PlaybackTrackerBridge.shared.starts == ["song"] && QueueBuilderBridge.shared.played == ["song"]
+              && ScrobbleBridge.shared.durations == [0],
+              "ordinary resume restores presence without duplicate history or scrobbles")
+        let ended = PlaybackController()
+        ended.state = .stopped
+        ended.engineLoadedId = nil
+        ended.handleTrackEnded(.natural, source: "")
+        check(ended.acceptedEndEvents == 0, "duplicate EOF cannot restart a completed session")
+        let sleeping = PlaybackController()
+        sleeping.sleepAfterTrack = true
+        sleeping.dolbyRenderer = OutputStubs()
+        sleeping.pauseAtSleepBoundary()
+        check(sleeping.state == .paused && sleeping.position == 0 && !sleeping.sleepAfterTrack &&
+              sleeping.engineLoadedId == nil && sleeping.dolbyRenderer == nil && sleeping.playGeneration == 3,
+              "after-song sleep leaves the selected row ready to reopen rather than resuming EOF")
+        held.scrobbleSent = true
+        held.finishLoadedTransport(held: false, restoredStream: true)
+        check(held.scrobbleSent && PlaybackTrackerBridge.shared.starts == ["song"],
+              "stream recovery preserves the listening session")
+        held.finishLoadedTransport(held: true, restoredStream: false)
+        held.playGeneration += 1
+        held.state = .playing
+        held.reportPlaybackStartIfNeeded()
+        check(PlaybackTrackerBridge.shared.starts == ["song"], "superseded held load cannot publish a stale start")
+        held.duration = 213.5
+        held.finishLoadedTransport(held: false, restoredStream: false)
+        check(ScrobbleBridge.shared.durations == [0, 213], "ordinary load reports a valid duration")
+
+        let preparing = PlaybackController()
+        preparing.state = .buffering
+        preparing.loadingGeneration = preparing.playGeneration
+        preparing.position = 43
+        preparing.recoveringEntryID = "song"
+        preparing.pausePlayback(releaseAudioSession: true)
+        check(preparing.restoredStart?.0 == "song" && preparing.restoredStart?.1 == 43
+              && preparing.recoveryNeedsFreshResolution, "interruption preserves the pending recovery target")
+        let unbounded = PlaybackController()
+        unbounded.duration = 0
+        unbounded.seek(to: .greatestFiniteMagnitude)
+        check(unbounded.position == 23 && unbounded.engine.seeks.isEmpty,
+              "an unknown track length cannot allow an unrepresentable seek")
         for connected in [true, false] {
             NetworkQuality.shared.connected = connected
             let c = PlaybackController()
@@ -108,7 +206,7 @@ final class PlaybackController {
                 check(c.freshLoads.isEmpty && c.hasDeferredNetworkRecovery, "offline mix failure waits for network")
                 NetworkQuality.shared.connected = true
                 c.pollStreamRecovery()
-                check(c.freshLoads == [198], "network return reloads same mix position")
+                check(c.freshLoads == [198] && c.recoveringEntryID == "song", "network return reloads same mix position and session")
             }
         }
         let exhausted = PlaybackController()

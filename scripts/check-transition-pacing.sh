@@ -12,9 +12,11 @@ set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/.." && pwd)"
 
-bin="$(mktemp -d)/transition-pacing-verify"
-xcrun swiftc -O -module-cache-path /tmp/bitchord-swift-module-cache -o "$bin" \
+verification_dir="$(mktemp -d)" || exit 2
+trap 'rm -rf -- "$verification_dir"' EXIT
+bin="$verification_dir/transition-pacing-verify"
+xcrun swiftc -O -module-cache-path "$verification_dir/modules" -o "$bin" \
   "$repo/AppleApp/Sources/PlaybackSession/TransitionPacing.swift" \
   "$here/transition-pacing-verify/main.swift" || exit 2
 
-exec "$bin"
+"$bin"

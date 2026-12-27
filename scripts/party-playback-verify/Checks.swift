@@ -38,6 +38,17 @@ enum Checks {
             sync.stop()
         }
 
+        do {
+            let (sync, _) = fixture()
+            coordinator.session.current.playback.seq = .max - 1
+            _ = sync.handle(.toggle)
+            _ = sync.handle(.toggle)
+            coordinator.session.current.playback.seq = .max
+            _ = sync.handle(.pause)
+            check("extreme server revisions and pending controls never overflow", coordinator.outbox == ["pause", "play", "pause"])
+            sync.stop()
+        }
+
         for serverAdvanced in [false, true] {
             let (sync, _) = fixture()
             coordinator.session.current.playback.effectivePositionMs = 10_000

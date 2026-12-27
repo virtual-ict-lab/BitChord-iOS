@@ -1,5 +1,7 @@
 package com.music.bitchord.data.remote
 
+import com.music.bitchord.data.http.RawHttpText
+import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -20,6 +22,86 @@ class WebDavMultistatusTest {
     private val dir = "https://cloud.example.com/Music"
 
     private fun parse(xml: String, base: String = dir) = WebDavClient.parseMultistatus(xml, base)
+
+    @Test
+    fun disconnectStopsAnOutstandingDirectoryWalk() = runTest {
+        var current = true
+        var requests = 0
+        kotlin.test.assertFailsWith<kotlinx.coroutines.CancellationException> {
+            WebDavClient.readListing(dir, 10, isCurrent = { current }) {
+                requests++
+                current = false
+                RawHttpText(207, MULTISTATUS)
+            }
+        }
+        assertEquals(1, requests)
+    }
+
+    @Test
+    fun recursiveRequestsStayOnTheConfiguredShareAndDeduplicateEscapedPaths() = runTest {
+        val requests = mutableListOf<String>()
+        val listing = WebDavClient.readListing(dir, maxFiles = 2) { url ->
+            requests += url
+            val children = if (url == dir) {
+                listOf(
+                    "https://other.example.org/Music/Foreign/", "//other.example.org/Music/Foreign/",
+                    "https://cloud.example.com:8443/Music/OtherPort/", "http://cloud.example.com/Music/Http/",
+                    "/Outside/", "/MusicExtra/", "/Music/%2e%2e/", "/Music/Album/../",
+                    "/Music/Album/", "/Music/%41lbum/", "/Music/Album",
+                ).joinToString("") {
+                    "<response><href>$it</href><resourcetype><collection/></resourcetype></response>"
+                }
+            } else {
+                (1..4).joinToString("") { "<response><href>$it.mp3</href></response>" }
+            }
+            RawHttpText(207, "<multistatus>$children</multistatus>")
+        }.getOrThrow()
+        assertEquals(listOf(dir, "$dir/Album/"), requests)
+        assertEquals(listOf("1.mp3", "2.mp3"), listing.audio.map { it.displayName })
+    }
+
+    @Test
+    fun aFolderWithAnAudioExtensionIsOnlyAFolderAndNamesAreXMLDecoded() = runTest {
+        val listing = WebDavClient.readListing(dir, maxFiles = 10) { url ->
+            val body = if (url == dir) {
+                "<response><href>songs.mp3/</href><resourcetype><collection/></resourcetype></response>"
+            } else {
+                "<response><href>file.flac?a=1&amp;b=2</href><displayname>A &amp; B</displayname></response>"
+            }
+            RawHttpText(207, "<multistatus>$body</multistatus>")
+        }.getOrThrow()
+        assertEquals("$dir/songs.mp3/file.flac?a=1&b=2", listing.audio.single().url)
+        assertEquals("A & B", listing.audio.single().displayName)
+    }
+
+    @Test
+    fun htmlIsNotASuccessfulConnectionOrAnEmptyShare() = runTest {
+        val page = RawHttpText(200, "<html>Sign in</html>")
+        assertNotNull(WebDavClient.listingFailure(page))
+        assertTrue(WebDavClient.readListing(dir, 10) { page }.isFailure)
+        assertNull(WebDavClient.listingFailure(RawHttpText(200, "<D:multistatus xmlns:D=\"DAV:\"/>")))
+        assertNull(WebDavClient.listingFailure(RawHttpText(207, "<D:multistatus\n xmlns:D=\"DAV:\"/>")))
+    }
+
+    @Test
+    fun incompleteOrNestedMultistatusCannotReplaceTheLibrary() = runTest {
+        val row = "<response><href>song.flac</href></response>"
+        for (body in listOf(
+            "<multistatus>$row",
+            "<html><multistatus/></html>",
+            "<multistatus/>$row",
+            "<multistatus><!-- </multistatus> -->",
+            "<multistatus><![CDATA[</multistatus>]]>",
+        )) {
+            val response = RawHttpText(207, body)
+            assertNotNull(WebDavClient.listingFailure(response))
+            assertTrue(WebDavClient.readListing(dir, 10) { response }.isFailure)
+        }
+        val complete = "\uFEFF<?xml version=\"1.0\"?><!-- note --><d:multistatus xmlns:d=\"DAV:\">" +
+            "<!-- example > $row --><![CDATA[example > $row]]>$row</d:multistatus> <!-- end -->"
+        assertNull(WebDavClient.listingFailure(RawHttpText(207, complete)))
+        assertEquals(listOf("song.flac"), parse(complete).map { it.displayName })
+    }
 
     // ---- The shape a server actually sends ---------------------------------
 

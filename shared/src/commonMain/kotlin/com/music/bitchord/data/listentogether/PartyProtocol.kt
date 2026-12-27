@@ -3,14 +3,11 @@ package com.music.bitchord.data.listentogether
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.floatOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 
@@ -327,6 +324,16 @@ object PartyFrameCodec {
         // sends a flat object with a `type`, so the tag is read here and dispatched
         // by hand.
         val type = (obj["type"] as? JsonPrimitive)?.contentOrNull ?: return null
+        // Defaults on the DTOs support older snapshots. A missing broadcast
+        // payload must not turn into an empty queue, unlocked room or zero RTT.
+        when (type) {
+            "state" -> if (obj["playback"] !is JsonObject) return null
+            "queue" -> if (obj["queue"] !is JsonObject) return null
+            "members" -> if (obj["members"] !is JsonArray) return null
+            "pong" -> if ((obj["clientMs"] as? JsonPrimitive)?.longOrNull == null ||
+                (obj["serverMs"] as? JsonPrimitive)?.longOrNull == null
+            ) return null
+        }
         return runCatching {
             when (type) {
                 "welcome" -> json.decodeFromJsonElement(PartyFrame.Welcome.serializer(), obj)
@@ -339,8 +346,34 @@ object PartyFrameCodec {
                 "activity" -> json.decodeFromJsonElement(PartyFrame.Activity.serializer(), obj)
                 else -> null
             }
-        }.getOrNull()
+        }.getOrNull()?.takeIf { it.isUsable() }
     }
+
+    private fun PartyFrame.isUsable(): Boolean = when (this) {
+        is PartyFrame.Welcome -> you.memberId.isNotBlank() && validMembers(party.members) &&
+            party.playback.isUsable() && party.queue.isUsable()
+        is PartyFrame.State -> playback.isUsable()
+        is PartyFrame.Queue -> queue.isUsable()
+        is PartyFrame.Members -> validMembers(members)
+        is PartyFrame.Pong -> clientMs >= 0 && serverMs >= 0
+        else -> true
+    }
+
+    private fun validMembers(members: List<PartyMember>): Boolean {
+        val ids = mutableSetOf<String>()
+        return members.all { it.memberId.isNotBlank() && ids.add(it.memberId) }
+    }
+
+    // Match PartySync.milliseconds on Apple before converting to floating-point seconds.
+    internal const val MAX_POSITION_MS = Int.MAX_VALUE * 1_000L
+
+    private fun PartyPlayback.isUsable(): Boolean =
+        seq >= 0 && queueSeq >= 0 && queueIndex >= -1 && queueLength >= 0 &&
+            positionMs in 0..MAX_POSITION_MS && effectivePositionMs in 0..MAX_POSITION_MS &&
+            track?.videoId?.isBlank() != true
+
+    private fun PartyQueue.isUsable(): Boolean =
+        seq >= 0 && index >= -1 && items.all { it.videoId.isNotBlank() }
 }
 
 /** A new server socket can receive a broadcast between capture and delivery of its welcome.
@@ -365,16 +398,22 @@ class PartyWelcomeBuffer {
         val frame = PartyFrameCodec.decode(text) as? PartyFrame.Welcome ?: return null
         if (state == null && queue == null && members == null) return text
         val room = frame.party
-        val playback = state?.let { newestState(PartyFrame.State(room.playback, frame.serverMs), it).playback } ?: room.playback
+        val initial = PartyFrame.State(room.playback, room.serverMs.takeIf { it > 0 } ?: frame.serverMs)
+        val playback = state?.let { newestState(initial, it) } ?: initial
         val latestQueue = newestQueue(queue, PartyFrame.Queue(room.queue, frame.serverMs)).queue
         val membership = members?.takeIf { it.serverMs > frame.serverMs }
+        // Do not turn an explicit removal into a legacy welcome with no roster.
+        if (membership != null && membership.members.none { it.memberId == frame.you.memberId }) return null
         state = null
         queue = null
         members = null
         return PartyFrameCodec.encodeWelcome(frame.copy(
             you = membership?.members?.firstOrNull { it.memberId == frame.you.memberId } ?: frame.you,
             party = room.copy(
-                playback = playback,
+                playback = playback.playback,
+                // The nested snapshot timestamps playback. The envelope below
+                // timestamps membership, which can advance independently.
+                serverMs = playback.serverMs,
                 queue = latestQueue,
                 members = membership?.members ?: room.members,
                 maxMembers = membership?.maxMembers ?: room.maxMembers,

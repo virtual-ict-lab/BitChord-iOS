@@ -28,13 +28,13 @@ read -r -a TARGETS <<< "${NATIVE_TARGETS:-aarch64-apple-darwin aarch64-apple-ios
 
 
 for t in "${TARGETS[@]}"; do
-  cargo build --release --target "$t"
+  cargo build --locked --release --target "$t"
 done
 
 # UniFFI publishes no standalone bindgen CLI crate — the official route is the
 # in-crate `uniffi-bindgen` bin (native-core/uniffi-bindgen.rs), which also
 # guarantees the bindgen version matches the uniffi crate exactly.
-BINDGEN=(cargo run --release --quiet --features uniffi/cli --bin uniffi-bindgen --)
+BINDGEN=(cargo run --locked --release --quiet --features uniffi/cli --bin uniffi-bindgen --)
 
 BINDINGS="$ROOT/native-core/bindings"
 rm -rf "$BINDINGS/swift" "$BINDINGS/kotlin"

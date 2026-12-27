@@ -9,6 +9,7 @@ import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.serialization.json.JsonObject
@@ -97,10 +98,7 @@ object Innertube {
             updateSession { SessionState(generation = it.generation + 1, cookie = value) }
             sessionChanged()
         }
-    private var visitorData: String?
-        get() = sessionState.load().visitor
-        set(value) { updateSession { it.copy(visitor = value) } }
-    private val visitorDataIsSessionBound: Boolean get() = sessionState.load().visitorBound
+    private val visitorData: String? get() = sessionState.load().visitor
     private val scope: SessionScope? get() = sessionState.load().scope
     private val channelOverride: ChannelSelection? get() = sessionState.load().channel
 
@@ -351,8 +349,12 @@ object Innertube {
             if (scope != null) return
             val fresh = try { fetchSessionScope(session, expected.generation) }
             catch (error: CancellationException) { throw error }
-            catch (error: AuthenticationException) { throw error }
+            catch (error: AuthenticationException) {
+                checkSession(expected.generation)
+                throw error
+            }
             catch (error: HttpStatusException) {
+                checkSession(expected.generation)
                 if (error.status == 401) throw AuthenticationException()
                 throw SessionUnavailableException()
             }
@@ -755,10 +757,6 @@ object Innertube {
 
     class NotSignedInException : IllegalStateException("Sign in to YouTube Music to do that")
 
-    private fun requireSession() {
-        if (cookie == null) throw NotSignedInException()
-    }
-
     suspend fun rate(videoId: String, status: LikeStatus) = rate(videoId, status, sessionGeneration)
 
     internal suspend fun rate(videoId: String, status: LikeStatus, generation: Long) {
@@ -767,44 +765,36 @@ object Innertube {
             LikeStatus.DISLIKE -> "like/dislike"
             LikeStatus.INDIFFERENT -> "like/removelike"
         }
-        val response = postMusic(endpoint, generation = generation) {
+        postMusic(endpoint, generation = generation) {
             putJsonObject("target") { put("videoId", videoId) }
-        }
-        if (InnertubeParser.isSignedOutResponse(response)) throw AuthenticationException()
-        response["error"]?.let { error ->
-            val message = error.jsonObject["message"]?.jsonPrimitive?.contentOrNull
-            error("YouTube Music refused the rating: ${message ?: error}")
         }
     }
 
-    suspend fun ratePlaylist(playlistId: String, saved: Boolean) {
-        requireSession()
+    suspend fun ratePlaylist(playlistId: String, saved: Boolean) =
+        ratePlaylist(playlistId, saved, sessionGeneration)
+
+    internal suspend fun ratePlaylist(playlistId: String, saved: Boolean, generation: Long) {
         val endpoint = if (saved) "like/like" else "like/removelike"
-        val response = postMusic(endpoint) {
+        postMusic(endpoint, generation = generation) {
             putJsonObject("target") { put("playlistId", playlistId) }
-        }
-        response["error"]?.let { error ->
-            val message = error.jsonObject["message"]?.jsonPrimitive?.contentOrNull
-            error("YouTube Music refused the change: ${message ?: error}")
         }
     }
 
     /** Follow or unfollow a YouTube channel by the id supplied on its artist page. */
-    suspend fun setSubscribed(channelId: String, subscribed: Boolean) {
-        requireSession()
+    suspend fun setSubscribed(channelId: String, subscribed: Boolean) =
+        setSubscribed(channelId, subscribed, sessionGeneration)
+
+    internal suspend fun setSubscribed(channelId: String, subscribed: Boolean, generation: Long) {
         val endpoint = if (subscribed) "subscription/subscribe" else "subscription/unsubscribe"
-        val response = postMusic(endpoint) {
+        postMusic(endpoint, generation = generation) {
             putJsonArray("channelIds") { add(channelId) }
-        }
-        response["error"]?.let { error ->
-            val message = error.jsonObject["message"]?.jsonPrimitive?.contentOrNull
-            error("YouTube Music refused the subscription change: ${message ?: error}")
         }
     }
 
-    suspend fun sendFeedback(token: String) {
-        requireSession()
-        postMusic("feedback") {
+    suspend fun sendFeedback(token: String) = sendFeedback(token, sessionGeneration)
+
+    internal suspend fun sendFeedback(token: String, generation: Long) {
+        postMusic("feedback", generation = generation) {
             putJsonArray("feedbackTokens") { add(token) }
         }
     }
@@ -814,9 +804,16 @@ object Innertube {
         privacy: PlaylistPrivacy,
         description: String? = null,
         videoIds: List<String> = emptyList(),
+    ): String = createPlaylist(title, privacy, description, videoIds, sessionGeneration)
+
+    internal suspend fun createPlaylist(
+        title: String,
+        privacy: PlaylistPrivacy,
+        description: String? = null,
+        videoIds: List<String> = emptyList(),
+        generation: Long,
     ): String {
-        requireSession()
-        val response = postMusic("playlist/create") {
+        val response = postMusic("playlist/create", generation = generation) {
             put("title", title)
             put("description", description.orEmpty())
             put("privacyStatus", privacy.apiValue)
@@ -829,9 +826,10 @@ object Innertube {
             ?: error("playlist created but no id came back")
     }
 
-    suspend fun deletePlaylist(playlistId: String) {
-        requireSession()
-        postMusic("playlist/delete") { put("playlistId", playlistId.removePrefix("VL")) }
+    suspend fun deletePlaylist(playlistId: String) = deletePlaylist(playlistId, sessionGeneration)
+
+    internal suspend fun deletePlaylist(playlistId: String, generation: Long) {
+        postMusic("playlist/delete", generation = generation) { put("playlistId", playlistId.removePrefix("VL")) }
     }
 
     internal class PlaylistEditRejectedException(status: String) :
@@ -839,10 +837,10 @@ object Innertube {
 
     private suspend fun editPlaylist(
         playlistId: String,
+        generation: Long,
         actions: JsonArrayBuilder.() -> Unit,
     ): JsonObject {
-        requireSession()
-        val response = postMusic("browse/edit_playlist") {
+        val response = postMusic("browse/edit_playlist", generation = generation) {
             put("playlistId", playlistId.removePrefix("VL"))
             putJsonArray("actions", actions)
         }
@@ -854,8 +852,11 @@ object Innertube {
         return response
     }
 
-    suspend fun addToPlaylist(playlistId: String, videoIds: List<String>): Map<String, String> {
-        val response = editPlaylist(playlistId) {
+    suspend fun addToPlaylist(playlistId: String, videoIds: List<String>): Map<String, String> =
+        addToPlaylist(playlistId, videoIds, sessionGeneration)
+
+    internal suspend fun addToPlaylist(playlistId: String, videoIds: List<String>, generation: Long): Map<String, String> {
+        val response = editPlaylist(playlistId, generation) {
             videoIds.forEach { videoId ->
                 addJsonObject {
                     put("action", "ACTION_ADD_VIDEO")
@@ -878,8 +879,11 @@ object Innertube {
             .toMap()
     }
 
-    suspend fun removeFromPlaylist(playlistId: String, entries: List<Pair<String, String>>) {
-        editPlaylist(playlistId) {
+    suspend fun removeFromPlaylist(playlistId: String, entries: List<Pair<String, String>>) =
+        removeFromPlaylist(playlistId, entries, sessionGeneration)
+
+    internal suspend fun removeFromPlaylist(playlistId: String, entries: List<Pair<String, String>>, generation: Long) {
+        editPlaylist(playlistId, generation) {
             entries.forEach { (setVideoId, videoId) ->
                 addJsonObject {
                     put("action", "ACTION_REMOVE_VIDEO")
@@ -890,8 +894,11 @@ object Innertube {
         }
     }
 
-    suspend fun renamePlaylist(playlistId: String, title: String) {
-        editPlaylist(playlistId) {
+    suspend fun renamePlaylist(playlistId: String, title: String) =
+        renamePlaylist(playlistId, title, sessionGeneration)
+
+    internal suspend fun renamePlaylist(playlistId: String, title: String, generation: Long) {
+        editPlaylist(playlistId, generation) {
             addJsonObject {
                 put("action", "ACTION_SET_PLAYLIST_NAME")
                 put("playlistName", title)
@@ -899,10 +906,13 @@ object Innertube {
         }
     }
 
-    suspend fun setPlaylistPrivacy(playlistId: String, privacy: String) {
+    suspend fun setPlaylistPrivacy(playlistId: String, privacy: String) =
+        setPlaylistPrivacy(playlistId, privacy, sessionGeneration)
+
+    internal suspend fun setPlaylistPrivacy(playlistId: String, privacy: String, generation: Long) {
         val p = PlaylistPrivacy.entries.firstOrNull { it.name.equals(privacy, true) }
             ?: PlaylistPrivacy.PRIVATE
-        editPlaylist(playlistId) {
+        editPlaylist(playlistId, generation) {
             addJsonObject {
                 put("action", "ACTION_SET_PLAYLIST_PRIVACY")
                 put("playlistPrivacyStatus", p.apiValue)
@@ -915,8 +925,15 @@ object Innertube {
         playlistId: String,
         setVideoId: String,
         successorSetVideoId: String?,
+    ) = movePlaylistItem(playlistId, setVideoId, successorSetVideoId, sessionGeneration)
+
+    internal suspend fun movePlaylistItem(
+        playlistId: String,
+        setVideoId: String,
+        successorSetVideoId: String?,
+        generation: Long,
     ) {
-        editPlaylist(playlistId) {
+        editPlaylist(playlistId, generation) {
             addJsonObject {
                 put("action", "ACTION_MOVE_VIDEO_AFTER")
                 put("setVideoId", setVideoId)
@@ -1084,9 +1101,10 @@ object Innertube {
                 query + ("prettyPrint" to "false")))
         }
         } catch (error: HttpStatusException) {
+            // A rejection from the previous account cannot expire this session.
+            checkSession(generation)
             if (error.status == 401 && session.cookie != null) {
                 if (safeRead && refreshAllowed) {
-                    checkSession(generation)
                     updateSession { if (it.generation == generation) it.copy(scope = null) else it }
                     return postMusic(endpoint, query, refreshAllowed = false, requireIdentity = requireIdentity,
                         anonymous = anonymous, generation = generation, bodyExtras = bodyExtras)
@@ -1098,12 +1116,28 @@ object Innertube {
         checkSession(generation)
         val response = json.parseToJsonElement(text) as? JsonObject
             ?: error("innertube $endpoint: unexpected response shape")
-        // Browse responses carry one; a session that never happened to see
-        // one would silently never play anything.
-            if (visitorData == null && !visitorDataIsSessionBound) {
-                visitorData = ((response["responseContext"] as? JsonObject)
-                    ?.get("visitorData") as? JsonPrimitive)?.contentOrNull
+        // A response can finish parsing after a channel switch. Adopt a visitor
+        // only into the same session that issued the request.
+        val visitor = ((response["responseContext"] as? JsonObject)
+            ?.get("visitorData") as? JsonPrimitive)?.contentOrNull
+        if (!visitor.isNullOrBlank()) {
+            updateSession { state ->
+                if (state.generation == generation && state.visitor == null && !state.visitorBound)
+                    state.copy(visitor = visitor)
+                else state
             }
+        }
+        checkSession(generation)
+        if (!safeRead) {
+            if (InnertubeParser.isSignedOutResponse(response)) throw AuthenticationException()
+            if (response["error"]?.let { it !is JsonNull } == true) {
+                if (endpoint == "browse/edit_playlist") throw PlaylistEditRejectedException("error")
+                error("YouTube Music refused the change")
+            }
+            if (endpoint != "browse/edit_playlist" && response.s("status") == "STATUS_FAILED") {
+                error("YouTube Music refused the change")
+            }
+        }
         return response
     }
 
@@ -1125,8 +1159,9 @@ object Innertube {
         signatureTimestamp: Int? = null,
         authenticated: Boolean = false,
         refreshAllowed: Boolean = true,
+        generation: Long = sessionGeneration,
     ): JsonObject {
-        val generation = sessionGeneration
+        checkSession(generation)
         if (authenticated) ensureSessionScope()
         checkSession(generation)
         val session = if (authenticated) requestSession() else {
@@ -1186,7 +1221,8 @@ object Innertube {
                 checkSession(generation)
                 if (refreshAllowed) {
                     updateSession { if (it.generation == generation) it.copy(scope = null) else it }
-                    return postPlayer(videoId, playerClient, signatureTimestamp, authenticated, refreshAllowed = false)
+                    return postPlayer(videoId, playerClient, signatureTimestamp, authenticated,
+                        refreshAllowed = false, generation = generation)
                 }
                 throw PlayerAuthenticationException()
             }

@@ -28,7 +28,7 @@ use std::sync::Arc;
 pub(super) mod analysis_cache {
     use super::Analysis;
     use std::collections::{HashMap, VecDeque};
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::time::UNIX_EPOCH;
 
@@ -147,14 +147,20 @@ pub(super) mod analysis_cache {
 
     fn read_disk(key: &Key) -> Option<Analysis> {
         let path = disk_dir()?.join(format!("{}.json", disk_key(key)));
-        let bytes = std::fs::read(path).ok()?;
+        let file = std::fs::File::open(&path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > DISK_LIMIT_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(DISK_LIMIT_BYTES + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > DISK_LIMIT_BYTES {
+            return None;
+        }
         let value = serde_json::from_slice(&bytes).ok()?;
         // Updating the access time makes filesystem modification time the LRU
         // signal used by the size cap.
-        if let Ok(file) = std::fs::File::options()
-            .append(true)
-            .open(disk_dir()?.join(format!("{}.json", disk_key(key))))
-        {
+        if let Ok(file) = std::fs::File::options().append(true).open(path) {
             let _ = file
                 .set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()));
         }
@@ -171,6 +177,9 @@ pub(super) mod analysis_cache {
         let Ok(bytes) = serde_json::to_vec(analysis) else {
             return;
         };
+        if bytes.len() as u64 > DISK_LIMIT_BYTES {
+            return;
+        }
         if let Ok(mut file) = std::fs::File::create(&temp) {
             if file.write_all(&bytes).is_ok() && std::fs::rename(&temp, &path).is_ok() {
                 trim_disk(&dir);
@@ -187,6 +196,13 @@ pub(super) mod analysis_cache {
         let mut files: Vec<_> = entries
             .flatten()
             .filter_map(|entry| {
+                // Never evict another worker's unfinished .tmp or an
+                // unrelated file in the cache directory.
+                let name = entry.file_name();
+                let key = name.to_str()?.strip_suffix(".json")?;
+                if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
                 let meta = entry.metadata().ok()?;
                 meta.is_file()
                     .then(|| (entry.path(), meta.len(), meta.modified().ok()))
@@ -202,6 +218,27 @@ pub(super) mod analysis_cache {
                 total = total.saturating_sub(size);
             }
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn eviction_only_removes_completed_analysis_entries() {
+        let dir = std::env::temp_dir().join(format!("bitchord-analysis-trim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = "a".repeat(64);
+        let completed = dir.join(format!("{key}.json"));
+        let pending = dir.join(format!("{key}.tmp"));
+        let unrelated = dir.join("notes.json");
+        std::fs::write(&pending, b"partial").unwrap();
+        std::fs::write(&unrelated, b"unrelated").unwrap();
+        std::fs::File::create(&completed).unwrap().set_len(DISK_LIMIT_BYTES + 1).unwrap();
+        trim_disk(&dir);
+        assert!(!completed.exists());
+        assert_eq!(std::fs::read(&pending).unwrap(), b"partial");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"unrelated");
+        std::fs::remove_file(pending).unwrap();
+        std::fs::remove_file(unrelated).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     pub(crate) fn get_or_compute(
@@ -402,6 +439,10 @@ pub(super) mod overlays {
 
     impl Cache {
         fn put(&mut self, path: &str, overlay: AnalysisOverlay) -> bool {
+            let size = cost(path, &overlay);
+            if size > BYTE_LIMIT {
+                return false;
+            }
             if self.entries.get(path).map(|entry| &entry.0) == Some(&overlay) {
                 self.order.retain(|key| key != path);
                 self.order.push_back(path.to_string());
@@ -411,8 +452,6 @@ pub(super) mod overlays {
                 self.bytes -= cost(path, &old);
                 self.order.retain(|key| key != path);
             }
-            let size = cost(path, &overlay);
-            if size > BYTE_LIMIT { return true; }
             while self.entries.len() >= CAPACITY || self.bytes + size > BYTE_LIMIT {
                 let Some(key) = self.order.pop_front() else { break };
                 if let Some((old, _)) = self.entries.remove(&key) { self.bytes -= cost(&key, &old); }
@@ -442,12 +481,15 @@ pub(super) mod overlays {
         *map().lock().unwrap_or_else(|p| p.into_inner()) = Cache::default();
     }
 
-    pub(crate) fn put(path: &str, overlay: AnalysisOverlay) -> bool {
-        let key = path.strip_prefix("file://").unwrap_or(path).to_string();
-        map()
+    pub(crate) fn put(path: &str, overlay: AnalysisOverlay) -> Option<bool> {
+        let key = path.strip_prefix("file://").unwrap_or(path);
+        if key.is_empty() || cost(key, &overlay) > BYTE_LIMIT {
+            return None;
+        }
+        Some(map()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .put(&key, overlay)
+            .put(key, overlay))
     }
 
     pub(crate) fn get(path: &str) -> Option<AnalysisOverlay> {
@@ -490,6 +532,31 @@ pub(super) mod overlays {
         }
 
         #[test]
+        fn oversized_overlay_preserves_the_previous_grid() {
+            let mut cache = Cache::default();
+            let previous = AnalysisOverlay { bpm: Some(100.0), ..Default::default() };
+            assert!(cache.put("track", previous.clone()));
+            let oversized = AnalysisOverlay {
+                beats: Some(Vec::with_capacity(BYTE_LIMIT / std::mem::size_of::<f64>())),
+                ..Default::default()
+            };
+            assert!(!cache.put("track", oversized));
+            assert_eq!(cache.get("track"), Some(previous));
+        }
+
+        #[test]
+        fn public_overlay_rejects_invalid_measurements_before_caching() {
+            let beats = AnalysisOverlay {
+                beats: Some(vec![0.0, f64::NAN]),
+                ..Default::default()
+            };
+            assert!(!super::super::seed_analysis_overlay("bad-grid", beats));
+            let tempo = AnalysisOverlay { bpm: Some(f64::INFINITY), ..Default::default() };
+            assert!(!super::super::seed_analysis_overlay("bad-tempo", tempo));
+            assert!(!super::super::seed_analysis_overlay("file://", Default::default()));
+        }
+
+        #[test]
         fn identical_overlay_keeps_analysis_valid_but_updates_recency() {
             let mut cache = Cache::default();
             let overlay = AnalysisOverlay { bpm: Some(120.0), beats: Some(vec![0.0, 0.5]), ..Default::default() };
@@ -507,12 +574,23 @@ pub(super) mod overlays {
 /// analysis of that file merges it on top of DSP/ONNX results. Returns true
 /// when stored.
 pub fn seed_analysis_overlay(path: &str, overlay: AnalysisOverlay) -> bool {
-    if path.is_empty() {
+    let scalars = [
+        overlay.bpm, overlay.beat_confidence, overlay.beat_interval,
+        overlay.key_confidence, overlay.vocal_probability, overlay.content_end,
+        overlay.audible_start, overlay.outro_start, overlay.mix_in_time,
+    ];
+    let times = [&overlay.beats, &overlay.downbeats, &overlay.phrase_boundaries];
+    if scalars.into_iter().flatten().any(|v| !v.is_finite())
+        || times.into_iter().flatten().flatten().any(|t| !t.is_finite())
+    {
         return false;
     }
     // Re-seeding the same cached overlay must not force another whole-track
     // decode and two model passes on every queue/transport update.
-    if overlays::put(path, overlay) {
+    let Some(changed) = overlays::put(path, overlay) else {
+        return false;
+    };
+    if changed {
         analysis_cache::invalidate(path);
     }
     true
@@ -722,7 +800,7 @@ pub(super) fn analyze_cached(
         // side of the pair still analyses normally, which is what made this so
         // hard to see: the plan's cue looked right.
         log::warn!(
-            "automix: no duration for {path} — whole-track analysis and tempo verdict \
+            "automix: no duration — whole-track analysis and tempo verdict \
              skipped, so this pair can only plan a plain crossfade (not a readable audio file?)"
         );
     }

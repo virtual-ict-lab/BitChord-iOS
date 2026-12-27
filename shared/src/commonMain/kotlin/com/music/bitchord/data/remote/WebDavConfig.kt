@@ -1,5 +1,6 @@
 package com.music.bitchord.data.remote
 
+import com.music.bitchord.data.http.CredentialPolicy
 import kotlin.io.encoding.Base64
 
 /**
@@ -31,6 +32,7 @@ object WebDavConfig {
 
     /** The prefix that makes a track id a WebDAV one. */
     const val ID_PREFIX: String = "webdav:"
+    internal const val MAX_URL_LENGTH = 8192
 
     /**
      * What counts as a track.
@@ -62,14 +64,15 @@ object WebDavConfig {
         // Slashes on their own are not an address, and treating them as one produces
         // `https://///`, which is a scheme and a host and no server.
         if (trimmed.isEmpty() || trimmed.all { it == '/' }) return ""
-        val lower = trimmed.lowercase()
-        val hasScheme = lower.startsWith("http://") || lower.startsWith("https://")
+        val schemeEnd = trimmed.indexOf("://")
         // The trailing slashes are trimmed *after* the scheme, not before it. Trimming
         // first turns `https://` into `https:/`, which is then not a scheme at all —
         // and the address that results is `https://https:/`, whose host is the word
         // "https" and which therefore looks configured.
         val withoutTrailing = trimmed.trimEnd('/')
-        return if (hasScheme) withoutTrailing else "https://$withoutTrailing"
+        return if (schemeEnd >= 0) {
+            trimmed.take(schemeEnd).lowercase() + withoutTrailing.drop(schemeEnd)
+        } else "https://$withoutTrailing"
     }
 
     /**
@@ -87,13 +90,36 @@ object WebDavConfig {
      */
     fun isConfigured(url: String): Boolean {
         val normalized = normalizeUrl(url)
-        if (normalized.isEmpty()) return false
-        if (normalized.any { it.isWhitespace() }) return false
-        val lower = normalized.lowercase()
-        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
-        val host = hostOf(normalized) ?: return false
-        return host != "https" && host != "http"
+        // A saved directory becomes the prefix of each upload and is exported in
+        // backups. It cannot contain a query, fragment or inline credential.
+        return '?' !in normalized && isResourceUrl(normalized) && safeDirectoryPath(normalized) != null
     }
+
+    /** Compare directory segments after decoding, never interpreting an escape as a separator. */
+    internal fun safeDirectoryPath(url: String): String? {
+        val path = pathOf(url)
+        if (path.isEmpty()) return ""
+        return Percent.decode(path).takeIf { decoded ->
+            path.count { it == '/' } == decoded.count { it == '/' } &&
+                decoded.none { it == '\\' || it.isISOControl() } &&
+                decoded.split('/').none { it == "." || it == ".." }
+        }
+    }
+
+    /** File URLs may carry a signed query, but must have an unambiguous HTTP origin. */
+    internal fun isResourceUrl(url: String): Boolean {
+        if (url.length > MAX_URL_LENGTH || url.any { it.isWhitespace() || it.isISOControl() || it == '\\' || it == '#' }) {
+            return false
+        }
+        val parsed = CredentialPolicy.origin(url) ?: return false
+        val host = hostOf(url) ?: return false
+        return host != "http" && host != "https" && host != "[]" && parsed.host.equals(host, ignoreCase = true)
+    }
+
+    // Preserve explicit LAN shares and the loopback test fixture. A public HTTP
+    // share can still be read anonymously but must never receive a Basic header.
+    internal fun canSendCredentials(url: String): Boolean =
+        isResourceUrl(url) && CredentialPolicy.canSendCredentials(url)
 
     /**
      * The `Authorization` header for a set of credentials, or null for none.
@@ -111,12 +137,7 @@ object WebDavConfig {
     /**
      * The host of an address, lower-cased, or null when there is not one.
      *
-     * Deliberately host-only and **not** host-and-port. The port has two places
-     * where the credential is attached by matching the host — the ranged cover reader
-     * and the shared HTTP client — and a share on `example.com:8443` must get the same
-     * credential as one on `example.com:443`; matching on the port too would send a
-     * secret to a host it does not belong to, and would silently *not* send it to the
-     * one it does.
+     * Host-only display value. Credential checks use the full origin, including the port.
      */
     fun hostOf(url: String): String? {
         val normalized = normalizeUrl(url)
@@ -148,13 +169,8 @@ object WebDavConfig {
     /**
      * The host **and port** of an address, lower-cased.
      *
-     * Deliberately different from [hostOf], and the difference is the point of having
-     * both. The credential is attached by host, because a share on
-     * `example.com:8443` has to get the credential that belongs to `example.com` and a
-     * rule that matched on the port would withhold it from the one host it does belong
-     * to. But two servers on one machine at two ports are two *different libraries*,
-     * and a grouping key that folded them together would hand one of them the other's
-     * covers.
+     * Two servers on one machine at different ports are different libraries.
+     * A grouping key that folded them together would mix their covers.
      */
     fun authorityOf(url: String): String? {
         val normalized = normalizeUrl(url)
@@ -213,7 +229,7 @@ object WebDavConfig {
     fun fileUrlOf(videoId: String): String? {
         if (!isWebDavId(videoId)) return null
         val url = videoId.removePrefix(ID_PREFIX)
-        return url.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        return url.takeIf { isResourceUrl(it) }
     }
 
     /**
@@ -225,14 +241,14 @@ object WebDavConfig {
      * name in a list, and the sort of thing nobody believes until they see it.
      */
     internal fun pathOf(fileUrl: String): String {
-        var path = fileUrl.trim()
+        var path = fileUrl.trim().substringBefore('?').substringBefore('#')
         val schemeEnd = path.indexOf("://")
         if (schemeEnd >= 0) {
             path = path.substring(schemeEnd + 3)
             val slash = path.indexOf('/')
             path = if (slash >= 0) path.substring(slash) else ""
         }
-        return path.substringBefore('?').substringBefore('#').trimEnd('/')
+        return path.trimEnd('/')
     }
 
     /** The filename at the end of an address, percent-decoded. */
@@ -275,7 +291,8 @@ object WebDavConfig {
         val path = pathOf(fileUrl)
         val slash = path.lastIndexOf('/')
         val directory = if (slash <= 0) "" else path.substring(0, slash)
-        return authorityOf(fileUrl).orEmpty() + directory
+        val scheme = fileUrl.substringBefore("://", "").lowercase()
+        return "$scheme://" + authorityOf(fileUrl).orEmpty() + directory
     }
 
     /**

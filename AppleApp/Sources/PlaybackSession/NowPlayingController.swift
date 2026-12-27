@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import WidgetKit
 #if os(macOS)
 import AppKit
 #else
@@ -31,7 +32,7 @@ final class NowPlayingController {
     private var artwork: MPMediaItemArtwork?
     /// URL that `artwork` was built from — not the in-flight request.
     private var artworkURL: String?
-    private var lastRequestedURL: String?
+    private var pendingArtwork: (url: String, task: Task<Void, Never>)?
     private var handlers: [Any] = []
 #if os(iOS)
     private var modern: AnyObject?
@@ -143,12 +144,14 @@ final class NowPlayingController {
             return
         }
 #endif
-        let key = id
-        if metadataKey != key {
-            metadataKey = key
+        if metadataKey != id || pendingArtwork?.url != thumbnailUrl {
+            pendingArtwork?.task.cancel()
+            pendingArtwork = nil
+        }
+        if metadataKey != id {
+            metadataKey = id
             artwork = nil
             artworkURL = nil
-            lastRequestedURL = nil
         }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title,
@@ -162,11 +165,13 @@ final class NowPlayingController {
         } else if let old = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] {
             info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = old
         }
-        if lastRequestedURL != thumbnailUrl { lastRequestedURL = nil }
         if let item = artworkFromBytes(artworkData) {
+            // A higher-resolution cover may arrive while the lock screen
+            // is fetching a thumbnail for this exact same track and URL.
+            pendingArtwork?.task.cancel()
+            pendingArtwork = nil
             info[MPMediaItemPropertyArtwork] = item
             artworkURL = thumbnailUrl
-            lastRequestedURL = thumbnailUrl
         } else if let artwork, artworkURL == thumbnailUrl {
             info[MPMediaItemPropertyArtwork] = artwork
         }
@@ -175,11 +180,8 @@ final class NowPlayingController {
         MPNowPlayingInfoCenter.default().playbackState = isPlaying ? .playing : .paused
 #endif
         if let thumbnailUrl, !thumbnailUrl.isEmpty, artworkData == nil,
-           artworkURL != thumbnailUrl, lastRequestedURL != thumbnailUrl {
-            fetchArtwork(
-                id: id, url: thumbnailUrl, title: title, artist: artist,
-                duration: duration, isPlaying: isPlaying
-            )
+           artworkURL != thumbnailUrl, pendingArtwork?.url != thumbnailUrl {
+            fetchArtwork(id: id, url: thumbnailUrl)
         }
     }
 
@@ -266,7 +268,11 @@ final class NowPlayingController {
             return
         }
 #endif
-        lastRequestedURL = nil
+        pendingArtwork?.task.cancel()
+        pendingArtwork = nil
+        metadataKey = nil
+        artwork = nil
+        artworkURL = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
 #if os(macOS)
         MPNowPlayingInfoCenter.default().playbackState = .stopped
@@ -296,27 +302,21 @@ final class NowPlayingController {
 #endif
     }
 
-    /// Fetch the thumbnail off-main, then publish it. `lastRequestedURL` is
-    /// the in-flight cache key so a later track cannot land artwork on this one.
-    private func fetchArtwork(
-        id: String, url: String, title: String, artist: String, duration: Double, isPlaying: Bool
-    ) {
-        lastRequestedURL = url
+    private func fetchArtwork(id: String, url: String) {
         let sized = SharedArtwork.sized(url, 544) ?? url
         let headers = LocalArtwork.isReference(sized) ? [:] : WebDavBridge.shared.playbackHeaders(fileUrl: sized)
-        Task.detached(priority: .utility) { [weak self] in
-            guard let data = await ArtworkRequests.shared.data(url: sized, headers: headers, minimumPixels: 544),
-                  !data.isEmpty else { return }
-            await MainActor.run { [weak self] in
-                guard let self, self.metadataKey == id, self.lastRequestedURL == url else { return }
-                guard let item = self.artworkFromBytes(data) else { return }
-                self.artworkURL = url
-                var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-                info[MPMediaItemPropertyArtwork] = item
-                info[MPNowPlayingInfoPropertyMediaType] = MPNowPlayingInfoMediaType.audio.rawValue
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-            }
+        let task = Task(priority: .utility) { [weak self] in
+            let data = await ArtworkRequests.shared.data(url: sized, headers: headers, minimumPixels: 544)
+            guard !Task.isCancelled, let self, self.metadataKey == id, self.pendingArtwork?.url == url else { return }
+            self.pendingArtwork = nil
+            guard let item = self.artworkFromBytes(data) else { return }
+            self.artworkURL = url
+            var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+            info[MPMediaItemPropertyArtwork] = item
+            info[MPNowPlayingInfoPropertyMediaType] = MPNowPlayingInfoMediaType.audio.rawValue
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         }
+        pendingArtwork = (url, task)
     }
 }
 
@@ -431,7 +431,7 @@ private final class ModernNowPlaying: MediaSessionRepresentable {
             }
             record("command completed play")
         } catch {
-            record("command failed play: \(error)")
+            record("command failed play, code=\((error as NSError).code)")
             throw error
         }
     }
@@ -447,7 +447,7 @@ private final class ModernNowPlaying: MediaSessionRepresentable {
     }
 
     private func record(_ event: String) {
-        let message = "Now Playing \(event) session=\(id) content=\(contentID ?? "none") "
+        let message = "Now Playing \(event) session=\(id) hasContent=\(contentID != nil) "
             + "rate=\(rate) preparing=\(preparing) appState=\(UIApplication.shared.applicationState.rawValue)"
         PlaybackDebugLog.shared.record(message)
         NSLog("[BitChord] %@", message)
@@ -626,48 +626,23 @@ private final class ModernNowPlayingSession: NowPlayingSessionDriver {
 }
 #endif
 
-/// Publishes the widget snapshot into the App Group container
-/// (spec §3.2 WidgetStatePublisher / §9): ready-to-play semantics, no
-/// position, last-played fallback handled widget-side. Artwork crosses as a
-/// file (the spec's "size-capped artwork file"), and the whole publish runs
-/// off the main thread — preference writes to a group container can stall on
-/// container resolution and must never block the UI.
+/// Preserve event order even when an earlier cover takes longer to write.
+/// App Group resolution and all file access stay off the main thread.
 @MainActor
 final class WidgetStatePublisher {
-    func publish(entry: QueueEntry?, isPlaying: Bool, canNext: Bool, canPrevious: Bool) {
-        guard let entry else { return }
-        let group = "group.app.bitchord.BitChord"
-        // Unprovisioned App Groups hang cfprefsd on write — skip when the
-        // container is missing rather than compiling DEBUG out entirely.
-        guard FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: group
-        ) != nil else { return }
-        let title = entry.title
-        let artist = entry.artist
-        let artwork = entry.artworkData
-        let artworkURL = Self.artworkFileURL()
-        DispatchQueue.global(qos: .utility).async {
-            guard let defaults = UserDefaults(suiteName: group) else { return }
-            defaults.set(title, forKey: "widget.title")
-            defaults.set(artist, forKey: "widget.artist")
-            defaults.set(isPlaying, forKey: "widget.playing")
-            defaults.set(canNext, forKey: "widget.canNext")
-            defaults.set(canPrevious, forKey: "widget.canPrevious")
-            if let artwork {
-                if let url = artworkURL {
-                    try? artwork.write(to: url, options: .atomic)
-                    defaults.set(url.path, forKey: "widget.artworkPath")
-                }
-            } else {
-                defaults.removeObject(forKey: "widget.artworkPath")
-            }
-        }
-    }
+    private static let writer = DispatchQueue(label: "app.bitchord.widget.writer", qos: .utility)
 
-    nonisolated private static func artworkFileURL() -> URL? {
-        guard let container = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: "group.app.bitchord.BitChord"
-        ) else { return nil }
-        return container.appendingPathComponent("widget-artwork.jpg")
+    func publish(entry: QueueEntry?, isPlaying: Bool, canNext: Bool, canPrevious: Bool) {
+        let state = entry.map {
+            WidgetSnapshot(title: $0.title, artist: $0.artist, playing: isPlaying,
+                           canNext: canNext, canPrevious: canPrevious, artwork: $0.artworkData)
+        }
+        Self.writer.async {
+            guard let container = FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: WidgetSnapshot.group
+            ), (try? WidgetSnapshot.publish(state, in: container,
+                legacyDefaults: UserDefaults(suiteName: WidgetSnapshot.group))) == true else { return }
+            WidgetCenter.shared.reloadTimelines(ofKind: WidgetSnapshot.kind)
+        }
     }
 }

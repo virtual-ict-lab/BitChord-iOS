@@ -38,7 +38,7 @@ else
     exit 1
   fi
   compiler=(xcrun swiftc -sdk "$(xcrun --show-sdk-path --sdk macosx)" -target arm64-apple-macos15.0
-    -module-cache-path /tmp/bitchord-swift-module-cache -F "$FW" -framework BitChordShared
+    -module-cache-path "$CHECK_DIR/modules" -F "$FW" -framework BitChordShared
     -Xlinker -rpath -Xlinker "$FW/BitChordShared.framework/Versions/A")
 fi
 
@@ -48,6 +48,7 @@ fi
   -o "$CHECK_DIR/check" \
   "$store" \
   "$APP/Sources/UI/AnnualReplayDeck.swift" \
+  "$APP/Sources/UI/Library/PlaylistFileReader.swift" \
   "$APP/Sources/PlaybackSession/QueueEntry.swift" \
   "$APP/Sources/PlaybackSession/ImportedListeningHistory.swift" \
   "$APP/Sources/PlaybackSession/LivePlaylistSong.swift" \
@@ -56,4 +57,6 @@ fi
   "$ROOT/scripts/listening-verify/LiveSearchChecks.swift" \
   "$checker"
 
+source "$ROOT/scripts/verification-home.sh"
+prepare_verification_home "$CHECK_DIR"
 "$CHECK_DIR/check"

@@ -19,10 +19,7 @@ struct LibraryLandingView: View {
     @Environment(PlaybackController.self) private var controller
     @State private var downloadStore = DownloadStore.shared
     @State private var local = LocalLibrary.shared
-    @State private var shelves: [FeedShelf] = []
-    @State private var dataGeneration: Int64?
-    @State private var loading = true
-    @State private var error: String?
+    @State private var library = SavedShelfState()
 
     var body: some View {
         ScrollView {
@@ -42,9 +39,9 @@ struct LibraryLandingView: View {
                     // one — its New Playlist tile asks for a sign-in instead of
                     // opening a picker that could not save anything.
                     shelfSection(FeedShelf(title: "Playlists", items: []))
-                } else if loading {
+                } else if library.loading || !library.isCurrent(auth) {
                     FeedSkeleton()
-                } else if let error, shelves.isEmpty {
+                } else if let error = library.error, library.shelves.isEmpty {
                     EmptyStateView(
                         icon: Image(.bchLibrary),
                         title: "Library couldn't load",
@@ -163,7 +160,7 @@ struct LibraryLandingView: View {
 
     private var signedInShelves: some View {
         VStack(alignment: .leading, spacing: 26) {
-            let sortedShelves = pinnedShelves(shelves)
+            let sortedShelves = pinnedShelves(library.shelves)
             let hasPlaylists = sortedShelves.contains { isPlaylistsShelf($0) }
 
             // Upstream parity: fresh account has no Playlists shelf yet, but
@@ -246,25 +243,7 @@ struct LibraryLandingView: View {
     }
 
     private func loadShelves(force: Bool = false) async {
-        guard auth.signedIn else {
-            loading = false
-            shelves = []
-            return
-        }
-        let generation = PageSession.generation()
-        if dataGeneration != generation { shelves = []; dataGeneration = generation }
-        loading = shelves.isEmpty
-        error = nil
-        do {
-            let result = try await InnertubeFeed.shared.library(force: force)
-            guard generation == PageSession.generation(), !Task.isCancelled else { return }
-            shelves = result
-        } catch {
-            guard generation == PageSession.generation(), !Task.isCancelled else { return }
-            AuthController.reportIfSessionExpired(error)
-            self.error = error.localizedDescription
-        }
-        loading = false
+        await library.load(auth: auth, force: force)
     }
 }
 

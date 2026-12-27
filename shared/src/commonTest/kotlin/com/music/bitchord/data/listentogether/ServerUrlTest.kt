@@ -208,6 +208,33 @@ class ServerUrlTest {
         assertEquals("http://[2001:db8::1]", valid("http://[2001:DB8::1]"))
     }
 
+    @Test
+    fun malformedAuthoritiesCannotSilentlyChooseAnotherHost() {
+        for (authority in listOf(
+            "[::1]extra", "[::1", "::1", "[a:b]", "[1::2::3]", "[1:2:3:4:5:6:7:8:9]",
+            "[::ffff:192.0.2.999]", "party.example:80:8080", "guest@jam.example",
+            "jam.example:８０", "127.1", "192.168.001.1", "256.0.0.1", "0x7f.0.0.1", "127.0X1",
+        )) {
+            error("https://$authority/music")
+        }
+        for (literal in listOf("::", "::1", "2001:db8::", "1:2:3:4:5:6:7:8", "::ffff:192.0.2.1")) {
+            val address = "https://[$literal]:8443/music"
+            assertEquals(address, valid(address))
+        }
+        assertEquals("https://0x7f.example", valid("https://0x7f.example"))
+    }
+
+    @Test
+    fun configuredAndInvitedServersUseTheSamePathRules() {
+        for (path in listOf("a\\b", "%2e%2e", "%2e.", "a%2Fb", "%5c", "%C2%85", "%00", "%FF", "%")) {
+            val address = "https://jam.example/$path"
+            assertEquals(ServerUrlError.InvalidPath, error(address))
+            assertEquals(null, JamInviteLink.sanitizeServerUrl(address))
+        }
+        val address = "https://jam.example/音楽/%E9%9F%B3/R&B+"
+        assertEquals(address, valid(address))
+    }
+
     // ---- What the normalisation is for -------------------------------------
 
     @Test

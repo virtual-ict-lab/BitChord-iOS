@@ -1,3 +1,4 @@
+import Foundation
 #if os(macOS)
 import AppKit
 #endif
@@ -65,9 +66,7 @@ final class LocalLibrary {
                                 options: [],
                                 relativeTo: nil,
                                 bookmarkDataIsStale: &stale) else { return }
-        _ = url.startAccessingSecurityScopedResource()
-        securityURL = url
-        scan(folder: url)
+        scan(folder: url, saveBookmark: stale)
     }
 
     /// Prompts for a folder, persists a bookmark, scans.
@@ -79,32 +78,37 @@ final class LocalLibrary {
         panel.allowsMultipleSelection = false
         panel.message = "Choose the folder holding your music library"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        _ = url.startAccessingSecurityScopedResource()
-        securityURL = url
-        if let bookmark = try? url.bookmarkData() {
-            AppSettings.shared.setLocalLibraryPath(value: bookmark.base64EncodedString())
-        }
-        scan(folder: url)
+        scanPicked(url)
 #else
         pickingPlaceholder()
 #endif
     }
 
     func scanPicked(_ url: URL) {
-        _ = url.startAccessingSecurityScopedResource()
-        securityURL = url
-        if let bookmark = try? url.bookmarkData() {
-            AppSettings.shared.setLocalLibraryPath(value: bookmark.base64EncodedString())
-        }
-        scan(folder: url)
+        scan(folder: url, saveBookmark: true)
     }
 
     #if os(iOS)
     private func pickingPlaceholder() {}
     #endif
 
-    private func scan(folder: URL) {
+    private func scan(folder: URL, saveBookmark: Bool = false) {
+        guard folder.isFileURL else { return }
+        // Keep the selected folder accessible for later playback, but release
+        // its scope on a change and avoid acquiring another on every rescan.
+        let acquired = securityURL != folder && folder.startAccessingSecurityScopedResource()
+        guard isLocalLibraryFolder(folder) else {
+            if acquired { folder.stopAccessingSecurityScopedResource() }
+            return
+        }
         scanTask?.cancel()
+        if securityURL != folder {
+            securityURL?.stopAccessingSecurityScopedResource()
+            securityURL = acquired ? folder : nil
+        }
+        if saveBookmark, let bookmark = try? folder.bookmarkData() {
+            AppSettings.shared.setLocalLibraryPath(value: bookmark.base64EncodedString())
+        }
         let id = UUID(); scanID = id
         let work = Task.detached(priority: .utility) { Self.readTracks(folder: folder) }
         scanTask = Task {
@@ -118,25 +122,18 @@ final class LocalLibrary {
 
     nonisolated private static func readTracks(folder: URL) -> [LocalTrack] {
         let fm = FileManager.default
-        let keys: [URLResourceKey] = [.isRegularFileKey]
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey]
         guard let enumerator = fm.enumerator(at: folder,
                                              includingPropertiesForKeys: keys,
                                              options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
             return []
         }
-        let audioPaths = enumerator
-            .compactMap { $0 as? URL }
-            .filter { url in
-                let ext = url.pathExtension.lowercased()
-                return ["mp3", "flac", "m4a", "mp4", "aac", "ogg", "opus", "wav", "aiff", "aif", "webm"]
-                    .contains(ext)
-            }
-            .map(\.path)
-
         var found: [LocalTrack] = []
-        for path in audioPaths {
+        for candidate in enumerator {
             if Task.isCancelled { return [] }
-            let fileName = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            guard let url = candidate as? URL, isLocalAudioFile(url) else { continue }
+            let path = url.path
+            let fileName = url.deletingPathExtension().lastPathComponent
             let dates = fileDates(at: path)
             if let meta = readTrackMetadataSummary(path: path) {
                 // Untagged files parse fine but carry empty strings; give them
@@ -272,17 +269,16 @@ final class LocalLibrary {
 
     private var restoredViewPreferences = false
 
-    var albumGroups: [(name: String, artist: String, tracks: [LocalTrack])] {
-        Dictionary(grouping: tracks) { "\($0.artist)|\($0.album.isEmpty ? "—" : $0.album)" }
-            .values
-            .map { group in
+    var albumGroups: [(id: LocalAlbumID, name: String, artist: String, tracks: [LocalTrack])] {
+        Dictionary(grouping: tracks) { LocalAlbumID(artist: $0.artist, album: $0.album) }
+            .map { id, group in
                 let ordered = group.sorted { lhs, rhs in
                     localTrackComesBefore(
                         trackNumber: lhs.trackNumber, path: lhs.path,
                         trackNumber: rhs.trackNumber, path: rhs.path
                     )
                 }
-                return (name: ordered.first?.album ?? "", artist: ordered.first?.artist ?? "", tracks: ordered)
+                return (id: id, name: id.album, artist: id.artist, tracks: ordered)
             }
             .sorted { ($0.artist, $0.name) < ($1.artist, $1.name) }
     }

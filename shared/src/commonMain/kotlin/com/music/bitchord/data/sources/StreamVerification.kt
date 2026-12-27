@@ -3,6 +3,7 @@ package com.music.bitchord.data.sources
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.resume
 
@@ -23,7 +24,7 @@ object StreamVerification {
         if (PlaybackCodecCapabilities.canRenderDolby(stream.format.codec, stream.headers)) return stream
         val format = withTimeoutOrNull(1_800) {
             suspendCancellableCoroutine { continuation ->
-                val answered = AtomicReference(false)
+                val answered = AtomicBoolean(false)
                 verifier.verify(stream.url, stream.headers) { codec, kbps, rate, depth ->
                     if (answered.compareAndSet(false, true) && continuation.isActive) {
                         continuation.resume(if (codec.isNullOrBlank() || rate == null || rate <= 0) null else

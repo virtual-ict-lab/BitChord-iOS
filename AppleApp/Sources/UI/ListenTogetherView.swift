@@ -47,10 +47,8 @@ struct ListenTogetherView: View {
     /// The sheet binding can clear before its dismissal animation finishes.
     @State private var childSheetPresented = false
     /// The party a join is about, once it has been looked up.
-    @State private var joining: PartyPreview?
-    /// The server that preview came from, when the invite named one.
-    @State private var joiningServer: String?
-    @State private var pendingConfirmation: (preview: PartyPreview, server: String?)?
+    @State private var joining: PartyJoinPreview?
+    @State private var pendingConfirmation: PartyJoinPreview?
     @State private var screenID = UUID()
     @State private var inviteLookup: Task<Void, Never>?
 
@@ -123,12 +121,12 @@ struct ListenTogetherView: View {
             case .create:
                 CreatePartySheet { created() }
             case .joinCode:
-                JoinPartySheet(initialCode: joining?.code ?? "") { preview in
+                JoinPartySheet(initialCode: joining?.preview.code ?? "") { preview in
                     guard sheet == .joinCode else { return }
-                    pendingConfirmation = (preview, nil)
+                    pendingConfirmation = preview
                 }
             case .confirm:
-                JoinConfirmSheet(preview: joining, server: joiningServer)
+                JoinConfirmSheet(target: joining)
             case .invite:
                 InviteSheet()
             case .serverEditor:
@@ -503,7 +501,8 @@ struct ListenTogetherView: View {
         Section {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 3) {
-                    ForEach(entries, id: \.atMs) { entry in
+                    // Two actions can share the same server millisecond.
+                    ForEach(Array(entries.enumerated()), id: \.offset) { _, entry in
                         Text(PartyFormat.activityLine(entry))
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -573,8 +572,7 @@ struct ListenTogetherView: View {
               !party.busy, inviteLookup == nil else { return }
         if let confirmation = pendingConfirmation {
             pendingConfirmation = nil
-            joining = confirmation.preview
-            joiningServer = confirmation.server
+            joining = confirmation
             present(.confirm)
             return
         }
@@ -584,9 +582,9 @@ struct ListenTogetherView: View {
                 party.failure = .catalog("This party invite is invalid.")
                 continue
             }
-            let server = parsed.serverUrl.flatMap { party.serverProblem($0) == nil ? $0 : nil }
+            let server = parsed.serverUrl
             inviteLookup = Task {
-                let result: Result<PartyPreview, Error>
+                let result: Result<PartyJoinPreview, Error>
                 do {
                     result = .success(try await party.preview(code: parsed.code, server: server))
                 } catch {
@@ -594,11 +592,12 @@ struct ListenTogetherView: View {
                 }
                 guard !Task.isCancelled else { return }
                 inviteLookup = nil
-                guard appModel.activeListenTogetherScreen == screenID else { return }
+                guard appModel.activeListenTogetherScreen == screenID,
+                      appModel.pendingPartyInvites.first == invite else { return }
                 appModel.pendingPartyInvites.removeFirst()
                 switch result {
                 case .success(let preview):
-                    pendingConfirmation = (preview, server)
+                    pendingConfirmation = preview
                 case .failure(let error):
                     party.failure = PartyStore.describe(error)
                 }
@@ -680,7 +679,7 @@ private struct PartyQueueRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            ArtworkView(url: track.thumbnailUrl, data: nil, side: 40)
+            ArtworkView(url: PartyArtwork.url(track.thumbnailUrl)?.absoluteString, data: nil, side: 40)
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             Button(action: onPlay) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -888,8 +887,8 @@ struct PartyAvatar: View {
     var body: some View {
         ZStack {
             Circle().fill(.quaternary)
-            if let url, !url.isEmpty {
-                AsyncImage(url: URL(string: url)) { image in
+            if let url = PartyArtwork.url(url) {
+                AsyncImage(url: url) { image in
                     image.resizable().scaledToFill()
                 } placeholder: {
                     initial

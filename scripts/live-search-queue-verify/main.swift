@@ -41,8 +41,13 @@ final class PlaybackController {
     enum TestState { case stopped, playing, paused, buffering }
     var state: TestState = .stopped { didSet { if state == .stopped { liveSearchQueue = nil } } }
     var liveSearchQueue: LiveSearchQueue?, playbackContextID: String?
+    var autoplayRefresh = AutoplayRefreshState()
+    var repeatAllStash = [QueueEntry](), repeatAllStashSeed: String?
+    var playbackContextEntries = [QueueEntry](), contextWindowEntries = [QueueEntry]()
+    var contextWindowCursor = 0, contextWindowBaseIndex = 0, contextWindowGeneration = 0, playbackContextRevision = 0
+    var contextContinuationTask: Task<Void, Never>?, playbackContextContinuation: String?
     var queue: [QueueEntry] = [], playingIndex = 0, queueEditRevision = 0, radioRequests = 0
-    var partyPlaybackActive = false, shuffleEnabled = false
+    var partyPlaybackActive = false, shuffleEnabled = false, playingFromPlaylistRow = false
     var engineLoadedId: String?
     var position = 0.0, nowPlaying = NowPlaying(), automaticLoads: [String] = []
     func routePartyCommand(_ command: PartyCommand) -> Bool { partyPlaybackActive }
@@ -64,6 +69,25 @@ func song(_ id: String, radio: Bool = false) -> QueueEntry {
     .youtube(videoId: id, title: id, artist: "", fromAutoplay: radio)
 }
 let player = PlaybackController()
+let duplicate = PlaybackController()
+let repeated = [song("same"), song("same")]
+duplicate.play(repeated, at: 0)
+duplicate.current = duplicate.queue[0]
+duplicate.play(repeated, at: 1)
+check(duplicate.playingIndex == 1, "selecting a duplicate advances to its actual queue occurrence")
+duplicate.current = duplicate.queue[1]
+var live = repeated
+live[1].requiresOriginalRecording = true
+duplicate.state = .buffering
+duplicate.play(live, at: 1)
+check(duplicate.queue[1].requiresOriginalRecording == true,
+      "a request for the original performance cannot reuse a different ongoing selection")
+duplicate.current = duplicate.queue[1]
+live[1].source = "/fixture/same"
+check(!duplicate.matchesCurrentOccurrence(live[1], order: 1),
+      "an identical row ID does not permit reuse after its source changed")
+duplicate.play(live, at: 1)
+check(duplicate.queue[1].source == "/fixture/same", "a new source replaces the previous queue entry")
 let results = try JSONDecoder().decode([SearchHitDTO].self, from: Data("""
 [{"kind":"browse","browseId":"artist","title":"Artist"},
  {"kind":"track","videoId":"saavn:other","title":"Other"},
@@ -116,6 +140,27 @@ check(player.queue.map(\.id) == ["B"] && player.liveSearchQueue?.token == second
 player.clearUpcoming()
 player.appendLiveSearch([c], token: second)
 check(player.queue.count == 1 && player.liveSearchQueue == nil, "Clear cancels ownership even with no visible upcoming rows yet")
+let paged = PlaybackController()
+paged.queue = [b, c, manual]
+paged.playingIndex = 1
+paged.playbackContextEntries = [a, b, c, song("upcoming")]
+paged.contextWindowEntries = paged.playbackContextEntries
+paged.contextWindowBaseIndex = 1
+paged.contextWindowCursor = 3
+paged.playbackContextContinuation = "next-page"
+paged.repeatAllStash = [song("hidden-radio", radio: true)]
+paged.repeatAllStashSeed = c.id
+let context = AutoplayRefreshState.Context(source: "yt:C", index: 1, playbackGeneration: 2,
+                                           queueEditRevision: 3, sessionGeneration: 4)
+let staleRadio = paged.autoplayRefresh.begin(context)!
+check(paged.autoplayRefresh.shouldRetry(staleRadio), "a radio retry can already be scheduled when Clear is tapped")
+paged.clearUpcoming()
+check(paged.queue == [b, c] && paged.contextWindowEntries == [a] && paged.contextWindowCursor == 1,
+      "Clear preserves the playing row and previous history without an unread context tail")
+check(paged.playbackContextEntries.isEmpty && paged.playbackContextContinuation == nil && paged.contextWindowGeneration == 1,
+      "a pending continuation cannot repopulate the cleared queue")
+check(paged.repeatAllStash.isEmpty && paged.repeatAllStashSeed == nil && !paged.autoplayRefresh.isLatest(staleRadio),
+      "turning off repeat or waking a delayed retry cannot restore cleared radio rows")
 let third = player.playLiveSearch([a], at: 0, title: "Live", contextID: "smart:1")!
 player.play([manual], at: 0, contextID: "other")
 player.appendLiveSearch([c], token: third)

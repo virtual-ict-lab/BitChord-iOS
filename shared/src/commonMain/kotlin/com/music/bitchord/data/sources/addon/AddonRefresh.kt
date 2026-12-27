@@ -1,7 +1,8 @@
 package com.music.bitchord.data.sources.addon
 
 import com.music.bitchord.data.crypto.Sha256
-import com.music.bitchord.data.settings.PlatformSettings
+import com.music.bitchord.data.settings.SecretRead
+import com.music.bitchord.data.sources.sourceUrl
 import io.ktor.http.URLBuilder
 import io.ktor.http.Url
 import io.ktor.http.takeFrom
@@ -19,56 +20,90 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
+import kotlin.concurrent.Volatile
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlin.time.TimeSource
 import kotlin.random.Random
 
-/** Sessions exist only for renewal links explicitly configured by the listener. */
-internal object AddonRefresh {
+/** Only the source registry supplies persistent storage. Each editor probe gets its own pool. */
+internal class AddonRefresh(
+    private val read: (String) -> SecretRead = { SecretRead(null, true) },
+    private val write: (String, String?) -> Boolean = { _, _ -> true },
+    private val get: suspend (String) -> String = { AddonSessionTransport.request(it) },
+    private val post: suspend (String, String) -> String = { url, body -> AddonSessionTransport.request(url, body) },
+) {
     private val lock = Mutex()
-    private val sessions = mutableMapOf<String, AddonRefreshSession>()
+    // Only serialized source publication changes this map. A request holds
+    // its original session and can never reattach after the owner is removed.
+    @Volatile private var sessions = emptyMap<String, AddonRefreshSession>()
 
-    suspend fun rewrite(url: String, base: String, refreshUrl: String?, rejectedUrl: String? = null): String {
-        if (refreshUrl.isNullOrBlank()) return url
-        return session(base, refreshUrl).rewrite(url, base, rejectedUrl)
-    }
-
-    suspend fun cacheIdentity(base: String, refreshUrl: String?): String =
-        if (refreshUrl.isNullOrBlank()) base else session(base, refreshUrl).cacheIdentity(base)
-
-    private suspend fun session(base: String, refreshUrl: String): AddonRefreshSession {
-        val key = "addon_refresh_v1." + Sha256.digest("${base.length}:$base$refreshUrl".encodeToByteArray())
-            .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
-        return lock.withLock {
-            sessions.getOrPut(key) {
-                AddonRefreshSession(
-                    refreshUrl = refreshUrl,
-                    get = { AddonSessionTransport.request(it) },
-                    post = { address, body -> AddonSessionTransport.request(address, body) },
-                    read = { PlatformSettings.getSecret(key) },
-                    write = { check(PlatformSettings.writeSecret(key, it)) { "Could not securely save the renewed addon session" } },
-                    now = { Clock.System.now().epochSeconds },
-                )
-            }
+    /** Remove cached leases only after the matching Keychain and list updates succeed. */
+    internal fun removingSessions(keys: Set<String>, commit: () -> Unit) {
+        if (keys.isEmpty()) return commit()
+        check(lock.tryLock()) { "A renewal update is in progress" }
+        try {
+            commit()
+            sessions = sessions - keys
+        } finally {
+            lock.unlock()
         }
     }
 
-    fun validAddress(value: String): Boolean = runCatching {
-        val url = Url(value)
-        url.protocol.name == "https" && url.host.isNotBlank() &&
-            url.user.isNullOrEmpty() && url.password.isNullOrEmpty() && url.fragment.isEmpty()
-    }.getOrDefault(false)
+    internal fun attach(base: String, refreshUrl: String): AddonRefreshSession {
+        val key = sessionKey(base, refreshUrl)
+        sessions[key]?.let { return it }
+        lateinit var created: AddonRefreshSession
+        val isCurrent = { sessions[key] === created }
+        created = AddonRefreshSession(
+            refreshUrl = refreshUrl,
+            get = get,
+            post = post,
+            read = {
+                // A concurrent rollback can restore a temporarily absent lease.
+                lock.withLock {
+                    if (!isCurrent()) throw AddonUnavailable("This addon was changed or removed")
+                    val stored = read(key)
+                    if (!stored.available) throw AddonUnavailable("Unlock your device or Keychain to use this addon")
+                    stored.value
+                }
+            },
+            write = { value ->
+                // A request that started before removal cannot restore a deleted lease.
+                lock.withLock {
+                    check(isCurrent() && write(key, value)) {
+                        "Could not securely save the renewed addon session"
+                    }
+                }
+            },
+            now = { Clock.System.now().epochSeconds },
+            isCurrent = isCurrent,
+        )
+        sessions = sessions + (key to created)
+        return created
+    }
+
+    companion object {
+        suspend fun rewrite(url: String, base: String, session: AddonRefreshSession?, rejectedUrl: String? = null): String =
+            session?.rewrite(url, base, rejectedUrl) ?: url
+
+        internal fun sessionKey(base: String, refreshUrl: String): String =
+            "addon_refresh_v1." + Sha256.digest("${base.length}:$base$refreshUrl".encodeToByteArray())
+                .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+
+        fun validAddress(value: String): Boolean = '#' !in value && sourceUrl(value, httpsOnly = true) != null
+    }
 }
 
 internal class AddonRefreshSession(
     private val refreshUrl: String,
     private val get: suspend (String) -> String,
     private val post: suspend (String, String) -> String,
-    private val read: () -> String?,
-    private val write: (String) -> Unit,
+    private val read: suspend () -> String?,
+    private val write: suspend (String) -> Unit,
     private val now: () -> Long,
+    private val isCurrent: () -> Boolean = { true },
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val lock = Mutex()
@@ -78,7 +113,14 @@ internal class AddonRefreshSession(
 
     suspend fun cacheIdentity(base: String): String {
         rewrite(AddonClient.manifestUrl(base), base)
-        return lock.withLock { checkNotNull(current).cacheId }
+        return lock.withLock {
+            requireCurrent()
+            checkNotNull(current).cacheId
+        }
+    }
+
+    private fun requireCurrent() {
+        if (!isCurrent()) throw AddonUnavailable("This addon was changed or removed")
     }
 
     suspend fun rewrite(url: String, configuredBase: String, rejectedUrl: String? = null): String {
@@ -86,13 +128,14 @@ internal class AddonRefreshSession(
         val suffix = url.removePrefix(configuredBase)
         if (suffix == url || !suffix.startsWith('/')) throw AddonException("Invalid addon endpoint")
         val lease = lock.withLock {
+            requireCurrent()
             val cached = current ?: read()?.let { runCatching { json.decodeFromString<Lease>(it) }.getOrNull() }
             val safe = cached?.takeIf { validBase(it.baseUrl) }
             val rejected = safe != null && rejectedUrl?.startsWith(safe.baseUrl + "/") == true
-            if (rejected) rejectedLeaseId = safe?.cacheId
+            if (rejected) rejectedLeaseId = safe.cacheId
             val usable = safe != null && safe.cacheId != rejectedLeaseId &&
                 (safe.expiresAt == null || safe.expiresAt > now())
-            if (usable && (safe!!.refreshAt == null || safe.refreshAt > now())) {
+            if (usable && (safe.refreshAt == null || safe.refreshAt > now())) {
                 current = safe
                 checkNotNull(safe)
             } else {
@@ -131,6 +174,7 @@ internal class AddonRefreshSession(
                 }
             }
         }
+        requireCurrent()
         return lease.baseUrl + suffix
     }
 
@@ -195,7 +239,7 @@ internal class AddonRefreshSession(
         return value
     }
 
-    private fun validBase(value: String): Boolean = AddonRefresh.validAddress(value) && Url(value).parameters.isEmpty()
+    private fun validBase(value: String): Boolean = '?' !in value && AddonRefresh.validAddress(value)
     private fun JsonObject.text(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
     private fun unsupported() = AddonException("This renewal link needs a supported API; renew manually if it requires sign-in or a CAPTCHA")
 

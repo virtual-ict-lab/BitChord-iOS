@@ -3,6 +3,8 @@ package com.music.bitchord.data.canvas
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -25,7 +27,7 @@ object CanvasBridge {
                 if (cleanTitle.isBlank() || cleanArtist.isBlank()) return@runCatching null
                 val cleanAlbum = album?.cleanedForCanvas()?.takeIf { it.isNotBlank() }
                 val spotifyFirst = AppSettings.prioritizeSpotifyCanvas.value
-                val key = "song|${cleanTitle.lowercase()}|${cleanArtist.lowercase()}|album=${cleanAlbum?.lowercase().orEmpty()}|spotifyFirst=$spotifyFirst"
+                val key = cacheKey("song", spotifyFirst, cleanTitle, cleanArtist, cleanAlbum.orEmpty())
                 cache.resolve(key) {
                     if (spotifyFirst) firstHit(
                         { SpotifyCanvas.search(cleanTitle, cleanArtist, cleanAlbum) },
@@ -56,7 +58,7 @@ object CanvasBridge {
                 val credit = artist.cleanedForCanvas()
                 if (name.isBlank() || credit.isBlank()) return@runCatching null
                 val spotifyFirst = AppSettings.prioritizeSpotifyCanvas.value
-                val key = "album|${name.lowercase()}|${credit.lowercase()}|spotifyFirst=$spotifyFirst"
+                val key = cacheKey("album", spotifyFirst, name, credit)
                 cache.resolve(key) {
                     if (spotifyFirst) firstHit(
                         { SpotifyCanvas.searchAlbum(name, credit) },
@@ -79,12 +81,19 @@ object CanvasBridge {
     private fun CanvasArtworkDto.encode(): String? =
         json.encodeToString(Payload.serializer(), Payload(url, source, fallbackUrl))
 
+    private fun cacheKey(kind: String, spotifyFirst: Boolean, vararg fields: String): String =
+        fields.joinToString(separator = "", prefix = "$kind|$spotifyFirst|") { field ->
+            val value = field.lowercase()
+            "${value.length}:$value"
+        }
+
     private suspend fun firstHit(
         vararg sources: suspend () -> CanvasArtworkDto?,
         accept: (CanvasArtworkDto) -> Boolean,
     ): CanvasArtworkDto? {
         for (source in sources) {
-            val found = runCatching { source() }.getOrNull() ?: continue
+            currentCoroutineContext().ensureActive()
+            val found = runCatching { source() }.getOrNull()?.publicClip() ?: continue
             if (!accept(found)) continue
             return found
         }

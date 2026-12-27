@@ -86,6 +86,63 @@ func withStore(_ body: (ListeningStore) -> Void) {
 print("listening store")
 
 withStore { _ in
+    struct Export: Decodable { let months: [ListeningStore.StoredBucket] }
+    let key = ListeningStore.monthKey()
+    let file = ListeningStore.folderOverride!.appendingPathComponent(key + ".json")
+    let art = "https://test-user:test-pass@art.invalid/cover.jpg?signature=test-signature#test-fragment"
+    let remote = "webdav:https://test-user:test-pass@share.invalid/Album%201/One.flac?token=test-signature"
+    let plain = "webdav:https://share.invalid/Album%201/Two.flac"
+    let local = "/Music/Track @ home #1.flac"
+    let legacy = "webdav:old-host?token=test-signature&return=https://share.invalid/"
+    let tracks = [remote, plain, plain + "?key=test-signature", local, legacy].map {
+        ListeningStore.Track(id: $0, title: "Song", artist: "Artist", albumId: art, artistId: art,
+                             art: art, ms: 60_000, plays: 1)
+    }
+    let entry = ListeningStore.NameEntry(name: "Name", art: art, id: art, ms: 60_000, plays: 1)
+    let month = ListeningStore.StoredBucket(version: 2, month: key, tracks: tracks, artists: [entry], albums: [entry],
+                                             dayTracks: [key + "-01": tracks])
+    let original = try! JSONEncoder().encode(month)
+    try! original.write(to: file)
+    let store = ListeningStore()
+    let data = store.exportJSON()!
+    let raw = String(decoding: data, as: UTF8.self)
+    let exported = try! JSONDecoder().decode(Export.self, from: data).months.first { $0.month == key }!
+    let ids = Set(exported.tracks.map(\.id))
+    check("backups exclude inline credentials, signed queries and fragments across all Replay rows",
+          !raw.contains("test-") && ids.contains("webdav:https://share.invalid/Album%201/One.flac")
+          && exported.artists.first?.art == "https://art.invalid/cover.jpg")
+    check("a signed and unsigned file at the same path round-trip without merging statistics",
+          ids.count == 5 && ids.contains(plain) && ids.contains(local) && ListeningStore.decodeBackup(data) != nil
+          && Set(exported.dayTracks![key + "-01"]!.map(\.id)) == ids)
+    check("export does not change the source library", (try? Data(contentsOf: file)) == original
+          && store.trackMetadata()[remote]?.art == art)
+    let domain = "bitchord.replay.import." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: domain)!
+    defer { defaults.removePersistentDomain(forName: domain) }
+    let importer = ListeningStore(defaults: defaults)
+    let rowArchive = try! JSONEncoder().encode([month])
+    let envelope = try! JSONSerialization.data(withJSONObject: [
+        "version": 2, "months": try! JSONSerialization.jsonObject(with: rowArchive)
+    ])
+    for archive in [rowArchive, envelope] {
+        let backup = ListeningStore.decodeBackup(archive)!
+        check("older archives restore through the same credential boundary", importer.restore(backup) { true })
+        let disk = try! Data(contentsOf: file)
+        let mirror = defaults.data(forKey: "listening_stats_v1")!
+        let restored = try! JSONDecoder().decode(ListeningStore.StoredBucket.self, from: disk)
+        let restoredIDs = Set(restored.tracks.map(\.id))
+        check("restored month, all-time cache and playback metadata omit old credentials",
+              [disk, mirror].allSatisfy { !String(decoding: $0, as: UTF8.self).contains("test-") } &&
+              importer.trackMetadata()[remote] == nil)
+        check("sanitized import retains local paths, per-day identity and all plays",
+              restoredIDs.count == tracks.count && restoredIDs.contains(local) && restoredIDs.contains(plain) &&
+              Set(restored.dayTracks![key + "-01"]!.map(\.id)) == restoredIDs &&
+              restored.tracks.reduce(0) { $0 + $1.plays } == 5 &&
+              restored.tracks.reduce(0.0) { $0 + $1.ms } == 300_000)
+    }
+}
+
+withStore { _ in
     let folder = ListeningStore.folderOverride!
     var track = ListeningStore.Track(id: "cached", title: "Older title", artist: "Artist", album: nil,
         albumId: nil, artistId: nil, art: "https://art.invalid/old", ms: 1, plays: 1, last: 100)
@@ -106,6 +163,137 @@ let thursday = day(2026, 4, 2)
 let monday = day(2026, 3, 30)
 let tuesday = day(2026, 3, 31)
 let previousWeek = day(2026, 3, 20)
+
+do {
+    let track = ListeningStore.Track(id: "fixture", title: "Track", artist: "Artist", ms: 1_000, plays: 1)
+    let valid = ListeningStore.StoredBucket(month: "2026-03", tracks: [track],
+        dayTracks: ["2026-03-31": [track]], dayHours: ["2026-03-31": [1_000]])
+    func accepted(_ month: ListeningStore.StoredBucket) -> Bool {
+        ListeningStore.decodeBackup(try! JSONEncoder().encode([month])) != nil
+    }
+    check("legacy partial hour histograms remain readable", accepted(valid))
+    var invalid = valid
+    invalid.tracks[0].plays = Int.max
+    check("impossible play counters are rejected before restore", !accepted(invalid))
+    invalid = valid
+    invalid.albums = [.init(name: "Album", ms: -1, plays: 1)]
+    check("negative album durations cannot enter Replay", !accepted(invalid))
+    invalid = valid
+    invalid.dayTracks = ["2026-03-31": [track, track]]
+    check("duplicate day rows are rejected", !accepted(invalid))
+    invalid = valid
+    invalid.dayHours = ["2026-04-01": [1_000]]
+    check("hour keys must belong to the stored month", !accepted(invalid))
+    invalid = valid
+    invalid.hours = [Double.greatestFiniteMagnitude]
+    check("oversized playback durations are rejected", !accepted(invalid))
+    let brokenLegacy = ListeningStore.Bucket(tracks: [track.id: track], days: ["invalid": 3_000])
+    check("legacy imports never silently discard unreadable dates",
+          ListeningStore.decodeBackup(try! JSONEncoder().encode(brokenLegacy)) == nil)
+
+    withStore { _ in
+        let entries = [("A", "B\u{1f}C"), ("A\u{1f}B", "C"), ("A", "C")].map {
+            ListeningStore.NameEntry(name: $0.0, sub: $0.1, ms: 1000, plays: 1)
+        }
+        let month = ListeningStore.StoredBucket(month: "2026-03", albums: entries)
+        let file = ListeningStore.folderOverride!.appendingPathComponent("2026-03.json")
+        try! JSONEncoder().encode(month).write(to: file)
+        let albums = ListeningStore().summary().albums
+        check("same-name albums and embedded separators retain independent rankings and tap targets",
+              albums.count == 3 && Set(albums.map(\.id)).count == 3)
+    }
+
+    withStore { _ in
+        let folder = ListeningStore.folderOverride!
+        let limit = 253_402_300_800_000.0
+        let saturated = ListeningStore.Track(id: "limit", title: "Song", artist: "Coldplay",
+                                              ms: limit, plays: Int(Int32.max))
+        let name = ListeningStore.NameEntry(name: "Coldplay", ms: limit, plays: Int(Int32.max))
+        let hours = Array(repeating: limit, count: 24)
+        let month = ListeningStore.StoredBucket(month: "2026-03", tracks: [saturated],
+            artists: [name, name], hours: hours, days: [31: limit],
+            dayTracks: ["2026-03-31": [saturated]], dayHours: ["2026-03-31": hours])
+        try! JSONEncoder().encode(month).write(to: folder.appendingPathComponent("2026-03.json"))
+        let store = ListeningStore()
+        play(store, id: "limit", on: tuesday)
+        play(store, id: "next", on: thursday)
+        let saved = ListeningStore.savedTrackMetadata()["limit"]
+        check("a play and duplicate artist merge at the counter limit leave the entire month readable",
+              saved?.plays == Int(Int32.max) && saved?.ms == limit)
+        check("an exported saturated library can be restored again", store.exportJSON().flatMap(ListeningStore.decodeBackup) != nil)
+        play(store, id: "", on: thursday)
+        play(store, id: "bad-time", on: Date(timeIntervalSince1970: .infinity))
+        let ids = store.smartPlaylistHistory()
+        check("invalid playback samples cannot invalidate a whole month", ids[""] == nil && ids["bad-time"] == nil)
+    }
+
+    withStore { _ in
+        let folder = ListeningStore.folderOverride!
+        let suite = "bitchord-rebuild-\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Data("damaged".utf8), forKey: "listening_stats_v1")
+        var recent = track
+        recent.title = "Newest"; recent.last = 5000
+        let older = folder.appendingPathComponent("2026-03.json")
+        let newer = folder.appendingPathComponent("2026-04.json")
+        try! JSONEncoder().encode(valid).write(to: older)
+        try! JSONEncoder().encode(ListeningStore.StoredBucket(month: "2026-04", tracks: [recent])).write(to: newer)
+        let history = ListeningStore(defaults: defaults).smartPlaylistHistory()[track.id]
+        check("damaged all-time preferences rebuild counts and the latest metadata from saved months",
+              history?.plays == 2 && history?.last == 5000 && history?.title == recent.title)
+        let link = folder.appendingPathComponent("2026-05.json")
+        let external = folder.appendingPathComponent("non-month")
+        var other = track; other.id = "elsewhere"
+        try! JSONEncoder().encode(ListeningStore.StoredBucket(month: "2026-05", tracks: [other])).write(to: external)
+        try! FileManager.default.createSymbolicLink(at: link, withDestinationURL: external)
+        check("metadata migration does not read through linked month files", ListeningStore.savedTrackMetadata()[other.id] == nil)
+    }
+    withStore { store in
+        let folder = ListeningStore.folderOverride!
+        let directory = folder.appendingPathComponent("2000-01.json", isDirectory: true)
+        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let note = directory.appendingPathComponent("note")
+        let damaged = folder.appendingPathComponent("2000-02.json")
+        let original = Data("preserve".utf8)
+        try! original.write(to: note)
+        try! original.write(to: damaged)
+        for index in 0..<38 {
+            let key = String(format: "%04d-%02d", 2001 + index / 12, 1 + index % 12)
+            try! JSONEncoder().encode(ListeningStore.StoredBucket(month: key)).write(to: folder.appendingPathComponent(key + ".json"))
+        }
+        play(store, on: tuesday)
+        play(store, on: thursday)
+        check("month pruning keeps damaged files and similarly named directories",
+              (try? Data(contentsOf: note)) == original && (try? Data(contentsOf: damaged)) == original
+              && !FileManager.default.fileExists(atPath: folder.appendingPathComponent("2001-01.json").path))
+    }
+
+    withStore { _ in
+        let path = ListeningStore.folderOverride!.appendingPathComponent("2026-03.json")
+        try! JSONEncoder().encode(valid).write(to: path)
+        let store = ListeningStore()
+        play(store, on: tuesday)
+        let week = store.summary(period: .thisWeek, now: thursday)
+        check("recording into a legacy short daily histogram preserves old and new hours",
+              near(week.hourOfDay[0], 1_000) && near(week.hourOfDay[20], 36_000))
+    }
+    withStore { _ in
+        let path = ListeningStore.folderOverride!.appendingPathComponent("2026-03.json")
+        let duplicate = ListeningStore.StoredBucket(month: "2026-03", tracks: [track, track])
+        try! JSONEncoder().encode(duplicate).write(to: path)
+        check("duplicate saved rows do not enter the listening index", ListeningStore.savedTrackMetadata().isEmpty)
+        try! JSONEncoder().encode(ListeningStore.StoredBucket(month: "2026-04", tracks: [track])).write(to: path)
+        check("a mismatched month filename cannot contribute a second copy", ListeningStore.savedTrackMetadata().isEmpty)
+        let original = try! Data(contentsOf: path)
+        let reopened = ListeningStore()
+        play(reopened, on: tuesday)
+        play(reopened, on: thursday)
+        let files = try! FileManager.default.contentsOfDirectory(at: ListeningStore.folderOverride!, includingPropertiesForKeys: nil)
+        check("recording after a damaged month preserves its original bytes",
+              files.contains { $0.lastPathComponent.hasPrefix("damaged-2026-03-") && (try? Data(contentsOf: $0)) == original })
+    }
+}
 
 withStore { store in
     play(store, on: monday)
@@ -175,6 +363,9 @@ withStore { store in
     check("threshold includes the boundary", rule.matches(plays: 1, last: boundary.timeIntervalSince1970 * 1000, now: now))
     check("older tracks fall outside the window", !rule.matches(plays: 1, last: boundary.timeIntervalSince1970 * 1000 - 1, now: now))
     check("minimum count combines with recency", !rule.matches(plays: 0, last: now.timeIntervalSince1970 * 1000, now: now))
+    var corrupted = rule
+    corrupted.days = Int.min
+    check("a damaged recency window is ignored safely", !corrupted.matches(plays: 1, last: 0, now: now))
     play(store, on: now)
     let track = store.smartPlaylistHistory()["vid1"]
     check("live playback contributes count and last date", track?.plays == 1 && track?.last == now.addingTimeInterval(36).timeIntervalSince1970 * 1000)
@@ -277,6 +468,13 @@ do {
         .filter { $0.lastPathComponent.hasPrefix("imported-listening-damaged-") }
     let saved = try backups.first.map { try Data(contentsOf: $0) }
     check("valid import recovers damaged archive and preserves original", restored.recoveredArchive && restored.added == 4 && saved == damaged)
+    let inconsistent = Data(#"{"keys":["one"],"songs":{"one":{"title":"Track","artist":"Artist","plays":2,"last":1000}}}"#.utf8)
+    try inconsistent.write(to: archive)
+    let recovered = try await ImportedListeningHistory(file: archive).importFiles(files)
+    let recoveryFiles = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        .filter { $0.lastPathComponent.hasPrefix("imported-listening-damaged-") }
+    check("decodable but inconsistent counts are preserved separately and rebuilt from the import",
+          recovered.recoveredArchive && recovered.added == 4 && recoveryFiles.contains { (try? Data(contentsOf: $0)) == inconsistent })
     let fresh = ImportedListeningHistory(file: folder.appendingPathComponent("fresh.json"))
     do {
         _ = try await fresh.importFiles([files[0], folder.appendingPathComponent("missing")])
@@ -284,6 +482,28 @@ do {
     } catch {
         check("failed batch adds nothing", try await fresh.counts().isEmpty)
     }
+    let linked = folder.appendingPathComponent("link.json")
+    try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: files[1])
+    let oversized = try fixture("large.json", [])
+    let writer = try FileHandle(forWritingTo: oversized)
+    try writer.truncate(atOffset: UInt64(LibraryFile.maximumArchiveBytes + 1))
+    try writer.close()
+    for invalid in [linked, oversized, folder] {
+        let result = try? await fresh.importFiles([files[0], invalid])
+        let empty = try await fresh.counts().isEmpty
+        check("a linked, oversized or non-file history source cancels the full batch", result == nil && empty)
+    }
+    let original = try Data(contentsOf: archive)
+    let alias = folder.appendingPathComponent("counts-link.json")
+    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: archive)
+    let linkedImport = try? await ImportedListeningHistory(file: alias).importFiles([videoFile])
+    check("a linked counts archive is never replaced or followed",
+          linkedImport == nil && LibraryFile.kind(at: alias) == .other && (try? Data(contentsOf: archive)) == original)
+    let legacy = Data(#"{"keys":["a","b"],"songs":{"old":{"title":"Yellow","artist":"Coldplay","plays":1,"last":1000},"other":{"title":"YELLOW","artist":"Coldplay","plays":1,"last":2000}}}"#.utf8)
+    try legacy.write(to: archive)
+    let migrated = try await ImportedListeningHistory(file: archive).counts()
+    check("renormalizing legacy song keys retains every play and newest timestamp",
+          migrated.count == 1 && migrated[0].plays == 2 && migrated[0].last == 2000)
 } catch {
     check("history import failed: \(error)", false)
 }
@@ -431,6 +651,43 @@ check("step forward, back and clamp either end", ReplayPageClock.step(0, by: 1, 
     && ReplayPageClock.step(0, by: -1, count: 3) == 0 && ReplayPageClock.step(2, by: 1, count: 3) == 2)
 
 await checkProgressiveLiveSearch()
+
+// A save queued just before midnight must not replace the final March totals.
+do {
+    let suite = "bitchord-listening-test-\(UUID())"
+    let defaults = UserDefaults(suiteName: suite)!
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+    ListeningStore.folderOverride = folder
+    ListeningStore.persistenceDisabled = false
+    defer {
+        ListeningStore.persistenceDisabled = true
+        defaults.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: folder)
+    }
+    let store = ListeningStore(defaults: defaults)
+    func sample(_ date: Date) {
+        store.onSample(id: "midnight", title: "Track", artist: "Artist", album: nil,
+                       albumId: nil, artistId: nil, art: nil, duration: 60, at: date)
+    }
+    func recorded(_ key: String) -> Double? {
+        let url = folder.appendingPathComponent(key + ".json")
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return (try? JSONDecoder().decode(ListeningStore.StoredBucket.self, from: data))?.tracks.first?.ms
+    }
+    sample(tuesday)
+    sample(tuesday.addingTimeInterval(4))
+    for _ in 0..<100 where recorded("2026-03") == nil {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    check("March was initially saved", recorded("2026-03") == 4_000)
+    await Task.yield()
+    sample(tuesday.addingTimeInterval(8))
+    sample(tuesday.addingTimeInterval(12))
+    sample(thursday)
+    try await Task.sleep(for: .milliseconds(2_400))
+    check("a delayed save cannot erase the final samples of the previous month",
+          recorded("2026-03") == 12_000 && recorded("2026-04") == 4_000)
+}
 
 print("")
 if failures == 0 {

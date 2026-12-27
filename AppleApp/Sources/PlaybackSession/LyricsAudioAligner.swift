@@ -44,7 +44,7 @@ enum LyricsAudioAligner {
         decode: @escaping Decode,
         onUpdate: @escaping Update
     ) async -> Bool {
-        guard durationSeconds > 0,
+        guard !Task.isCancelled, durationSeconds.isFinite, durationSeconds > 0,
               lines.contains(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
               await requestAuthorization()
         else { return false }
@@ -69,13 +69,18 @@ enum LyricsAudioAligner {
         while startSeconds < durationSeconds {
             if Task.isCancelled { return alignedAtLeastOneLine }
             let requestedDuration = min(chunkSeconds, durationSeconds - startSeconds)
+            // The final fraction of a second cannot meet our minimum even
+            // after a growing download has finished.
+            guard requestedDuration >= minimumChunkSeconds else { break }
             let region = await Task.detached(priority: .utility) {
                 decode(startSeconds, requestedDuration)
             }.value
 
+            if Task.isCancelled { return alignedAtLeastOneLine }
             guard let region,
-                  region.sampleRate > 0,
-                  region.samples.count >= Int(region.sampleRate * minimumChunkSeconds)
+                  region.startSeconds.isFinite, region.startSeconds >= 0,
+                  region.sampleRate.isFinite, region.sampleRate > 0,
+                  Double(region.samples.count) >= region.sampleRate * minimumChunkSeconds
             else {
                 noAudioRetries += 1
                 guard noAudioRetries <= maximumUnavailableRetries else { break }
@@ -119,8 +124,7 @@ enum LyricsAudioAligner {
                 } catch is CancellationError {
                     return alignedAtLeastOneLine
                 } catch {
-                    NSLog("[BitChord] local lyric recognition chunk at %.1fs failed: %@",
-                          startSeconds, String(describing: error))
+                    NSLog("[BitChord] local lyric recognition chunk failed (%ld)", (error as NSError).code)
                 }
             }
 
@@ -186,7 +190,8 @@ enum LyricsAudioAligner {
         recognizer: SFSpeechRecognizer,
         contextualPhrases: [String]
     ) async throws -> [LyricWordObservation] {
-        guard let format = AVAudioFormat(
+        guard let frameCount = AVAudioFrameCount(exactly: region.samples.count),
+              let format = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: region.sampleRate,
             channels: 1,
@@ -194,12 +199,12 @@ enum LyricsAudioAligner {
         ),
         let buffer = AVAudioPCMBuffer(
             pcmFormat: format,
-            frameCapacity: AVAudioFrameCount(region.samples.count)
+            frameCapacity: frameCount
         ),
         let channel = buffer.floatChannelData?.pointee
         else { return [] }
 
-        buffer.frameLength = AVAudioFrameCount(region.samples.count)
+        buffer.frameLength = frameCount
         region.samples.withUnsafeBufferPointer { samples in
             guard let base = samples.baseAddress else { return }
             channel.update(from: base, count: samples.count)
@@ -217,10 +222,14 @@ enum LyricsAudioAligner {
                 box.install(continuation)
                 let task = recognizer.recognitionTask(with: request) { result, error in
                     if let result, result.isFinal {
-                        let words = result.bestTranscription.segments.map { segment in
-                            LyricWordObservation(
-                                startMs: Int64(((region.startSeconds + segment.timestamp) * 1_000).rounded()),
-                                endMs: Int64(((region.startSeconds + segment.timestamp + segment.duration) * 1_000).rounded()),
+                        let words = result.bestTranscription.segments.compactMap { segment -> LyricWordObservation? in
+                            let start = region.startSeconds + segment.timestamp
+                            guard let startMs = Int64(exactly: (start * 1_000).rounded()), startMs >= 0,
+                                  let endMs = Int64(exactly: ((start + segment.duration) * 1_000).rounded()),
+                                  endMs > startMs else { return nil }
+                            return LyricWordObservation(
+                                startMs: startMs,
+                                endMs: endMs,
                                 text: segment.substring,
                                 confidence: Double(segment.confidence)
                             )

@@ -4,9 +4,9 @@ import com.music.bitchord.data.DebugLog
 import com.music.bitchord.data.http.ProbeResult
 import com.music.bitchord.data.http.Http
 import com.music.bitchord.data.http.RawHttpBytes
-import io.ktor.client.request.post
+import com.music.bitchord.data.http.boundedText
+import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
-import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import kotlinx.coroutines.*
@@ -175,7 +175,7 @@ object StreamResolver {
 
     private suspend fun anonymousProbeSaysBot(videoId: String): Boolean {
         val reason = try {
-            val body = Http.client.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false") {
+            val body = Http.client.preparePost("https://www.youtube.com/youtubei/v1/player?prettyPrint=false") {
                 contentType(ContentType.Application.Json)
                 setBody(buildJsonObject {
                     put("videoId", videoId)
@@ -188,7 +188,7 @@ object StreamResolver {
                         }
                     }
                 }.toString())
-            }.bodyAsText()
+            }.execute { it.boundedText() }
             (Json.parseToJsonElement(body).jsonObject["playabilityStatus"] as? JsonObject)
                 ?.get("reason")?.jsonPrimitive?.contentOrNull.orEmpty()
         } catch (e: CancellationException) {

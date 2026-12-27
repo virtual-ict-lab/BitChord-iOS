@@ -1,5 +1,7 @@
 package com.music.bitchord.data.import
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -44,6 +46,10 @@ class SpotifyImportTest {
             "spotify:album:4aawyAB9vmqN3uQ7FjRGTy",
             "not a link",
             "https://open.spotify.com/playlist/short",
+            "https://otheropen.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+            "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5Mextra",
+            "spotify:playlist:37i9dQZF1DXcBWIGoYBM5Mextra",
+            "https://example.org/?next=spotify:playlist:37i9dQZF1DXcBWIGoYBM5M",
         ).forEach { input ->
             assertNull(SpotifyImport.playlistId(input), "accepted $input")
         }
@@ -180,6 +186,30 @@ class SpotifyImportTest {
         assertEquals(239_835L, page.tracks[0].durationMs)
         assertEquals("Goodbye & Good Riddance", page.tracks[0].album)
         assertEquals("Ellie Goulding, Someone", page.tracks[1].artists)
+    }
+
+    @Test
+    fun localTrackWithoutArtistOrAlbumRemainsImportable() {
+        val row = Json.parseToJsonElement(
+            """{"name":" Local ","is_local":true,"album":null,"artists":null,"duration_ms":-1}""",
+        ).jsonObject
+        assertEquals(SpotifyImport.Track("Local", "", 0L, null), SpotifyImport.parseTrack(row))
+        val episode = Json.parseToJsonElement("""{"type":"episode","name":"Talk"}""").jsonObject
+        assertNull(SpotifyImport.parseTrack(episode))
+    }
+
+    @Test
+    fun unavailableRowsDoNotDiscardTheRestOfAPage() {
+        val (page, total) = SpotifyImport.parsePathfinderPage(
+            """{"data":{"playlistV2":{"content":{"totalCount":3,"items":[
+               {"itemV2":null},{"itemV2":{"data":null}},
+               {"itemV2":{"data":{"name":"Last","albumOfTrack":null,"trackDuration":null}}}
+            ]}}}}""",
+        )
+        assertEquals(3, total)
+        assertEquals(3, page.read)
+        assertEquals(listOf("Last"), page.tracks.map { it.title })
+        assertEquals(0, SpotifyImport.parsePathfinderPage("""{"data":{"playlistV2":null}}""").first.read)
     }
 
     @Test

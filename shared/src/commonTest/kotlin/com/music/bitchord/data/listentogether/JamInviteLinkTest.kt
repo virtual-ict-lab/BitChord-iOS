@@ -51,6 +51,19 @@ class JamInviteLinkTest {
     }
 
     @Test
+    fun linksCannotSelectTwoRoomsOrRecoverACodeFromBrokenEscapes() {
+        for (value in listOf(
+            "bitchord://party?code=ABC123&C%6fde=DEF456",
+            "bitchord://party/ABC123?code=DEF456",
+            "https://bitchord.kushagrasingh.in/invite/ABC123?code=DEF456",
+            "bitchord://party?code=ABC123%", "bitchord://party?code=ABC%0a123",
+            "bitchord://party/ABC123?server=https://[::1]extra",
+            "bitchord://party/ABC123?server=https%3A%2F%2Fjam.example%0A",
+        )) assertNull(JamInviteLink.parseInvite(value), value)
+        assertEquals(ParsedJamInvite("ABC123"), JamInviteLink.parseInvite("bitchord://party?code=a%62c123"))
+    }
+
+    @Test
     fun malformedWebInviteStillRoutesToTheInviteError() {
         assertTrue(JamInviteLink.looksLikeInvite("https://bitchord.kushagrasingh.in/invite/ABC123?server="))
         assertFalse(JamInviteLink.looksLikeInvite("https://bitchord.kushagrasingh.in/music?next=/invite/ABC123"))

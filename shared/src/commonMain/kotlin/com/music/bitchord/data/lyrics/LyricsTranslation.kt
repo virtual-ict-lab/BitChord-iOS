@@ -306,7 +306,7 @@ object LyricsTranslation {
                         // headers read better without them and the endpoint
                         // would translate them as literal punctuation.
                         text = if (header) {
-                            line.text.removePrefix("[").removeSuffix("]").trim()
+                            line.text.trim().removePrefix("[").removeSuffix("]").trim()
                         } else {
                             line.text
                         },

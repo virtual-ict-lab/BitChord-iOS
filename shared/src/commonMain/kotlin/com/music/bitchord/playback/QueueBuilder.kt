@@ -28,8 +28,8 @@ object QueueBuilder {
 
         // The catalogue cut is the one a music app wants; videos only stand in
         // when there is nothing else.
-        val songsOnly = candidates.filterNot { it.isVideo }
-        val ordered = songsOnly.ifEmpty { candidates }
+        val playable = candidates.filter { it.videoId.isNotBlank() }
+        val ordered = playable.filterNot { it.isVideo }.ifEmpty { playable }
 
         for (candidate in ordered) {
             if (out.size >= limit) break
@@ -74,7 +74,7 @@ object QueueBuilder {
      */
     internal fun normalisedTitle(raw: String): String = raw.lowercase()
         .substringBefore(" | ")
-        .replace(NOISE, " ")
+        .replace(NOISE) { if (VERSION.containsMatchIn(it.value)) it.value else " " }
         .replace(PUNCTUATION, " ")
         .replace(SPACES, " ")
         .trim()
@@ -87,10 +87,11 @@ object QueueBuilder {
         .filter { it.isNotEmpty() }
         .toSet()
 
+    private val VERSION = Regex("""\b(?:remix|cover)\b""")
     private val NOISE = Regex(
         """\((?:official|lyric|lyrics|lyrical|audio|video|visuali[sz]er|full song|hd|4k)[^)]*\)""" +
             """|\(from[^)]*\)""" +
-            """|\[[^]]*]""" +
+            """|\[(?:official|lyric|lyrics|lyrical|audio|video|visuali[sz]er|full song|hd|4k)[^]]*]""" +
             """|\b(?:official (?:video|audio|music video)|lyrical video|full video|4k video)\b""",
         RegexOption.IGNORE_CASE,
     )

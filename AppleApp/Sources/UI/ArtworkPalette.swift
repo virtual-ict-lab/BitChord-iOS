@@ -19,7 +19,7 @@ enum ArtworkPalette {
     }
 
     static func hashPalette(seed: Int) -> [Color] {
-        let base = Double(abs(seed) % 360)
+        let base = Double(seed.magnitude % 360)
         func hsl(_ offset: Double, _ s: Double, _ l: Double) -> Color {
             let hue = (base + offset).truncatingRemainder(dividingBy: 360) / 360
             return Color(hue: hue, saturation: s, brightness: l)

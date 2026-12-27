@@ -7,4 +7,6 @@ xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos15.0 \
   AppleApp/Sources/PlaybackSession/QueueEntry.swift \
   AppleApp/Sources/PlaybackSession/LastPlayed.swift \
   scripts/session-restore-verify/check.swift -o "$tmp/check"
+source "scripts/verification-home.sh" || exit 2
+prepare_verification_home "$tmp" || exit 2
 "$tmp/check"

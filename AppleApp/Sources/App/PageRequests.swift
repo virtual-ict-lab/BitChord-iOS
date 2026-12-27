@@ -8,9 +8,15 @@ enum PageRequests {
         network: @escaping @Sendable () async throws -> T
     ) async throws -> T {
         let context = PageSession.capture()
-        let value: T = try await PageRequestCoordinator.shared.fetch(name, context: context,
-            currentGeneration: { PageSession.generation() }, network: network)
-        guard PageSession.generation() == context.generation else { throw CancellationError() }
+        let value: T
+        do {
+            value = try await PageRequestCoordinator.shared.fetch(name, context: context, force: force,
+                currentGeneration: { PageSession.generation() }, network: network)
+        } catch {
+            guard PageSession.generation() == context.generation, !Task.isCancelled else { throw CancellationError() }
+            throw error
+        }
+        guard PageSession.generation() == context.generation, !Task.isCancelled else { throw CancellationError() }
         Task { await LaunchReadiness.shared.contentAppeared() }
         return value
     }

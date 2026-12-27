@@ -143,13 +143,48 @@ struct SettingsExperiencePersist: ViewModifier {
     }
 }
 
+/// Commit before changing the binding so a failed Keychain edit cannot
+/// make a connected service appear disconnected or show a stale success.
+struct IntegrationCredentialField: View {
+    let title: LocalizedStringKey
+    @Binding var value: String
+    var allowsRemoval = false
+    let save: (String) -> Bool
+    @State private var unsaved: String?
+
+    var body: some View {
+        // Keep the same editor and focus while a write is refused. A draft
+        // belongs to this field only, never to the connected-service binding.
+        SecureField(title, text: Binding(get: { unsaved ?? value }, set: commit))
+            #if os(iOS)
+            .textContentType(.password)
+            #endif
+        if allowsRemoval && !value.isEmpty {
+            Button("Remove Key", role: .destructive) { commit("") }
+        }
+        if let unsaved {
+            Text("Keychain could not save the change. Unlock your device and try again.")
+                .font(.footnote).foregroundStyle(.red)
+            Button("Retry") { commit(unsaved) }
+        }
+    }
+
+    private func commit(_ next: String) {
+        guard save(next) else {
+            unsaved = next
+            return
+        }
+        value = next
+        unsaved = nil
+    }
+}
+
 struct SettingsExtrasPersist: ViewModifier {
     @Binding var lyricsSources: String
     @Binding var lyricsSourceOrder: String
     @Binding var stopBackground: Bool
     @Binding var syllableSync: Bool
     @Binding var language: String
-    @Binding var spotifyCookie: String
     @Binding var replayGenres: Bool
     var appModel: AppModel
 
@@ -163,7 +198,6 @@ struct SettingsExtrasPersist: ViewModifier {
                 PlatformSettings.shared.putString(key: "app_language", value: value)
                 appModel.appLanguage = value
             }
-            .onChange(of: spotifyCookie) { _, value in AppSettings.shared.setSpotifySpdc(value: value) }
             .onChange(of: replayGenres) { _, value in AppSettings.shared.setReplayGenres(value: value) }
     }
 }

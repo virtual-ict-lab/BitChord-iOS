@@ -8,6 +8,7 @@ root = Path(__file__).resolve().parents[1]
 socket = (root / "AppleApp/Sources/PlaybackSession/PartySocket.swift").read_text(encoding="utf-8")
 activity = socket[socket.index("final class PartySocketActivity"):socket.index("/// `URLSessionWebSocketTask`")]
 delivery = socket[socket.index("    @MainActor\n    private func deliver("):socket.index("    private static func confirmMembership")]
+confirmation = socket[socket.index("    private static func shouldConfirmMembership("):socket.index("    private static func read(")]
 with tempfile.TemporaryDirectory(prefix="party-handshake-") as temp:
     scratch = Path(temp)
     swift = scratch / "Checks.swift"
@@ -28,8 +29,22 @@ final class Socket {
     var stops = 0
     static func localNowMs() -> Int64 { 9 }
     func stop(membership: UUID) { stops += 1 }
-""" + delivery + """
+""" + delivery + confirmation + """
     @MainActor static func check() {
+        precondition(!shouldConfirmMembership(status: nil, attempt: 1))
+        precondition(shouldConfirmMembership(status: nil, attempt: 2))
+        precondition(shouldConfirmMembership(status: 401, attempt: 0))
+        precondition(shouldConfirmMembership(status: 404, attempt: 0))
+        precondition(!shouldConfirmMembership(status: 503, attempt: 3))
+        func terminal(_ status: Int, _ code: String) -> Bool {
+            let data = try! JSONSerialization.data(withJSONObject: ["error": code])
+            return terminalMembershipFrame(status: status, data: data) != nil
+        }
+        precondition(terminal(401, "bad_token") && terminal(404, "no_such_party"))
+        precondition(!terminal(404, "bad_token") && !terminal(401, "no_such_party"))
+        precondition(!terminal(401, "gateway_denied") && !terminal(404, "not_found"))
+        precondition(terminalMembershipFrame(status: 401, data: Data("gateway".utf8)) == nil)
+        print("PASS only confirmed membership and room refusals end reconnects")
         let socket = Socket(), callback = PartySocketBridgeFrameCallback()
         let task = socket.task, membership = socket.membershipID, id = UUID()
         let activity = PartySocketActivity(nowMs: 0), opening = PartyWelcomeBuffer()

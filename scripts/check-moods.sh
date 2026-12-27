@@ -18,10 +18,14 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/.." && pwd)"
 
 fw="$repo/AppleApp/Frameworks/BitChordShared.xcframework/macos-arm64"
-bin="$(mktemp -d)/moods-verify"
+verification_dir="$(mktemp -d)" || exit 2
+trap 'rm -rf -- "$verification_dir"' EXIT
+bin="$verification_dir/moods-verify"
 xcrun swiftc -O -o "$bin" \
   -F "$fw" -framework BitChordShared \
   -Xlinker -rpath -Xlinker "$fw/BitChordShared.framework/Versions/A" \
   "$here/moods-verify/main.swift" || exit 2
 
-exec "$bin"
+source "$repo/scripts/verification-home.sh" || exit 2
+prepare_verification_home "$verification_dir" || exit 2
+"$bin"

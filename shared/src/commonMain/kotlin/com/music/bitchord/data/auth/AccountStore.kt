@@ -53,28 +53,23 @@ object AccountStore {
     private data class StoredState(
         val accounts: List<GoogleAccountSession>,
         val activeAccountId: String? = null,
-    )
+    ) {
+        val active: GoogleAccountSession?
+            get() = accounts.firstOrNull { it.accountId == activeAccountId } ?: accounts.firstOrNull()
 
-    /**
-     * The active selection, kept here as well as inside the blob.
-     *
-     * Redundant on purpose: the selection is read on every single request's
-     * header path, and walking a JSON list to find it would be the app's hottest
-     * string operation. The blob stays the record; this is a cache of one field
-     * of it, written on every change and cleared with it.
-     */
-    private var activeAccountId: String? = null
-    private var activeProfileId: String? = null
+        fun selection(): ActiveSelection? {
+            val account = active ?: return null
+            val profile = account.profiles.firstOrNull { it.profileId == account.activeProfileId }
+                ?: account.profiles.firstOrNull() ?: return null
+            return ActiveSelection(account, profile)
+        }
+    }
 
     /** Every stored account, in the order it was added. */
-    fun accounts(): List<GoogleAccountSession> = load()
+    fun accounts(): List<GoogleAccountSession> = load()?.accounts.orEmpty()
 
     /** The account the selection names, or the first one when it names none. */
-    fun activeAccount(): GoogleAccountSession? {
-        val all = accounts()
-        if (all.isEmpty()) return null
-        return all.firstOrNull { it.accountId == activeAccountId } ?: all.first()
-    }
+    fun activeAccount(): GoogleAccountSession? = load()?.active
 
     /**
      * The YouTube identity to listen as, and the account it belongs to.
@@ -93,19 +88,13 @@ object AccountStore {
      * sends the request as the shell's own identity rather than as a channel
      * that does not exist.
      */
-    fun activeSelection(): ActiveSelection? {
-        val account = activeAccount() ?: return null
-        val profile = account.profiles.firstOrNull { it.profileId == activeProfileId }
-            ?: account.profiles.firstOrNull()
-            ?: return null
-        return ActiveSelection(account, profile)
-    }
+    fun activeSelection(): ActiveSelection? = load()?.selection()
 
     /** Reapply the saved cookie and channel at launch or after a rejected
      * candidate. No write is made, so a locked Keychain is left untouched. */
-    fun restore() {
-        accounts()
-        apply()
+    fun restore(): Boolean {
+        val state = load() ?: return false
+        return apply(state)
     }
 
     /**
@@ -124,8 +113,8 @@ object AccountStore {
         email: String = "",
         profiles: List<YouTubeProfile> = emptyList(),
     ): Boolean {
-        if (cookie.isBlank()) return false
-        val all = accounts().toMutableList()
+        if (!usable(cookie) || !profiles.all(::safeScope)) return false
+        val all = load()?.accounts?.toMutableList() ?: return false
         val id = accountId.ifBlank { sessionIdOf(cookie, null) }
         val session = GoogleAccountSession(
             accountId = id,
@@ -137,41 +126,35 @@ object AccountStore {
         )
         val at = all.indexOfFirst { it.accountId == id }
         if (at >= 0) all[at] = session else all.add(session)
-        activeAccountId = id
-        activeProfileId = session.activeProfileId
-        if (!save(all)) {
-            load()
-            return false
-        }
-        apply()
-        return true
+        return saveAndApply(StoredState(all, id))
     }
 
     /** Update only the verified profile's display metadata, preserving the selected session. */
     fun updateProfileAvatar(accountId: String, profileId: String, avatar: String): Boolean {
-        val all = accounts()
-        if (accountId != activeAccountId) return false
-        val account = all.firstOrNull { it.accountId == accountId } ?: return false
-        val selected = account.profiles.firstOrNull { it.profileId == activeProfileId } ?: account.profiles.firstOrNull()
-        if (selected == null || selected.profileId != profileId) return false
+        val state = load() ?: return false
+        val (account, selected) = state.selection() ?: return false
+        if (account.accountId != accountId || selected.profileId != profileId) return false
         if (selected.avatar == avatar) return true
         val profiles = account.profiles.map { if (it.profileId == profileId) it.copy(avatar = avatar) else it }
-        return save(all.map { if (it.accountId == accountId) it.copy(profiles = profiles) else it })
+        return save(state.copy(accounts = state.accounts.map {
+            if (it.accountId == accountId) it.copy(profiles = profiles) else it
+        }))
     }
 
     /** Forgets an account. The selection moves to whatever is left, or to none. */
     fun forget(accountId: String): Boolean {
-        val all = accounts().filterNot { it.accountId == accountId }
-        if (activeAccountId == accountId) {
-            activeAccountId = all.firstOrNull()?.accountId
-            activeProfileId = all.firstOrNull()?.activeProfileId
-        }
-        if (!save(all)) {
-            load()
-            return false
-        }
-        apply()
-        return true
+        val state = load() ?: return false
+        // A legacy cookie-only installation has no account to remove.
+        if (state.accounts.isEmpty()) return accountId.isEmpty() && apply(state)
+        val all = state.accounts.filterNot { it.accountId == accountId }
+        if (all.size == state.accounts.size) return false
+        val active = state.active?.accountId?.takeUnless { it == accountId }
+            ?: all.firstOrNull { applicable(StoredState(listOf(it))) }?.accountId
+        val remaining = StoredState(all, active)
+        // Keep unusable rows for an explicit repair, but they cannot prevent
+        // the listener from signing out of their last usable account.
+        if (active == null) return save(remaining) && apply(StoredState(emptyList()))
+        return saveAndApply(remaining)
     }
 
     /**
@@ -182,28 +165,32 @@ object AccountStore {
      * and the library is the other's, and nothing on screen contradicts
      * anything.
      */
-    fun select(accountId: String?, profileId: String?): Boolean {
-        val all = accounts()
+    fun select(accountId: String?, profileId: String?): Boolean =
+        selectFrom(accounts(), accountId, profileId, requireProfile = false)
+
+    // UI actions refer to a specific row. A row that was removed while the
+    // menu was open must not select a different channel by default.
+    fun selectExisting(accountId: String, profileId: String): Boolean =
+        selectFrom(accounts(), accountId, profileId, requireProfile = true)
+
+    private fun selectFrom(
+        all: List<GoogleAccountSession>, accountId: String?, profileId: String?, requireProfile: Boolean,
+    ): Boolean {
         val account = all.firstOrNull { it.accountId == accountId }
             ?: return false
         // Set only after the account is known to exist, so a selection naming a
         // forgotten account cannot leave the headers pointing at a cookie that
         // is no longer stored.
-        activeAccountId = account.accountId
         val profile = account.profiles.firstOrNull { it.profileId == profileId }
-        activeProfileId = profile?.profileId
-        if (!save(all.map {
+        if (requireProfile && profile == null) return false
+        val updated = all.map {
             if (it.accountId == account.accountId) {
-                it.copy(activeProfileId = activeProfileId)
+                it.copy(activeProfileId = profile?.profileId)
             } else {
                 it
             }
-        })) {
-            load()
-            return false
         }
-        apply()
-        return true
+        return saveAndApply(StoredState(updated, account.accountId))
     }
 
     /**
@@ -212,9 +199,10 @@ object AccountStore {
      * Returns false at either end rather than wrapping — see [adjacentProfile].
      */
     fun step(forward: Boolean): Boolean {
-        val all = accounts()
-        val next = adjacentProfile(all, activeAccountId, activeProfileId, forward) ?: return false
-        return select(next.first, next.second)
+        val state = load() ?: return false
+        val (account, profile) = state.selection() ?: return false
+        val next = adjacentProfile(state.accounts, account.accountId, profile.profileId, forward) ?: return false
+        return selectFrom(state.accounts, next.first, next.second, requireProfile = true)
     }
 
     /**
@@ -226,56 +214,49 @@ object AccountStore {
      * different one — the specific half-applied state that is worse than
      * either.
      */
-    private fun apply() {
-        val account = activeAccount()
-        if (account == null) {
-            Innertube.cookie = null
-            Innertube.adoptPageScope(null, null, null)
-            return
-        }
-        Innertube.cookie = account.cookie
-        val profile = activeSelection()?.profile
+    private fun apply(state: StoredState): Boolean {
+        if (!applicable(state)) return false
+        Innertube.cookie = state.active?.cookie
+        val profile = state.selection()?.profile
         Innertube.adoptPageScope(profile?.pageId, profile?.dataSyncId, profile?.authUser)
-        DebugLog.d(
-            "acting as channel pageId=${profile?.pageId ?: "none"} " +
-                "authUser=${profile?.authUser ?: "as-is"} (account=${account.accountId})",
-        )
+        return true
     }
 
-    private fun load(): List<GoogleAccountSession> {
-        val raw = PlatformSettings.getSecret(KEY) ?: return emptyList()
-        val state = runCatching { json.decodeFromString(StoredState.serializer(), raw) }.getOrNull()
+    private fun usable(cookie: String) = cookie.none { it.isISOControl() } && Innertube.hasApiSid(cookie)
+
+    private fun safeScope(profile: YouTubeProfile): Boolean =
+        listOfNotNull(profile.pageId, profile.dataSyncId, profile.authUser).all { value ->
+            value.none { it.isISOControl() || it == '\u2028' || it == '\u2029' }
+        }
+
+    private fun applicable(state: StoredState): Boolean =
+        state.active?.cookie?.let(::usable) != false && state.selection()?.profile?.let(::safeScope) != false
+
+    // Only a successful read that found no item means an empty account list.
+    // A locked Keychain or undecodable value must never authorize overwriting it.
+    private fun load(): StoredState? {
+        val read = PlatformSettings.readSecret(KEY)
+        if (!read.available) return null
+        val raw = read.value ?: return StoredState(emptyList())
+        // Dropping an unusable active row here would silently switch to a
+        // different account or resurrect the legacy single-cookie mirror.
+        return runCatching { json.decodeFromString(StoredState.serializer(), raw) }.getOrNull()
             ?: StoredState(
                 accounts = runCatching {
                     json.decodeFromString(ListSerializer(GoogleAccountSession.serializer()), raw)
-                }.getOrDefault(emptyList()),
+                }.getOrNull() ?: return null,
             )
-        val valid = state.accounts
-            // A record with no cookie is unusable — there is nothing to sign a
-            // request with — so it is dropped rather than surfaced as an account
-            // that cannot be selected.
-            .filter { it.cookie.isNotBlank() }
-        val active = valid.firstOrNull { it.accountId == state.activeAccountId } ?: valid.firstOrNull()
-        activeAccountId = active?.accountId
-        activeProfileId = active?.activeProfileId
-        return valid
     }
 
-    private fun save(all: List<GoogleAccountSession>): Boolean {
-        if (all.isEmpty()) {
-            PlatformSettings.putSecret(KEY, null)
-            activeAccountId = null
-            activeProfileId = null
-            return PlatformSettings.getSecret(KEY) == null
-        }
-        val encoded = json.encodeToString(
-            StoredState.serializer(), StoredState(all, activeAccountId)
-        )
-        PlatformSettings.putSecret(
-            KEY,
-            encoded,
-        )
-        val saved = PlatformSettings.getSecret(KEY) == encoded
+    private fun saveAndApply(state: StoredState): Boolean {
+        if (!applicable(state)) return false
+        return save(state) && apply(state)
+    }
+
+    private fun save(state: StoredState): Boolean {
+        val encoded = if (state.accounts.isEmpty()) null
+            else json.encodeToString(StoredState.serializer(), state)
+        val saved = PlatformSettings.writeSecret(KEY, encoded)
         if (!saved) DebugLog.w("could not persist account sessions")
         return saved
     }

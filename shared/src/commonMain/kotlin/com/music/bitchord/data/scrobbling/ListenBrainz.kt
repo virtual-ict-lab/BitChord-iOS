@@ -2,6 +2,11 @@ package com.music.bitchord.data.scrobbling
 
 import com.music.bitchord.data.http.Http
 import com.music.bitchord.data.settings.AppSettings
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 
 object ListenBrainz {
     private const val API = "https://api.listenbrainz.org/1/submit-listens"
@@ -25,11 +30,7 @@ object ListenBrainz {
     ) {
         val token = AppSettings.listenBrainzToken.value
         if (token.isBlank()) return
-        val durationPart = if (durationMs > 0) "\"duration_ms\":$durationMs," else ""
-        val releasePart = if (album.isNullOrBlank()) "" else "\"release_name\":\"${esc(album)}\","
-        val listened = if (listenedAt != null) "\"listened_at\":$listenedAt," else ""
-        val track = """{$listened"track_metadata":{"artist_name":"${esc(artist)}","track_name":"${esc(title)}",$releasePart"additional_info":{${durationPart}"position_ms":$positionMs,"submission_client":"BitChord"}}}"""
-        val body = """{"listen_type":"$type","payload":[$track]}"""
+        val body = payload(type, artist, title, album, durationMs, positionMs, listenedAt)
         runCatching {
             Http.postJson(
                 API,
@@ -42,5 +43,25 @@ object ListenBrainz {
         }
     }
 
-    private fun esc(s: String): String = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    internal fun payload(
+        type: String, artist: String, title: String, album: String?,
+        durationMs: Long, positionMs: Long, listenedAt: Long?,
+    ): String = buildJsonObject {
+        put("listen_type", type)
+        putJsonArray("payload") {
+            addJsonObject {
+                if (listenedAt != null) put("listened_at", listenedAt)
+                putJsonObject("track_metadata") {
+                    put("artist_name", artist)
+                    put("track_name", title)
+                    if (!album.isNullOrBlank()) put("release_name", album)
+                    putJsonObject("additional_info") {
+                        if (durationMs > 0) put("duration_ms", durationMs)
+                        put("position_ms", positionMs.coerceAtLeast(0))
+                        put("submission_client", "BitChord")
+                    }
+                }
+            }
+        }
+    }.toString()
 }

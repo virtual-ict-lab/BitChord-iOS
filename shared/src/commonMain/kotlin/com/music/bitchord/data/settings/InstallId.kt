@@ -1,9 +1,5 @@
-@file:OptIn(ExperimentalAtomicApi::class)
-
 package com.music.bitchord.data.settings
 
-import kotlin.concurrent.atomics.AtomicReference
-import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.random.Random
 
 /**
@@ -35,36 +31,17 @@ object InstallId {
 
     private const val KEY = "install_id"
 
-    /**
-     * The answer, once known.
-     *
-     * An atomic reference rather than a lock: [get] is called on every join, and the
-     * only write is the first one. The value is also written to storage, so a lost
-     * race costs a re-read rather than a wrong answer — see the re-read in [get].
-     */
-    private val cached = AtomicReference<String?>(null)
-
-    /**
-     * This install's id, minting one on the first call.
-     *
-     * Cheap to call from anywhere, including from a background thread, and safe to
-     * call twice at once.
-     */
-    fun get(): String {
-        cached.load()?.let { return it }
-        val minted = reuseOrMint(
+    // Serialize the first read, mint and write as a unit. Caching only after
+    // writing allowed simultaneous first joins to persist two different IDs.
+    private val cached: String by lazy {
+        reuseOrMint(
             stored = PlatformSettings.getString(KEY, ""),
             mint = ::mint,
             persist = { PlatformSettings.putString(KEY, it) },
         )
-        // If another thread minted at the same moment it may have stored a different
-        // id, and the *stored* one is the one this install will report from now on.
-        // Re-reading rather than returning our own copy is what makes that race
-        // resolve to a single answer instead of two ids in one session.
-        val settled = PlatformSettings.getString(KEY, "").ifEmpty { minted }
-        cached.store(settled)
-        return settled
     }
+
+    fun get(): String = cached
 
     /**
      * The whole rule, with the storage handed in.

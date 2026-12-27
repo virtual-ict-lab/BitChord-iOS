@@ -13,17 +13,15 @@ object RemoteArtwork {
      * The cover for a folder, from the pictures in it.
      *
      * The preferred names win over a stray `IMG_1234.jpg`, because a folder a
-     * download manager drops is full of exactly those. With nothing filed that
-     * looks like a cover, the answer is **none** rather than the alphabetically
-     * first image — a wrong cover is worse than no cover, because a listener who
-     * sees one has no way to know it is wrong.
+     * download manager drops is full of exactly those. Otherwise choose the
+     * alphabetically first stem, independent of the order the server used.
      *
      * @param siblingUrls the pictures in the same folder; grouping is the caller's
      *   job, since only it knows what a "folder" is on its protocol
      */
     fun pick(siblingUrls: List<String>): String? {
         if (siblingUrls.isEmpty()) return null
-        return siblingUrls.sortedWith(
+        return siblingUrls.minWithOrNull(
             compareBy(
                 // Rank by how much the stem looks like a deliberate cover name, and
                 // then alphabetically, so the answer does not depend on the order the
@@ -31,7 +29,7 @@ object RemoteArtwork {
                 { stem(it).let { s -> preferredStems.indexOfFirst { s.startsWith(it) }.takeIf { i -> i >= 0 } ?: Int.MAX_VALUE } },
                 { stem(it) },
             )
-        ).firstOrNull()
+        )
     }
 
     /**

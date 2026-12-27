@@ -92,9 +92,11 @@ object PlayerBridge {
             } catch (e: Throwable) {
                 DebugLog.e("resolve failed for $videoId", e)
                 callback.onResult(null, (e.message ?: e.toString()) + clientOutcomes(e))
-            } finally { updateJobs { it - id } }
+            }
         }
         updateJobs { it + (id to job) }
+        // Cancellation while the dispatcher is still scheduling the body skips its finally block.
+        job.invokeOnCompletion { updateJobs { it - id } }
         job.start()
         return id
     }

@@ -122,7 +122,9 @@ object StreamDownloadBridge {
     }
 
     fun streamSourceRequest(requestId: String, url: String, headers: Map<String, String>, ready: DownloadCallback, done: DownloadCallback) {
-        val job = DirectStreamDownload.create(bridgeScope, url, headers, ready, done)
+        val completion = TransferCompletion(done::onResult)
+        val job = DirectStreamDownload.create(bridgeScope, url, headers, ready, DownloadCallback(completion::report))
+        completion.observe(job)
         register(requestId, job)
         job.start()
     }
@@ -134,11 +136,20 @@ object StreamDownloadBridge {
     }
 
     private fun register(id: String, job: Job) {
-        jobsLock.lock(); downloadJobs[id] = job; jobsLock.unlock()
+        jobsLock.lock()
+        val previous = try { downloadJobs.put(id, job) } finally { jobsLock.unlock() }
+        previous?.cancel()
         job.invokeOnCompletion {
             jobsLock.lock()
             if (downloadJobs[id] === job) downloadJobs.remove(id)
             jobsLock.unlock()
+        }
+    }
+
+    @OptIn(ExperimentalForeignApi::class)
+    internal fun discardTransfer(path: String) {
+        listOf(path, "$path.len", "$path.grow", "$path.complete", "$path.failed").forEach {
+            NSFileManager.defaultManager.removeItemAtPath(it, null)
         }
     }
 
@@ -202,6 +213,7 @@ object StreamDownloadBridge {
                 fetch.await()
             } catch (e: CancellationException) {
                 currentCoroutineContext().ensureActive()
+                if (networkGeneration.value == startGeneration) throw Exception("Audio range interrupted", e)
                 null
             } finally {
                 watcher.cancel()
@@ -229,19 +241,21 @@ object StreamDownloadBridge {
         progress: ProgressCallback? = null,
         failure: StreamFailureCallback? = null,
     ) {
+        val completion = TransferCompletion(done::onResult)
         val job = bridgeScope.launch(start = CoroutineStart.LAZY) {
             var tmpPath: String? = null
             var file: CPointer<FILE>? = null
             var offset = 0L
             var responseStatus = 0
+            var readyFired = false
             try {
-                DebugLog.d("stream starting: ${url.take(120)}")
+                DebugLog.d("stream starting")
 
                 var currentUrl = url
                 var currentHeaders = headers
                 var chunkSize = minOf(PlayerClient.rangeBytesFor(url), 1024L * 1024)
                 var declaredLength = PlayerClient.lengthFromUrl(url)
-                check(declaredLength == null || declaredLength in 1..MAX_BYTES) { "Invalid audio download size" }
+                check(declaredLength == null || declaredLength in 1..MAX_RANGED_AUDIO_BYTES) { "Invalid audio download size" }
                 val tmpDir = NSTemporaryDirectory()
                 val ext = when {
                     url.contains("mime=video", ignoreCase = true) ||
@@ -269,11 +283,9 @@ object StreamDownloadBridge {
                         fclose(lenFile)
                     }
                 }
-                NSMutableData().writeToFile("$path.grow", atomically = true)
+                check(NSMutableData().writeToFile("$path.grow", atomically = true)) { "Cannot prepare audio cache" }
 
-                var consecutiveEmpty = 0
                 var truncatedRetries = 0
-                var readyFired = false
                 var failures = 0
                 var remints = 0
                 val audioPlayback = videoId != null && expectedMimeType?.startsWith("audio/", ignoreCase = true) == true
@@ -290,15 +302,12 @@ object StreamDownloadBridge {
                     val data = try {
                         val response = fetchRange(currentUrl, rangeHeaders, want.toInt() + 1) ?: throw NetworkChanged()
                         responseStatus = response.status
-                        if (offset == 0L) {
-                            if (response.status !in 200..299) throw HttpStatusException(response.status)
-                            validateFirstMediaRange(response, expectedMimeType)
-                        }
-                        declaredLength = validateAppendedRange(response, offset, want, declaredLength)
+                        declaredLength = validateStreamRange(response, offset, want, declaredLength, expectedMimeType)
                         response.body!!
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Throwable) {
+                        currentCoroutineContext().ensureActive()
                         val code = httpCodeOf(e)
                         if (offset == 0L && !readyFired && videoId != null &&
                             (e is InvalidFirstMediaRangeException || (code != null && code in REFUSAL_CODES))) {
@@ -327,8 +336,10 @@ object StreamDownloadBridge {
                             // the bridge asks for the same rendition and resumes.
                             val fresh = if (readyFired && videoId != null && remints < MAX_REMINTS) {
                                 remints++
-                                runCatching { StreamResolver.resolve(videoId, maxKbps) }.getOrNull()
-                                    ?.takeIf { sameRendition(currentUrl, it.url) }
+                                val resolved = runCatching { StreamResolver.resolve(videoId, maxKbps) }.getOrNull()
+                                // A cancellation during resolution supersedes the earlier refusal.
+                                currentCoroutineContext().ensureActive()
+                                resolved?.takeIf { sameRendition(currentUrl, it.url) }
                             } else null
                             if (fresh == null) throw e
                             DebugLog.d("stream re-minted at offset $offset; resuming on a fresh URL")
@@ -341,11 +352,11 @@ object StreamDownloadBridge {
                         // so ask again for the same bytes rather than ending here.
                         failures++
                         if (failures > MAX_TRANSPORT_RETRIES) {
-                            DebugLog.w("stream chunk failed at offset $offset after $failures tries: ${e.message}")
+                            DebugLog.w("stream chunk failed at offset $offset after $failures tries")
                             throw e
                         }
                         val wait = BACKOFF_MS[minOf(failures - 1, BACKOFF_MS.lastIndex)]
-                        DebugLog.d("stream chunk failed at offset $offset (${e.message}); retry $failures in ${wait}ms")
+                        DebugLog.d("stream chunk failed at offset $offset; retry $failures in ${wait}ms")
                         if (e !is NetworkChanged) backoff(wait)
                         continue
                     }
@@ -353,17 +364,9 @@ object StreamDownloadBridge {
                     failures = 0
                     truncatedRetries = 0
 
-                    if (data.isEmpty()) {
-                        consecutiveEmpty++
-                        DebugLog.d("stream returned an empty chunk ($consecutiveEmpty), stopping")
-                        if (consecutiveEmpty >= 2) error("Audio ended before its declared length")
-                        continue
-                    }
-                    consecutiveEmpty = 0
-
                     if (file == null) {
                         file = fopen(path, "wb")
-                            ?: throw IllegalStateException("open $path failed")
+                            ?: throw IllegalStateException("Cannot open audio cache")
                     }
                     data.usePinned { pinned ->
                         val written = fwrite(
@@ -376,58 +379,49 @@ object StreamDownloadBridge {
                             throw IllegalStateException("short write at offset $offset")
                         }
                     }
-                    fflush(file)
+                    check(fflush(file) == 0) { "Cannot flush audio cache" }
                     offset += data.size
-                    progress?.onProgress(offset, declaredLength ?: 0)
+                    progress?.onProgress(offset, declaredLength)
 
                     if (!readyFired) {
                         currentCoroutineContext().ensureActive()
                         readyFired = true
-                        DebugLog.d("first chunk ready: $path ($offset bytes)")
+                        DebugLog.d("first chunk ready ($offset bytes)")
                         ready.onResult(path, null)
                     }
 
                     // With a declared length that is the end; a short range before
                     // it is a connection that gave up early, not the end of the file.
-                    if (declaredLength != null) {
-                        if (offset >= declaredLength) break
-                    } else if (data.size < want) break
-                    check(offset <= MAX_BYTES) { "Audio exceeds the download size limit" }
+                    if (offset == declaredLength) break
                 }
 
-                file?.let { fflush(it); fclose(it) }
+                val writtenFile = file
                 file = null
-
-                if (!readyFired) {
-                    currentCoroutineContext().ensureActive()
-                    done.onResult(null, "Download returned no bytes")
-                    return@launch
-                }
+                check(fclose(writtenFile) == 0) { "Cannot close audio cache" }
 
                 currentCoroutineContext().ensureActive()
-                check(declaredLength == null || offset == declaredLength) { "Incomplete audio download" }
-                NSMutableData().writeToFile("$path.complete", atomically = true)
-                DebugLog.d("stream complete: $path ($offset bytes)")
+                check(NSMutableData().writeToFile("$path.complete", atomically = true)) { "Cannot finish audio cache" }
+                DebugLog.d("stream complete ($offset bytes)")
                 currentCoroutineContext().ensureActive()
-                done.onResult(path, null)
+                completion.report(path, null)
             } catch (e: CancellationException) {
                 // A cancelled row must not leave a partial file that could be
                 // mistaken for a completed download or resumed by the player.
-                tmpPath?.let { path ->
-                    listOf(path, "$path.len", "$path.grow", "$path.complete", "$path.failed").forEach {
-                        NSFileManager.defaultManager.removeItemAtPath(it, null)
-                    }
-                }
-                done.onResult(null, "Download cancelled")
+                tmpPath?.let(::discardTransfer)
+                completion.report(null, "Download cancelled")
             } catch (e: Throwable) {
-                currentCoroutineContext().ensureActive()
                 DebugLog.e("stream failed", e)
                 // `.failed` before `.complete`: the reader stops waiting either way,
                 // but a failed file ends in an error the player can recover from
                 // rather than a short track that looks like it finished.
                 tmpPath?.let {
-                    NSMutableData().writeToFile("$it.failed", atomically = true)
-                    NSMutableData().writeToFile("$it.complete", atomically = true)
+                    if (readyFired && videoId != null) {
+                        NSMutableData().writeToFile("$it.failed", atomically = true)
+                        NSMutableData().writeToFile("$it.complete", atomically = true)
+                    } else {
+                        // No consumer knows the path of an unpublished or full-file transfer.
+                        discardTransfer(it)
+                    }
                 }
                 // A refusal and a transport failure call for opposite responses
                 // at the call site: one means "this URL is dead, go and get another",
@@ -443,9 +437,10 @@ object StreamDownloadBridge {
                 })
                 val detail = when (e) {
                     is InvalidFirstMediaRangeException -> "$INVALID_FIRST_RANGE_PREFIX${e.message ?: "media rejected"}"
-                    else -> e.message ?: e.toString()
+                    is IncompleteMediaRangeException, is InvalidMediaRangeException, is HttpStatusException -> e.message
+                    else -> "Audio transfer failed"
                 }
-                done.onResult(
+                completion.report(
                     null,
                     if (code != null && code in REFUSAL_CODES) "$REFUSED_PREFIX$code $detail"
                     else detail,
@@ -454,16 +449,8 @@ object StreamDownloadBridge {
                 file?.let { fclose(it) }
             }
         }
-        if (downloadId != null) {
-            jobsLock.lock()
-            downloadJobs[downloadId] = job
-            jobsLock.unlock()
-            job.invokeOnCompletion {
-                jobsLock.lock()
-                if (downloadJobs[downloadId] === job) downloadJobs.remove(downloadId)
-                jobsLock.unlock()
-            }
-        }
+        completion.observe(job)
+        if (downloadId != null) register(downloadId, job)
         job.start()
     }
 
@@ -504,9 +491,6 @@ object StreamDownloadBridge {
     private const val INVALID_FIRST_RANGE_PREFIX = "invalid first range: "
     private val REFUSAL_CODES = setOf(403, 404, 410)
 
-
-    /** A ceiling so a URL that never stops returning data cannot fill the disk. */
-    private const val MAX_BYTES = 200L * 1024 * 1024
 
     /** Per range. A full range is a megabyte; one that takes this long is stuck. */
     private const val CHUNK_TIMEOUT_MS = 15_000L

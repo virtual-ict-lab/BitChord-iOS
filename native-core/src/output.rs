@@ -8,7 +8,7 @@ use crate::render::{
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::ErrorKind;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Output reconfiguration may overlap a user pause. Never restore a saved
@@ -26,15 +26,67 @@ impl Drop for OutputHold<'_> {
     }
 }
 
+/// A route change can arrive while the first stream opens, during a rebuild
+/// or as a worker exits. Publish pending work and worker ownership in a
+/// single operation so the last request can never fall between two flags.
+pub(super) struct RebuildRequests(AtomicU8);
+
+impl RebuildRequests {
+    const RUNNING: u8 = 1;
+    const PENDING: u8 = 2;
+    const FORCE: u8 = 4;
+
+    pub(super) fn starting() -> Self {
+        Self(AtomicU8::new(Self::RUNNING))
+    }
+
+    /// True if this caller owns the new worker.
+    fn request(&self, force: bool) -> bool {
+        let flags = Self::RUNNING | Self::PENDING | if force { Self::FORCE } else { 0 };
+        self.0.fetch_or(flags, Ordering::AcqRel) == 0
+    }
+
+    /// Consume requests received so far. Later requests require another pass.
+    fn take_force(&self) -> bool {
+        self.0.swap(Self::RUNNING, Ordering::AcqRel) & Self::FORCE != 0
+    }
+
+    /// Only release ownership if nobody requested another pass.
+    fn finish_pass(&self) -> bool {
+        self.0
+            .compare_exchange(Self::RUNNING, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod rebuild_tests {
+    use super::RebuildRequests;
+
+    #[test]
+    fn route_requests_survive_startup_and_worker_handoff() {
+        let queue = RebuildRequests::starting();
+        assert!(!queue.request(true), "the mixer is not installed yet");
+        assert!(!queue.finish_pass());
+        assert!(queue.take_force());
+        assert!(!queue.request(false));
+        assert!(!queue.request(true));
+        assert!(!queue.request(false));
+        assert!(!queue.finish_pass(), "a late route event must keep the worker alive");
+        assert!(queue.take_force(), "non-forced requests cannot clear a force");
+        assert!(queue.finish_pass());
+        assert!(queue.request(false), "a request after release starts a worker");
+        assert!(!queue.take_force());
+        assert!(queue.finish_pass());
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct OutputControl {
     pub(super) shutdown: Arc<AtomicBool>,
     pub(super) commands: crossbeam_channel::Sender<Command>,
     pub(super) stream: Arc<Mutex<Option<cpal::Stream>>>,
-    pub(super) rebuilding: Arc<AtomicBool>,
-    /// A forced rebuild arrived while one was already running. The worker
-    /// re-runs for it rather than dropping it — see `request_rebuild`.
-    pub(super) rebuild_forced: Arc<AtomicBool>,
+    pub(super) rebuild_requests: Arc<RebuildRequests>,
     pub(super) rebuild_lock: Arc<Mutex<()>>,
     pub(super) output_rate: Arc<AtomicU32>,
     pub(super) output_channels: Arc<AtomicU32>,
@@ -97,31 +149,28 @@ impl OutputControl {
     }
 
     pub(super) fn request_rebuild(&self, force: bool) {
-        if self.shutdown.load(Ordering::Acquire) {
-            return;
+        if !self.shutdown.load(Ordering::Acquire) && self.rebuild_requests.request(force) {
+            self.spawn_rebuild();
         }
-        if force {
-            self.rebuild_forced.store(true, Ordering::Release);
+    }
+
+    pub(super) fn finish_startup(&self) {
+        // A stream error during open/play must wait for a live mixer. Failed
+        // starts simply drop their private queue without spawning a worker.
+        if !self.rebuild_requests.finish_pass() {
+            self.spawn_rebuild();
         }
-        if self.rebuilding.swap(true, Ordering::AcqRel) {
-            // A rebuild is already in flight. A forced request must not simply
-            // be dropped: it is the app saying the session is active now, and
-            // the run already under way may well have built its unit before
-            // that was true. The worker below re-runs for it.
-            return;
-        }
-        // This worker owns the rebuild; the flag only had to survive the race
-        // above, and leaving it set would earn a needless second pass.
-        self.rebuild_forced.store(false, Ordering::Release);
+    }
+
+    fn spawn_rebuild(&self) {
         let ctrl = self.clone();
-        let _ = std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("native-core-output-rebuild".into())
             .spawn(move || {
-                let mut force = force;
                 loop {
+                    let force = ctrl.rebuild_requests.take_force();
                     for attempt in 0..20 {
                         if ctrl.shutdown.load(Ordering::Acquire) {
-                            ctrl.rebuilding.store(false, Ordering::Release);
                             return;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -144,18 +193,17 @@ impl OutputControl {
                             }
                         }
                     }
-                    // A forced request that arrived while this ran is the app
-                    // saying the session is up. Honour it before finishing, so
-                    // the unit is never left built against a session that was
-                    // down.
-                    if !ctrl.rebuild_forced.swap(false, Ordering::AcqRel) {
+                    if ctrl.rebuild_requests.finish_pass() {
                         break;
                     }
                     log::info!("re-running the output rebuild for a later route event");
-                    force = true;
                 }
-                ctrl.rebuilding.store(false, Ordering::Release);
             });
+        if let Err(error) = worker {
+            // Allow the next route notification to retry.
+            self.rebuild_requests.0.store(0, Ordering::Release);
+            log::warn!("unable to start output rebuild worker: {error}");
+        }
     }
 
     pub(super) fn rebuild(&self, force: bool) -> Result<(), EngineError> {
@@ -255,7 +303,7 @@ impl OutputControl {
                     choose_format(&device, requested_rate, requested_channels, prefer_pcm16)?;
                 rate = selected.sample_rate;
                 channels = selected.channels;
-                let (fallback_producer, consumer) = rtrb::RingBuffer::<f32>::new(cap);
+                let (fallback_producer, consumer) = rtrb::RingBuffer::<f32>::new(rate as usize * 2);
                 producer = fallback_producer;
                 // Keep the exact source-rate request even when integer packing
                 // fails; this still switches the DAC clock without claiming
@@ -286,7 +334,7 @@ impl OutputControl {
             selected = choose_format(&device, requested_rate, requested_channels, prefer_pcm16)?;
             rate = selected.sample_rate;
             channels = selected.channels;
-            let (fallback_producer, consumer) = rtrb::RingBuffer::<f32>::new(cap);
+            let (fallback_producer, consumer) = rtrb::RingBuffer::<f32>::new(rate as usize * 2);
             producer = fallback_producer;
             stream =
                 open_output_stream(&device, rate, channels, selected.pcm16, 0, consumer, self)?;
@@ -305,8 +353,10 @@ impl OutputControl {
         // the outgoing ring's backlog — seconds of it — cannot double the
         // incoming audio while it drains.
         let _hold = OutputHold::new(&self.output_holds);
-        self.flush_ring.store(true, Ordering::Release);
-        let (acknowledged, acknowledgment) = crossbeam_channel::bounded(1);
+        // A rendezvous commits the switch only while both sides still own
+        // their ring halves. A buffered acknowledgement could appear to
+        // succeed just after recv_timeout gave up on this replacement.
+        let (acknowledged, acknowledgment) = crossbeam_channel::bounded(0);
         let generation = self.output_rebuilds.load(Ordering::Relaxed) + 1;
         if self
             .commands
@@ -375,8 +425,8 @@ impl OutputControl {
         // is re-read here rather than left as the one the first start found.
         *self.device_name.lock().unwrap() = device.to_string();
         self.output_rebuilds.fetch_add(1, Ordering::Relaxed);
-        log::info!("output rebuilt: {device} — {rate} Hz, {channels} ch");
-        // The mixer has already switched rings. Keep its matching consumer
+        log::info!("output rebuilt: {rate} Hz, {channels} ch");
+        // The mixer has committed to this ring. Keep its matching consumer
         // installed even if the route rejects the final transport operation.
         #[cfg(target_os = "ios")]
         transport_result?;
@@ -412,7 +462,7 @@ pub(super) fn pick_output_device(host: &cpal::Host, prefer_usb: bool) -> Option<
         .and_then(|mut devices| devices.find(|d| d.to_string().to_lowercase().contains("usb")));
     match usb {
         Some(d) => {
-            log::info!("preferring USB output: {d}");
+            log::info!("preferring USB output");
             Some(d)
         }
         None => {

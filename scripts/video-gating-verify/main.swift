@@ -62,6 +62,14 @@ check("a static OMV qualifies for neither search nor counterpart",
       !staticOMV.qualifiesAsSearchVideo(isOfficialMusicVideo: true) && !staticOMV.qualifiesAsCounterpartVideo(),
       "\(Int(staticOMV.kbpsPerMegapixel ?? 0)) kbps/MP")
 
+func geometry(width: Int, height: Int) -> ResolvedVideoSide {
+    ResolvedVideoSide(url: nil, width: width, height: height, itag: nil, mimeType: nil,
+        codecs: nil, bitrate: 1024, headers: [:], availableVideoHeights: [], hasNParameter: false,
+        clientName: "fixture", profileId: "fixture", musicVideoType: nil)
+}
+check("invalid dimensions have no aspect ratio", geometry(width: -1, height: 2).aspectRatio == nil)
+check("large input dimensions cannot overflow Int", geometry(width: Int.max, height: Int.max).kbpsPerMegapixel?.isFinite == true)
+
 var gate = VideoSurfaceState()
 gate.setEnabled(true)
 
@@ -94,6 +102,15 @@ check("the switch on allows a request again", gate.canRequest)
 
 gate.setTrack("")
 check("an empty video id is not a request", !gate.canRequest)
+
+gate.setTrack("C")
+gate.setActive(false)
+gate.setPictureInPictureActive(true)
+gate.surfaceDisappeared()
+gate.surfaceDisappeared()
+check("PiP keeps the last hidden picture alive", gate.canRequest && gate.surfaces == 0)
+gate.setPictureInPictureActive(false)
+check("detaching PiP stops hidden video requests", !gate.canRequest)
 
 print(failures == 0 ? "\nall \(checks) checks passed" : "\n\(failures) of \(checks) checks FAILED")
 exit(failures == 0 ? 0 : 1)

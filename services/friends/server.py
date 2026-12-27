@@ -10,8 +10,9 @@ import threading
 import time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from ipaddress import IPv6Address
+from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
+from unicodedata import category
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
@@ -53,6 +54,10 @@ CREATE TABLE IF NOT EXISTS mix_requests (
  mix_id TEXT REFERENCES mixes(id) ON DELETE SET NULL, created_at INTEGER NOT NULL, PRIMARY KEY(sender,request_id)
 );
 CREATE INDEX IF NOT EXISTS mix_rate ON mix_requests(sender,created_at);
+CREATE INDEX IF NOT EXISTS mix_receipt ON mix_requests(mix_id);
+CREATE INDEX IF NOT EXISTS mix_requests_recipient ON mix_requests(recipient);
+-- Also scrub tombstones written by older versions before this cleanup existed.
+UPDATE mix_requests SET supplied_title=NULL WHERE mix_id IS NULL AND supplied_title IS NOT NULL;
 """
 
 
@@ -69,7 +74,10 @@ def require(condition, code="invalid_request", status=400):
 def text(value, limit, empty=False):
     require(isinstance(value, str) and len(value) <= limit)
     value = value.strip()
-    require((value or empty) and not any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in value))
+    require(not any(category(c) in ("Cc", "Cs") for c in value))
+    # FriendTrack removes control/format characters and trims whitespace. A
+    # title that then vanishes would prevent decoding the entire /me snapshot.
+    require(empty or any(not c.isspace() and category(c) != "Cf" for c in value))
     return value
 
 
@@ -85,6 +93,19 @@ def track(value):
     return result
 
 
+def stored_track(value):
+    # Older versions accepted some titles that the Apple client can't decode.
+    # Skip only that entry, without rewriting a user's stored mix or taste.
+    try:
+        return track(value)
+    except Problem:
+        return None
+
+
+def stored_tracks(raw):
+    return [song for value in json.loads(raw) if (song := stored_track(value)) is not None]
+
+
 def party_link(value):
     value = text(value, 2048)
     m = re.fullmatch(r"bitchord://party/[A-Za-z0-9]{6}(?:\?server=([^&#]+))?", value)
@@ -97,14 +118,18 @@ def party_link(value):
             return unquote(part, errors="strict")
         server = decode(m[1])
         address = urlsplit(server)
-        require(address.scheme in ("https", "http") and address.hostname
-                and address.username is None and address.password is None and address.port != 0
-                and not address.netloc.endswith(":") and "%" not in address.hostname
+        # urlsplit alone can discard trailing characters after an IPv6 literal.
+        require(address.scheme in ("https", "http") and address.hostname and address.port != 0
+                and re.fullmatch(r"(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(?::[0-9]+)?", address.netloc)
                 and "?" not in server and "#" not in server and "\\" not in server
-                and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in server), "invalid_invite")
+                and not any(c.isspace() or category(c) == "Cc" for c in server), "invalid_invite")
         host = address.hostname
         if ":" in host:
             IPv6Address(host)
+        elif re.fullmatch(r"[0-9.]+", host):
+            # Match ServerUrl on the receiving device. Short forms and octets
+            # with leading zeros are not unambiguous dotted-decimal addresses.
+            IPv4Address(host)
         elif host != "localhost":
             labels = host.split(".")
             require(len(host) <= 253 and len(labels) >= 2 and all(
@@ -112,7 +137,7 @@ def party_link(value):
             ), "invalid_invite")
         for part in address.path.split("/"):
             piece = decode(part)
-            require(piece not in (".", "..") and not any(c in "/\\" or ord(c) < 32 or ord(c) == 127 for c in piece), "invalid_invite")
+            require(piece not in (".", "..") and not any(c in "/\\" or category(c) == "Cc" for c in piece), "invalid_invite")
     except (ValueError, UnicodeError):
         raise Problem(400, "invalid_invite") from None
     return value
@@ -120,6 +145,17 @@ def party_link(value):
 
 def packed(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs))
+    return fields
+
+
+def invalid_constant(_):
+    # Python's decoder otherwise accepts NaN and Infinity outside JSON.
+    raise Problem(400, "invalid_request")
 
 
 def alternate(first, second):
@@ -138,7 +174,7 @@ def alternate(first, second):
 
 
 def mix_json(row):
-    return {"id": row["id"], "title": row["title"], "from_name": row["from_name"], "tracks": json.loads(row["tracks"])}
+    return {"id": row["id"], "title": row["title"], "from_name": row["from_name"], "tracks": stored_tracks(row["tracks"])}
 
 
 class Store:
@@ -219,6 +255,10 @@ class Store:
         elif method == "DELETE" and (m := re.fullmatch(rf"/v1/friends/({ID})", path)):
             peer = m[1]
             db.execute("DELETE FROM friends WHERE a=? AND b=?", sorted((uid, peer)))
+            # Retain only the receipt needed to block a stale retry and count
+            # daily usage. ON DELETE SET NULL below clears its mix reference.
+            db.execute("""UPDATE mix_requests SET supplied_title=NULL
+                          WHERE (sender=? AND recipient=?) OR (sender=? AND recipient=?)""", (uid, peer, peer, uid))
             for table in ("requests", "invites", "mixes"):
                 db.execute(f"DELETE FROM {table} WHERE (sender=? AND recipient=?) OR (sender=? AND recipient=?)", (uid, peer, peer, uid))
         elif method == "POST" and (m := re.fullmatch(rf"/v1/friends/({ID})/(party|mix)", path)):
@@ -249,12 +289,13 @@ class Store:
         title = None if body.get("title") is None else text(body["title"], 120)
         receipt = db.execute("SELECT * FROM mix_requests WHERE sender=? AND request_id=?", (uid, key)).fetchone()
         if receipt:
-            require(receipt["recipient"] == peer and receipt["supplied_title"] == title, "request_id_conflict", 409)
+            require(receipt["recipient"] == peer, "request_id_conflict", 409)
             require(receipt["mix_id"], "mix_removed", 410)
+            require(receipt["supplied_title"] == title, "request_id_conflict", 409)
             row = db.execute("SELECT m.*,? AS from_name FROM mixes m WHERE id=?", (user["nickname"], receipt["mix_id"])).fetchone()
             return mix_json(row)
         other = db.execute("SELECT nickname,taste FROM accounts WHERE id=?", (peer,)).fetchone()
-        first, second = json.loads(user["taste"]), json.loads(other["taste"])
+        first, second = stored_tracks(user["taste"]), stored_tracks(other["taste"])
         require(first and second, "taste_required", 409)
         count = db.execute("SELECT COUNT(*) FROM mix_requests WHERE sender=? AND created_at>?", (uid, now-86400)).fetchone()[0]
         require(count < 20, "mix_rate_limit", 429)
@@ -273,13 +314,19 @@ class Store:
         require(len(cursor) == 1 and re.fullmatch(r"[1-9][0-9]{0,18}", cursor[0]) and int(cursor[0]) <= 2**63 - 1)
         peers = db.execute("""SELECT id,nickname,presence,presence_until FROM accounts WHERE id IN
             (SELECT b FROM friends WHERE a=? UNION ALL SELECT a FROM friends WHERE b=?) ORDER BY nickname,id""", (uid, uid))
-        friends = [{"id": p["id"], "nickname": p["nickname"], "now_playing": json.loads(p["presence"])
-                    if p["presence"] and p["presence_until"] > now else None} for p in peers]
+        friends = []
+        for p in peers:
+            friend = {"id": p["id"], "nickname": p["nickname"], "now_playing": None}
+            if p["presence"] and p["presence_until"] and p["presence_until"] > now:
+                song = stored_track(json.loads(p["presence"]))
+                if song:
+                    friend.update(now_playing=song, presence_expires_in=p["presence_until"] - now)
+            friends.append(friend)
         requests = db.execute("""SELECT a.id,a.nickname FROM requests r JOIN accounts a ON r.sender=a.id
                                  WHERE recipient=? ORDER BY a.nickname,a.id""", (uid,))
-        invites = db.execute("""SELECT i.id,i.sender AS from_id,a.nickname AS from_name,i.link FROM invites i
+        invites = db.execute("""SELECT i.id,i.sender AS from_id,a.nickname AS from_name,i.link,i.expires-? AS expires_in FROM invites i
                               JOIN accounts a ON i.sender=a.id WHERE i.recipient=? AND i.dismissed=0
-                              AND i.expires>? ORDER BY i.expires DESC,i.id""", (uid, now))
+                              AND i.expires>? ORDER BY i.expires DESC,i.id""", (now, uid, now))
         mixes = db.execute("""SELECT m.*,a.nickname AS from_name FROM mixes m JOIN accounts a ON m.sender=a.id
                             WHERE (m.sender=? OR m.recipient=?) AND m.seq<? ORDER BY m.seq DESC LIMIT ?""",
                            (uid, uid, int(cursor[0]), MIX_PAGE + 1)).fetchall()
@@ -320,14 +367,19 @@ class Handler(BaseHTTPRequestHandler):
             create = path == "/v1/accounts" and self.command == "POST"
             self.server.check_rate(self.client_address[0], create)
             require(self.headers.get("Transfer-Encoding") is None)
+            # Multiple credentials are ambiguous, not proof of a revoked token.
+            require(len(self.headers.get_all("Authorization", [])) <= 1)
             lengths = self.headers.get_all("Content-Length", [])
             require(len(lengths) <= 1 and (not lengths or re.fullmatch(r"[0-9]{1,10}", lengths[0])))
             length = int(lengths[0]) if lengths else 0
             require(length <= MAX_BODY, "body_too_large", 413)
             body = {}
             if length:
-                require(self.command in ("POST", "PUT") and self.headers.get_content_type() == "application/json")
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                require(self.command in ("POST", "PUT") and len(self.headers.get_all("Content-Type", [])) == 1
+                        and self.headers.get_content_type() == "application/json")
+                raw = self.rfile.read(length)
+                require(len(raw) == length)
+                body = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields, parse_constant=invalid_constant)
                 require(isinstance(body, dict))
             require(not query or (self.command == "GET" and path == "/v1/me"))
             result = self.server.store.handle(self.command, path, params, self.headers.get("Authorization"), body)

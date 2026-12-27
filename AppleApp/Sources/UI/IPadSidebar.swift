@@ -130,9 +130,10 @@ enum SidebarArtwork {
     static func load(_ url: String) async -> UIImage? {
         let scale = await UIScreen.main.scale
         guard let sized = SharedArtwork.sized(url, Int(side * scale)),
-              let address = URL(string: sized),
-              let (data, _) = try? await URLSession.shared.data(from: address),
-              let image = UIImage(data: data) else { return nil }
+              let address = URL(string: sized), address.scheme?.lowercased() == "https",
+              address.host != nil, address.user == nil, address.password == nil,
+              let data = await ArtworkRequests.shared.data(url: sized, headers: [:], minimumPixels: Int(side * scale)),
+              !Task.isCancelled, let image = ArtworkCache.decode(data, url: sized) else { return nil }
         let format = UIGraphicsImageRendererFormat()
         format.scale = scale
         let rect = CGRect(x: 0, y: 0, width: side, height: side)

@@ -64,18 +64,30 @@ test('an absent server is omitted, an explicit IPv6 base is retained', () => {
     assert.equal(page.element('server').textContent, '');
 });
 
+test('the landing page keeps the exact IPv6 server key used by the app', () => {
+    for (const host of ['2001:0db8:0:0:0:0:0:1', '::ffff:192.0.2.1']) {
+        const server = 'https://[' + host + ']:8443/path';
+        const page = openPage('#code=ABC123&server=' + encodeURIComponent(server));
+        assert.equal(new URL(page.element('open-app').href).searchParams.get('server'), server);
+        assert.equal(page.element('server').textContent, server);
+    }
+});
+
 test('an invalid invitation clears a previous valid destination', () => {
     const page = openPage('#code=ABC123');
     const invalid = [
         '', '#code=ABCDE', '#code=A%2FB123', '#code=ＡＢＣ１２３', '#code=A%0ABCD1',
         '#code=ABC123&server=https://jam.example/%FF', '#code=ABC123&server=https://jam.example/%2',
         '#code=ABC123&code=DEF456', '#code=ABC123&server=a&server=b',
+        '#code=ABC123&C%6fde=DEF456', '#code=ABC123&server=https://jam.example&SERVER=https://other.example',
         ...['', 'https://', 'https:///evil.invalid', 'https://u:p@jam.example',
             'https://jam.example/a?b', 'https://jam.example/#fragment',
             'https://jam.example/%2e%2e/api', 'https://jam.example/%5cwalk', 'https://jam.example\\path',
             'https://jam.example/%FF', 'https://jam.example/%2',
             'wss://jam.example', 'javascript:alert(1)', 'http://[::1]:65536',
             'https://jam.example:0', 'https://not_a_host.example', 'https://unqualified',
+            'https://jam.example/%C2%85', 'https://jam.example/music\u0090',
+            'https://[::1]extra', 'https://127.1', 'http://192.168.001.1', 'https://0x7f.0.0.1', 'https://127.0X1',
         ].map(server => '#code=ABC123&server=' + encodeURIComponent(server)),
     ];
     for (const hash of invalid) {

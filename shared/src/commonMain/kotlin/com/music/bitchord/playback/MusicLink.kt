@@ -96,16 +96,13 @@ object MusicLink {
     fun parseUrlString(raw: String): LinkRequest? {
         val uri = raw.trim().substringBefore('#')
         if (uri.isEmpty()) return null
-        val hostPart = uri
-            .removePrefix("https://")
-            .removePrefix("http://")
+        val address = uri.replaceFirst(WEB_SCHEME, "")
+        val hostPart = address
             .substringBefore('/')
             .lowercase()
             .removePrefix("www.")
-        val path = uri
-            .removePrefix("https://")
-            .removePrefix("http://")
-            .substringAfter('/')
+        val path = address
+            .substringAfter('/', "")
             .substringBefore('?')
         val query = uri.substringAfter('?', "")
         val segments = path.split('/').filter { it.isNotEmpty() }
@@ -121,7 +118,7 @@ object MusicLink {
             "watch" -> queryParameter(query, "v")?.let(::track) ?: playlist(list)
             "playlist" -> playlist(list)
             "shorts", "embed", "v" -> segments.getOrNull(1)?.let(::track)
-            "channel", "browse" -> segments.getOrNull(1)?.takeIf { it.isNotBlank() }
+            "channel", "browse" -> segments.getOrNull(1)?.takeIf(CATALOG_ID::matches)
                 ?.let(LinkRequest::Page)
             "search" -> queryParameter(query, "q")?.trim()?.takeIf { it.isNotEmpty() }
                 ?.let { LinkRequest.Search(it, play = false) }
@@ -140,7 +137,7 @@ object MusicLink {
             ?.let { Percent.decode(it.replace('+', ' ')) }
 
     private fun track(videoId: String): LinkRequest.Track? =
-        videoId.trim().takeIf { it.isNotEmpty() }?.let(LinkRequest::Track)
+        videoId.trim().takeIf(VIDEO_ID::matches)?.let(LinkRequest::Track)
 
     /**
      * A playlist id as the browse id its page is fetched under — `VL` is the
@@ -148,7 +145,7 @@ object MusicLink {
      * included.
      */
     private fun playlist(listId: String): LinkRequest.Page? {
-        if (listId.isEmpty()) return null
+        if (!CATALOG_ID.matches(listId)) return null
         return LinkRequest.Page(if (listId.startsWith("VL")) listId else "VL$listId")
     }
 
@@ -156,5 +153,8 @@ object MusicLink {
     private fun firstUrl(text: String): String? =
         URL_IN_TEXT.find(text)?.value
 
-    private val URL_IN_TEXT = Regex("""https?://\S+""")
+    private val WEB_SCHEME = Regex("^https?://", RegexOption.IGNORE_CASE)
+    private val VIDEO_ID = Regex("[A-Za-z0-9_-]{1,128}")
+    private val CATALOG_ID = Regex("[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,511}")
+    private val URL_IN_TEXT = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
 }

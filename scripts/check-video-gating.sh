@@ -12,10 +12,14 @@ set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/.." && pwd)"
 
-bin="$(mktemp -d)/video-gating-verify"
-xcrun swiftc -O -module-cache-path /tmp/bitchord-swift-module-cache -o "$bin" \
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+bin="$scratch/video-gating-verify"
+compiler=(swiftc)
+if command -v xcrun >/dev/null 2>&1; then compiler=(xcrun swiftc); fi
+"${compiler[@]}" -O -o "$bin" \
   "$repo/AppleApp/Sources/App/ResolvedVideoSide.swift" \
   "$repo/AppleApp/Sources/UI/VideoSurfaceState.swift" \
   "$here/video-gating-verify/main.swift" || exit 2
 
-exec "$bin"
+"$bin"

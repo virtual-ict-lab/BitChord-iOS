@@ -51,7 +51,6 @@ kotlin {
             api("io.ktor:ktor-client-core:3.5.2")
             api("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
             api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
-            implementation("io.github.dokar3:quickjs-kt:1.0.14")
         }
         commonTest.dependencies {
             implementation(kotlin("test"))

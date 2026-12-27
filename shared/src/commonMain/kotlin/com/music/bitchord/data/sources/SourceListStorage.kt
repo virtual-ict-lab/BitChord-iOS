@@ -10,7 +10,7 @@ internal class SourceListStorage(
     private val writeBackup: (String?) -> Boolean,
     private val isValid: (String) -> Boolean,
 ) {
-    fun read(): String {
+    fun read(onBackup: () -> Unit = {}): String {
         val primary = readPrimary()
         // Blank means a new install; [] means an intentionally empty list.
         if (primary.isBlank()) return primary
@@ -23,7 +23,7 @@ internal class SourceListStorage(
             return primary
         }
         val backup = readBackup()
-        return backup.value?.takeIf { backup.available && isValid(it) }
+        return backup.value?.takeIf { backup.available && isValid(it) }?.also { onBackup() }
             ?: error("Sources could not be read. Unlock your device or Keychain and try again.")
     }
 

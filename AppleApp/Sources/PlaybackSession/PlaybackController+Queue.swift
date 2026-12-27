@@ -35,20 +35,20 @@ extension PlaybackController {
             liveSearchQueue = LiveSearchQueue(token: liveSearchToken, contextID: contextID, initial: entries)
         }
         let entry = entries[index]
-        if startAt == nil, boundedContext, current?.id == entry.id, current?.setVideoId == entry.setVideoId, playbackContextID == contextID,
+        if startAt == nil, boundedContext, matchesCurrentOccurrence(entry, order: index), playbackContextID == contextID,
            !shuffleStart, shuffleRequested == nil || shuffleRequested == shuffleEnabled,
            state == .buffering || state == .playing, playlistRow == playingFromPlaylistRow,
-           !playlistRow || (current?.contextOrder == index && playbackContextContinuation == continuationToken
-               && playbackContextEntries.count == entries.count
-               && zip(playbackContextEntries, entries).allSatisfy({ $0.id == $1.id && $0.setVideoId == $1.setVideoId })) {
+           !playlistRow || (playbackContextContinuation == continuationToken
+               && playbackContextEntries.elementsEqual(entries, by: Self.sameQueueRecording)) {
             return
         }
         // Same song already loading or playing: extra taps are from the
         // download delay, not a request to restart.
-        if startAt == nil, !boundedContext, current?.id == entry.id,
-           playbackContextID == contextID,
+        if startAt == nil, !boundedContext, matchesCurrentOccurrence(entry, order: index),
+           playbackContextID == contextID, playlistRow == playingFromPlaylistRow,
            !shuffleStart, shuffleRequested == nil || shuffleRequested == shuffleEnabled,
-           queue.filter({ $0.contextOrder != nil }).sorted(by: { ($0.contextOrder ?? 0) < ($1.contextOrder ?? 0) }).map(\.id) == entries.map(\.id),
+           queue.filter({ $0.contextOrder != nil }).sorted(by: { ($0.contextOrder ?? 0) < ($1.contextOrder ?? 0) })
+               .elementsEqual(entries, by: Self.sameQueueRecording),
            state == .buffering || state == .playing {
             return
         }
@@ -112,7 +112,7 @@ extension PlaybackController {
         contextWindowInstalling = false
         playbackContextRevision &+= 1
         startEngineIfNeeded()
-        if engineLoadedId == selected.id, current?.source == selected.source, state == .playing {
+        if engineLoadedId == selected.id, matchesCurrentOccurrence(selected, order: selected.contextOrder), state == .playing {
             current = queue[materializedIndex]
             if let startAt, abs(position - startAt) > 0.25 { seek(to: startAt) }
             persistSession()
@@ -135,6 +135,19 @@ extension PlaybackController {
         let token = UUID()
         play(entries, at: index, context: title, contextID: contextID, playlistRow: true, liveSearchToken: token)
         return liveSearchQueue?.token == token ? token : nil
+    }
+
+    /// A playlist can contain the same video more than once. A different row
+    /// or one requiring its original performance must take the new load path.
+    func matchesCurrentOccurrence(_ entry: QueueEntry, order: Int?) -> Bool {
+        guard let current else { return false }
+        return current.contextOrder == order && Self.sameQueueRecording(current, entry)
+    }
+
+    private static func sameQueueRecording(_ a: QueueEntry, _ b: QueueEntry) -> Bool {
+        a.id == b.id && a.source == b.source && a.setVideoId == b.setVideoId
+            && a.isLocal == b.isLocal && a.isVideo == b.isVideo
+            && (a.requiresOriginalRecording == true) == (b.requiresOriginalRecording == true)
     }
 
     func appendLiveSearch(_ entries: [QueueEntry], token: UUID) {
@@ -415,7 +428,7 @@ extension PlaybackController {
         songVersions[videoId] = entry
         OriginalVersion.shared.pin(videoId: videoId)
         queue[playingIndex] = version
-        debugLog.record("video toggle: the music video \(videoId) plays in place of the song", about: entry.id)
+        debugLog.record("video toggle: switched to the music video", about: entry.id)
         restartCurrent(keepingPosition: smartVersionAlignment)
     }
 
@@ -426,7 +439,7 @@ extension PlaybackController {
               queue.indices.contains(playingIndex) else { return }
         OriginalVersion.shared.unpin(videoId: entry.id)
         queue[playingIndex] = song
-        debugLog.record("video toggle: the song plays again in place of \(entry.id)", about: song.id)
+        debugLog.record("video toggle: switched back to the song", about: song.id)
         restartCurrent(keepingPosition: smartVersionAlignment)
     }
 
@@ -526,14 +539,14 @@ extension PlaybackController {
         playingIndex = snap.index
         contextWindowInstalling = false
         current = queue[snap.index]
-        position = snap.position
+        position = QueueEntry.playbackSeconds(snap.position)
         duration = current?.durationSeconds ?? 0
         repeatMode = snap.repeatMode
         shuffleEnabled = snap.shuffleEnabled
         volume = snap.volume
         repeatAllStash = []
         repeatAllStashSeed = nil
-        rememberRestoredStart(snap.position, of: current?.id)
+        rememberRestoredStart(position, of: current?.id)
         maintainContextWindow()
         dolbyRenderer?.stop()
         dolbyRenderer = nil

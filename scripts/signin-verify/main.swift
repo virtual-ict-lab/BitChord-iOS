@@ -47,9 +47,9 @@ print("sign-in: what the web view will navigate to")
 
 // ---- the sign-in has no exits ----------------------------------------------
 
-// A sign-in is a chain of http(s) hops we do not own, and nothing in a navigation
+// A sign-in is a chain of HTTPS hops we do not own, and nothing in a navigation
 // action says which one is the next step of the transaction and which is a footer
-// link. So every web page loads, in place. This is upstream's shape too: its
+// link. So secure web pages load in place. This is upstream's shape too: its
 // WebViewClient overrides onPageFinished and nothing else, because Android's WebView
 // has no "open this elsewhere" affordance to intercept in the first place.
 expect("the login page", "https://accounts.google.com/ServiceLogin?service=youtube", .load)
@@ -60,7 +60,8 @@ expect("the consent screen", "https://accounts.google.com/o/oauth2/auth", .load)
 expect("the Music origin", "https://music.youtube.com/", .load)
 expect("a static asset host", "https://ssl.gstatic.com/accounts/x", .load)
 expect("a YouTube asset host", "https://s.ytimg.com/vi/abc/x.jpg", .load)
-expect("plain http", "http://accounts.google.com/ServiceLogin", .load)
+expect("plain http", "http://accounts.google.com/ServiceLogin", .refuse(.unusable))
+expect("embedded credentials", "https://user:pass@accounts.google.com/", .refuse(.unusable))
 
 // ---- everything that used to be handed to another app ----------------------
 
@@ -140,6 +141,11 @@ check("google in the path is not", !SignInNavigation.isSignInHost(URL(string: "h
 check("a host merely ending in the letters is not", !SignInNavigation.isSignInHost(URL(string: "https://notgoogle.com/")))
 check("a subdomain of a lookalike is not", !SignInNavigation.isSignInHost(URL(string: "https://x.notgoogle.com/")))
 check("a non-web scheme is not a sign-in host", !SignInNavigation.isSignInHost(URL(string: "youtube://music.youtube.com")))
+check("plaintext pages cannot receive a trusted sign-in label", !SignInNavigation.isSignInHost(URL(string: "http://accounts.google.com/")))
+check("only the exact Discord origin is trusted", SignInNavigation.isDiscordOrigin(URL(string: "https://discord.com/app")))
+for url in ["https://discord.com.example.invalid/", "http://discord.com/", "https://discord.com:444/", "https://user@discord.com/"] {
+    check("untrusted Discord origin is refused", !SignInNavigation.isDiscordOrigin(URL(string: url)))
+}
 
 // Every entry is a suffix of its own registrable domain and nothing else. A
 // domain that would let a lookalike through does not belong in here.
@@ -334,6 +340,11 @@ if let fields = SignInCapture.parse(jsResult: nulls) {
     check("nulls are absent, not identities", false)
 }
 check("a number is not a session", SignInCapture.parse(jsResult: 42) == nil)
+for field in ["pageId", "dataSyncId", "authUser", "visitorData", "clientVersion"] {
+    var invalid = liveDict
+    invalid[field] = "invalid\r\nvalue"
+    check("control characters invalidate the whole profile (\(field))", SignInCapture.parse(jsResult: invalid) == nil)
+}
 
 // ---- normalizeDataSyncId ----------------------------------------------------
 

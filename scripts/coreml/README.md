@@ -14,11 +14,26 @@ shipping variant. Only this directory is touched by the conversion.
 | Output | int8 linear per-channel weight PTQ, 20,701,605 B |
 
 The model source is fetched into a cache at the pinned commit and patched by
-`convert_beat_this.py`; it is not vendored. `git` and Apple's `aa` must be on
-`PATH`. The run is byte-reproducible from a fresh Python 3.11 venv as well as
-the Python 3.9 environment used here. On Python 3.9 the script adds
-`from __future__ import annotations` to the fetched package (upstream uses PEP
-604 annotations). Two additional in-process patches:
+`convert_beat_this.py`. `git` and Apple's `aa` must be on `PATH`. The table records
+the previous export. Both scripts call `predict()` on an
+[iOS 18 / macOS 15 model](https://github.com/apple/coremltools/blob/9.0/coremltools/converters/mil/_deployment_compatibility.py#L23-L32).
+Use **macOS 15+ arm64** and Python 3.11–3.12 for conversion and parity.
+The pinned [filelock 4.7.0](https://pypi.org/project/filelock/4.7.0/) requires
+Python 3.11 or later. On Python 3.10, PyTorch's dependency resolution selected
+4.1.0, a version affected by [upstream security advisories](https://github.com/tox-dev/filelock/security/advisories/GHSA-wfhq-q4j2-c37m).
+The
+[PyTorch 2.13.0 wheels](https://pypi.org/project/torch/2.13.0/) also install on
+macOS 14, where [Core ML cannot run this model specification](https://github.com/apple/coremltools/blob/9.0/coremltools/models/model.py#L783-L794).
+[TorchAudio 2.11.1](https://pypi.org/project/torchaudio/2.11.1/) supports PyTorch 2.11 and later.
+[Core ML Tools 9.0 checks against PyTorch 2.7.0](https://github.com/apple/coremltools/blob/9.0/coremltools/_deps/__init__.py#L144-L151),
+so a newer-version warning is expected. Verify conversion, parity and the
+package digest on a Mac before replacing the shipped model.
+
+The converter refuses modified, mismatched or unrecognized source checkouts and
+leaves them untouched. Use `--cache-dir` with a fresh folder in that case.
+The converter verifies the checkpoint bytes again before passing an in-memory
+snapshot to the [pinned model loader](https://github.com/CPJKU/beat_this/blob/ad7974846029835307ba19a3d5cefbf40b243041/beat_this/inference.py#L24-L45).
+The converter applies two patches in memory.
 
 1. **Rotary einsum** — `einsum("..., f -> ... f")` cannot lower to MIL;
    `rotate_queries_or_keys` is rewritten as position × frequency broadcast +
@@ -36,8 +51,8 @@ pip install -r scripts/coreml/requirements.txt          # exact pins
 python scripts/coreml/convert_beat_this.py --out /tmp/bitchord-coreml/release
 ```
 
-`--out` also accepts already-downloaded `--checkpoint PATH` (still SHA-checked)
-and `--ship fp16|int8` (default `int8`). Outputs:
+The converter also accepts an already-downloaded `--checkpoint PATH` (still
+SHA-checked) and `--ship fp16|int8` (default `int8`). The output directory contains
 
 - `BeatThisFinal0.fp16.mlpackage` (40.9 MB)
 - `BeatThisFinal0.int8.mlpackage` (20.7 MB)
@@ -47,16 +62,23 @@ and `--ship fp16|int8` (default `int8`). Outputs:
 
 The converter verifies the RMSNorm rewrite in fp32 (≥120 dB), traces, converts,
 quantizes, checks the float32 I/O contract, re-loads the package, builds the
-archive with `aa archive`, extracts it with `aa extract`, and runs the extracted
-model before returning. Two independent runs produce byte-identical `.mlpackage`
-and `.aar` files; `Manifest.json` UUIDs, mtimes and protobuf map ordering are
-canonicalised for that (verified across a fresh Python 3.11 venv, a fresh source
-clone and two runs on the same machine: same `.aar` SHA-256). Pin the `.aar` bytes.
+archive with `aa archive`, extracts it with `aa extract`, and verifies the extracted
+model's predictions before replacing an existing archive. The previous export
+produced byte-identical `.mlpackage` and `.aar` files across two runs on the same
+machine with Python 3.11. `Manifest.json` UUIDs, mtimes and protobuf map ordering
+are canonicalised. Pin the verified `.aar` bytes.
 
 **Contract (fixed):** input `spectrogram` Float32 `[1,1500,128]`; outputs
 `beat`, `downbeat` Float32 `[1,1500]` logits, same meaning as the ONNX heads.
 Metadata: author `BitChord`, license `MIT`, short description, and
 `source_commit` / `checkpoint_sha256` / `provenance` user keys.
+
+## Offline checks
+
+Run `python -B -m unittest discover -s scripts/coreml -p 'test_*.py'` with Git,
+Python 3.10–3.12 and NumPy. The tests use temporary files, synthetic tensors and
+stand-ins for Torch, Core ML and Apple Archive. They need no model downloads,
+audio or network. A real Mac is still needed to test conversion and inference.
 
 ## Parity
 
@@ -79,7 +101,9 @@ python scripts/coreml/parity_beat_this.py \
 Picking, tempo and ±1 matching are 1:1 ports of `native-core/src/analyzer/beat.rs`.
 Each track runs with `app` chunking (short last chunk) and `right` chunking
 (full 1500-frame final window ending at the track end; only uncovered frames are
-copied). Core ML is only run right-aligned.
+copied). Core ML is only run right-aligned. The command fails if no input has
+at least 1500 frames. In JSON reports, finite SNR values are numbers and
+unbounded values use the strings `"Infinity"` and `"-Infinity"`.
 
 Results on the two cached tracks and the 30 s/120 BPM click track; SNR is
 Core ML vs PyTorch float, counts are peaks/±1 mismatches:

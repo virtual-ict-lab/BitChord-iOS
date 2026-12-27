@@ -171,7 +171,7 @@ extension SettingsView {
         // "Unlimited" is the sentinel the shared setting stores; the slider it
         // disables remembers an ordinary size for when it is turned back off.
         guard bytes < Int64.max else { return 1024 }
-        return max(512, Int(bytes / (1024 * 1024)))
+        return min(10240, max(512, Int(bytes / (1024 * 1024))))
     }
 
     static func cacheIsUnlimited() -> Bool {

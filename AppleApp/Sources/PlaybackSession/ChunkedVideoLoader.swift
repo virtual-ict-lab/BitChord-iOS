@@ -22,9 +22,11 @@ final class ChunkedVideoLoader: NSObject, AVAssetResourceLoaderDelegate, @unchec
     private let source: URL
     private let headers: [String: String]
     private let lock = NSLock()
+    private let entityTag = VideoRangeDelivery.EntityTag()
     private var totalLength: Int64?
     /// Touched only on `queue`, where AVFoundation calls the delegate.
     private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var invalidated = false
 
     init(source: URL, headers: [String: String]) {
         self.source = source
@@ -33,6 +35,16 @@ final class ChunkedVideoLoader: NSObject, AVAssetResourceLoaderDelegate, @unchec
 
     deinit {
         tasks.values.forEach { $0.cancel() }
+    }
+
+    /// An active serve() retains this loader. Do not wait for deinit to
+    /// interrupt it when a surface closes or the next item takes over.
+    func cancelAll() {
+        queue.async { [self] in
+            invalidated = true
+            tasks.values.forEach { $0.cancel() }
+            tasks.removeAll()
+        }
     }
 
     /// The source's URL under the private scheme, for `AVURLAsset`.
@@ -46,11 +58,12 @@ final class ChunkedVideoLoader: NSObject, AVAssetResourceLoaderDelegate, @unchec
         _ resourceLoader: AVAssetResourceLoader,
         shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
     ) -> Bool {
+        guard !invalidated else { return false }
         let id = ObjectIdentifier(loadingRequest)
         let request = UncheckedRequest(value: loadingRequest)
         tasks[id] = Task { [weak self] in
             await self?.serve(request.value)
-            self?.queue.async { self?.tasks[id] = nil }
+            self?.queue.async { [weak self] in self?.tasks[id] = nil }
         }
         return true
     }
@@ -66,6 +79,7 @@ final class ChunkedVideoLoader: NSObject, AVAssetResourceLoaderDelegate, @unchec
         }
         do {
             let total = try await length()
+            try Task.checkCancellation()
             if let info = request.contentInformationRequest {
                 info.contentType = UTType.mpeg4Movie.identifier
                 info.contentLength = total
@@ -98,7 +112,7 @@ final class ChunkedVideoLoader: NSObject, AVAssetResourceLoaderDelegate, @unchec
                 // at a time leaves most of the line idle between round trips.
                 try await VideoRangeDelivery.stream(from: offset, to: end,
                     chunkBytes: Self.chunkBytes, parallel: Int(Self.parallel),
-                    fetch: { try await self.fetch(from: $0, through: $1) },
+                    fetch: { try await self.get(from: $0, through: $1, expectedTotal: total).bytes },
                     receive: { bytes in
                         data.respond(with: bytes)
                         offset += Int64(bytes.count)
@@ -120,20 +134,31 @@ final class ChunkedVideoLoader: NSObject, AVAssetResourceLoaderDelegate, @unchec
         do {
             let index = try await VideoIndexCache.shared.index(source: source, headers: headers)
             try Task.checkCancellation()
+            // Each segment repeats the signed URL, which can be much larger
+            // than its twelve-byte sidx entry. Fall back to MP4 on excess.
+            guard source.absoluteString.utf8.count + 128 <= (16 << 20) / (index.segments.count + 1)
+            else { throw URLError(.dataLengthExceedsMaximum) }
             let playlist = Data(index.playlist(url: source.absoluteString).utf8)
             if let info = request.contentInformationRequest {
                 info.contentType = "public.m3u-playlist"
                 info.contentLength = Int64(playlist.count)
-                info.isByteRangeAccessSupported = false
+                info.isByteRangeAccessSupported = true
             }
-            request.dataRequest?.respond(with: playlist)
+            if let data = request.dataRequest {
+                let end = data.requestsAllDataToEndOfResource ? Int64(playlist.count)
+                    : VideoSegmentIndex.rangeEnd(start: data.requestedOffset, count: Int64(data.requestedLength))
+                guard let end, data.currentOffset >= 0, data.currentOffset <= min(end, Int64(playlist.count))
+                else { throw URLError(.badServerResponse) }
+                let range = Int(data.currentOffset)..<min(Int(end), playlist.count)
+                if !range.isEmpty { data.respond(with: playlist.subdata(in: range)) }
+            }
             request.finishLoading()
             PlaybackDebugLog.shared.record(String(
                 format: "video load: playlist of %d segments (init %d KB) in %.1fs",
                 index.segments.count, Int(index.initEnd / 1024), Date().timeIntervalSince(started)
             ))
         } catch {
-            PlaybackDebugLog.shared.record("video load: no playlist: \(error)")
+            PlaybackDebugLog.shared.record("video load: no playlist, code=\((error as NSError).code)")
             if !Task.isCancelled { request.finishLoading(with: error) }
         }
     }
@@ -141,28 +166,28 @@ final class ChunkedVideoLoader: NSObject, AVAssetResourceLoaderDelegate, @unchec
     /// The rendition's size, from the first range's `Content-Range` total.
     private func length() async throws -> Int64 {
         if let known = lock.withLock({ totalLength }) { return known }
-        let (_, response) = try await get(range: "bytes=0-0")
-        guard let range = response.value(forHTTPHeaderField: "Content-Range"),
-              let total = range.split(separator: "/").last.flatMap({ Int64($0) }) else {
-            throw URLError(.badServerResponse)
+        let total = try await get(from: 0, through: 0, expectedTotal: nil).total
+        return try lock.withLock {
+            if let known = totalLength, known != total { throw URLError(.badServerResponse) }
+            totalLength = total
+            return total
         }
-        lock.withLock { totalLength = total }
-        return total
     }
 
-    private func fetch(from start: Int64, through end: Int64) async throws -> Data {
-        try await get(range: "bytes=\(start)-\(end)").0
-    }
-
-    private func get(range: String) async throws -> (Data, HTTPURLResponse) {
-        var request = URLRequest(url: source)
+    private func get(from start: Int64, through end: Int64, expectedTotal: Int64?) async throws -> (bytes: Data, total: Int64) {
+        var request = URLRequest(url: source, timeoutInterval: 20)
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-        request.setValue(range, forHTTPHeaderField: "Range")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 206 || http.statusCode == 200 else {
+        request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+        let count = Int(end - start + 1)
+        let (data, response) = try await VideoRangeDelivery.fetch(request, limit: count)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 206, data.count == count,
+              let range = VideoRangeDelivery.contentRange(http.value(forHTTPHeaderField: "Content-Range")),
+              range.start == start, range.end == end, let total = range.total,
+              expectedTotal == nil || expectedTotal == total else {
             throw URLError(.badServerResponse)
         }
-        return (data, http)
+        try entityTag.check(http)
+        return (data, total)
     }
 }
 

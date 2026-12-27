@@ -145,8 +145,9 @@ final class NowPlayingLifecycle {
                 }
             }
             if let error = publicationError {
-                record("publication failed: \(error)", reason: reason)
-                switch driver.classify(error) {
+                let failure = driver.classify(error)
+                record("publication failed: \(failure)", reason: reason)
+                switch failure {
                 case .invalidated:
                     guard recreate(driver, reason: reason) else { return }
                     continue
@@ -173,8 +174,9 @@ final class NowPlayingLifecycle {
                 record(driver.isSystemPrimary ? "prominence granted" : "prominence not granted", reason: reason)
             } catch {
                 guard current(intent, driver), foreground() else { return }
-                record("prominence failed: \(error)", reason: reason)
-                if driver.classify(error) == .invalidated, recreate(driver, reason: reason) {
+                let failure = driver.classify(error)
+                record("prominence failed: \(failure)", reason: reason)
+                if failure == .invalidated, recreate(driver, reason: reason) {
                     continue
                 }
             }
@@ -217,7 +219,7 @@ final class NowPlayingLifecycle {
     }
 
     private func record(_ event: String, reason: String) {
-        log("Now Playing \(event) reason=\(reason) content=\(contentID ?? "none") "
+        log("Now Playing \(event) reason=\(reason) hasContent=\(contentID != nil) "
             + "audioReady=\(audioReady()) foreground=\(foreground()) "
             + "eligible=\(session?.canBecomeApplicationPrimary.description ?? "none") "
             + "applicationPrimary=\(session?.isApplicationPrimary.description ?? "none") "

@@ -11,7 +11,12 @@ enum Keychain {
     static func put(_ key: String, _ value: String?) -> Bool { true }
 }
 @MainActor final class NetworkQuality { static let shared = NetworkQuality(); var connected = true }
-final class PlaybackController { var isPlaying = false; var current: QueueEntry? }
+final class PlaybackController {
+    var isPlaying = false
+    var current: QueueEntry?
+    var playGeneration: UInt64 = 1
+    var pendingStartGeneration: UInt64?
+}
 @MainActor final class DownloadStore {
     struct Asset { var managed: Bool; var entry: QueueEntry }
     static let shared = DownloadStore()
@@ -102,6 +107,13 @@ final class FixtureProtocol: URLProtocol {
         FixtureProtocol.port = Int(CommandLine.arguments[1])!
         func check(_ condition: Bool, _ label: String) { precondition(condition, label); print("PASS", label) }
         let base = "https://friends.fixture"
+        let combined = "e\u{301}"
+        check(FriendsAPI.validLabel(String(repeating: combined, count: 24), limit: 48) &&
+              !FriendsAPI.validLabel(String(repeating: combined, count: 25), limit: 48),
+              "profile limits count Unicode scalars like the server")
+        check(!FriendsAPI.validLabel("\u{200D}", limit: 48) &&
+              !FriendsAPI.validLabel("a\nb", limit: 48) &&
+              FriendsAPI.validLabel("家族 👨‍👧", limit: 48), "profile controls and visible labels agree with the server")
         for bad in ["http://friends.fixture", "https://bob:pw@friends.fixture", "https://friends.fixture/a/../x",
                     "https://friends.fixture/a%2fb", "https://friends.fixture/?token=x", "https://friends.fixture/#x",
                     "https://friends.fixture:", "https://friends.fixture:9999999999999999999999", "https://friends.fixture:0"] {
@@ -133,7 +145,6 @@ final class FixtureProtocol: URLProtocol {
         let a = FriendsStore(defaults: prefs, session: client, readSecret: { (keyA[$0], true) }, writeSecret: { keyA[$0] = $1; return true },
                              online: { online }, rankedTaste: { tasteA })
         let b = FriendsStore(defaults: prefs2, session: client, readSecret: { (keyB[$0], true) }, writeSecret: { keyB[$0] = $1; return true },
-                             rosterFreshness: .milliseconds(400),
                              online: { online }, rankedTaste: { [y, x] })
         check(a.configuredEndpoint.isEmpty && b.configuredEndpoint.isEmpty, "fresh installs have no Friends server")
         let player = PlaybackController()
@@ -141,21 +152,39 @@ final class FixtureProtocol: URLProtocol {
         let savedRow = QueueEntry(id: filePath, title: "private filename", artist: "", source: filePath, isLocal: true)
         DownloadStore.shared.byPath[savedRow.source] = .init(managed: true, entry: x.queueEntry())
         player.current = savedRow; player.isPlaying = true
+        player.pendingStartGeneration = player.playGeneration
         a.start(controller: player, foreground: true); a.playbackChanged()
         b.start(controller: PlaybackController(), foreground: true)
         check(FixtureProtocol.count("/v1/presence") == 0 && FixtureProtocol.count("/v1/accounts") == 0, "opening the app never opts into a service")
+        do {
+            try await a.connect(endpoint: base, nickname: String(repeating: combined, count: 25))
+            fatalError("overlong nickname accepted")
+        } catch FriendsError.input {
+            check(FixtureProtocol.count("/v1/accounts") == 0, "invalid nickname rejected before account creation")
+        }
         try await a.connect(endpoint: base, nickname: "A"); try await b.connect(endpoint: base, nickname: "B")
         check(a.sharingPresence && a.sharingTaste && b.sharingPresence && b.sharingTaste, "both listening settings default to on")
         let aID = a.account!.id, bID = b.account!.id
         try await a.request(code: b.account!.code); try await b.refresh()
         check(b.requests.map(\.id) == [aID], "code request is visible to its recipient")
-        try await b.accept(requesterID: aID); try await a.refresh()
+        FixtureProtocol.lock.withLock { FixtureProtocol.meRefusal = (503, "database_unavailable") }
+        try await b.accept(requesterID: aID)
+        check(b.requests.isEmpty && b.errorMessage != nil, "confirmed acceptance clears the request even when the next read fails")
+        try await b.refresh(); try await a.refresh()
         check(a.friends.map(\.id) == [bID] && b.friends.map(\.id) == [aID], "accept produces mutual friendship")
+        try await a.setSharingPresence(true)
+        check(FixtureProtocol.count("/v1/presence") == 0, "a pending start cannot publish a track")
+        player.isPlaying = false
+        a.playbackChanged()
+        check(FixtureProtocol.count("/v1/presence") == 0, "an unsuccessful start leaves presence empty")
+        player.isPlaying = true
+        player.pendingStartGeneration = nil
+        a.playbackChanged()
         try await a.setSharingPresence(true); try await b.refresh()
         check(b.friends.first?.nowPlaying == x, "managed downloaded audio publishes only the matching original catalogue metadata")
         let reads = FixtureProtocol.count("/v1/me")
         online = false; b.networkChanged()
-        try await Task.sleep(for: .milliseconds(500))
+        try await Task.sleep(for: .milliseconds(1_200))
         check(b.friends.first?.id == aID && b.friends.first?.nowPlaying == nil,
               "unconfirmed listening expires offline without removing the friend")
         check(FixtureProtocol.count("/v1/me") == reads, "presence expiry does not issue an HTTP request")
@@ -184,6 +213,12 @@ final class FixtureProtocol: URLProtocol {
         check(b.mixes.count == 1 && b.mixes.first?.id == retried.id && retried.tracks.count == 2, "ambiguous mix creation retries without duplicates")
         try await a.invite(friendID: bID, link: "bitchord://party/ABC123"); try await b.refresh()
         check(b.invites.first?.fromID == aID, "a private invitation reaches its recipient")
+        let beforeExpiry = FixtureProtocol.count("/v1/me")
+        online = false; b.networkChanged()
+        try await Task.sleep(for: .milliseconds(1_200))
+        check(b.invites.isEmpty && FixtureProtocol.count("/v1/me") == beforeExpiry,
+              "an offline invitation expires at the server's remaining lifetime without a read")
+        online = true; try await b.refresh()
         try await b.dismiss(inviteID: b.invites.first!.id)
         check(b.invites.isEmpty, "dismissal clears the invitation")
         online = false
@@ -220,7 +255,18 @@ final class FixtureProtocol: URLProtocol {
         check(a.mixes.count == 8 && a.hasMoreMixes, "inbox offers the next page of shared mixes")
         try await a.loadMoreMixes(); try await a.refresh()
         check(a.mixes.count == 10 && Set(a.mixes.map(\.id)).count == 10 && !a.hasMoreMixes, "older mix page remains readable after a refresh")
-        try await a.remove(friendID: bID); try await b.refresh()
+        FixtureProtocol.lock.withLock { FixtureProtocol.failMixOnce = true }
+        do { _ = try await a.makeMix(friendID: bID, title: "Pending"); fatalError("lost response should fail") } catch {}
+        let retry = "friends.\(aID).\(base).mix.\(bID).Pending"
+        let separateRetry = "friends.\(aID).https://other.fixture.mix.\(bID).Pending"
+        prefs.set("other", forKey: separateRetry)
+        check(prefs.string(forKey: retry) != nil, "an unconfirmed named mix remains retryable")
+        a.disconnect(); try await a.connect(endpoint: base, nickname: "Ignored")
+        check(a.hasMoreMixes, "reconnect starts at the first shared page")
+        try await b.remove(friendID: aID)
+        try await a.loadMoreMixes()
+        check(a.friends.isEmpty && a.mixes.isEmpty && !a.hasMoreMixes,
+              "a page fetched after peer removal cannot keep showing previously shared mixes")
         check(a.friends.isEmpty && b.friends.isEmpty && b.mixes.isEmpty, "unfriending removes the relationship and shared mixes")
         for (status, code) in [(403, "unauthorized"), (401, "gateway_denied")] {
             FixtureProtocol.lock.withLock { FixtureProtocol.deleteRefusal = (status, code) }
@@ -228,11 +274,19 @@ final class FixtureProtocol: URLProtocol {
             catch FriendsError.server(let actual, let reason) { check(actual == status && reason == code, "unconfirmed deletion refusal propagates") }
             check(a.account?.id == aID && !keyA.isEmpty, "a different refusal preserves the device credential")
         }
+        FixtureProtocol.lock.withLock { FixtureProtocol.deleteRefusal = (200, "gateway_placeholder") }
+        var invalidConfirmation = false
+        do { try await a.deleteAccount() } catch FriendsError.invalidResponse { invalidConfirmation = true }
+        check(invalidConfirmation && a.account?.id == aID && !keyA.isEmpty,
+              "a 200 response without the deletion acknowledgement retains the device credential")
         FixtureProtocol.lock.withLock { FixtureProtocol.loseDeleteResponseOnce = true }
         do { try await a.deleteAccount(); fatalError("deletion response should be lost") } catch {}
         check(a.account?.id == aID && !keyA.isEmpty, "interrupted deletion leaves the device identity available to retry")
+        check(prefs.string(forKey: retry) != nil, "interrupted deletion retains the retry record")
         try await a.deleteAccount()
         check(a.account == nil && keyA.isEmpty, "explicit retry after a committed deletion clears the invalid credential")
+        check(prefs.string(forKey: retry) == nil && prefs.string(forKey: separateRetry) == "other",
+              "deletion clears pending mix titles only for the affected identity and deployment")
         b.disconnect()
         try await b.connect(endpoint: "https://other.fixture", nickname: "Other")
         check(b.account?.id != bID && keyB.count == 2, "another HTTPS deployment receives a separate credential")
@@ -253,7 +307,7 @@ final class FixtureProtocol: URLProtocol {
         }
         let baseKey = "friends.identity." + base
         let previouslySaved = try JSONDecoder().decode(FriendsCredential.self, from: Data(keyB[baseKey]!.utf8))
-        _ = try await FriendsAPI(base: URL(string: base)!, token: previouslySaved.token, session: client).request("DELETE", ["account"])
+        try await FriendsAPI(base: URL(string: base)!, token: previouslySaved.token, session: client).write("DELETE", ["account"])
         do { try await b.connect(endpoint: base, nickname: "Ignored"); fatalError("expected expired token") }
         catch FriendsError.server(401, "unauthorized") {}
         check(b.account == nil && keyB[baseKey] == nil && keyB.count == 1,

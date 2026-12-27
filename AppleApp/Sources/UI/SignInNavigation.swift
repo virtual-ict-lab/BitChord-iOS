@@ -15,8 +15,8 @@ import Foundation
 /// enumerate**: `accounts.google.com` for the password and every challenge,
 /// `music.youtube.com` for the session it hands back, and whatever a regional
 /// account, an enterprise IdP or a consent interstitial puts in between. So this
-/// policy decides nothing about hosts. Every `http(s)` URL **loads**, and the only
-/// refusals are schemes that are not web pages at all.
+/// policy permits HTTPS hops across hosts in place. A sign-in must never move
+/// to a plaintext page, an embedded-credential URL, or another app.
 ///
 /// ## Why the allow list that used to be here was the bug
 ///
@@ -39,7 +39,7 @@ import Foundation
 ///
 /// It looks answerable, and it is the reason the allow list seemed reasonable: a
 /// listener tapping a blog post mid-sign-in meant to read it. But a sign-in *is* a
-/// chain of `http(s)` hops we do not own, and nothing in a `WKNavigationAction`
+/// chain of HTTPS hops we do not own, and nothing in a `WKNavigationAction`
 /// says whether this one is the next step of the transaction or a footer link. A
 /// rule that guesses wrong towards "leave the app" ends the sign-in and gives the
 /// session away; a rule that guesses wrong the other way keeps the listener in
@@ -49,12 +49,11 @@ import Foundation
 /// Upstream needs none of this because it has none of the problem: its
 /// `WebViewClient` overrides `onPageFinished` and nothing else — no
 /// `shouldOverrideUrlLoading` — because Android's `WebView` has no "open this
-/// elsewhere" affordance to intercept. Every URL loads in place there too, which
-/// is the rule this file now states.
+/// elsewhere" affordance to intercept.
 ///
 /// ## What is still refused, and why it is not the same problem
 ///
-/// Every scheme that is not `http(s)`, because WebKit hands those to the system by
+/// Non-web schemes are refused because WebKit may hand those to the system by
 /// itself whether we ask it to or not. That is what stops `youtube://` and
 /// `itms-apps://` from opening another app and taking the session with it — and
 /// unlike `open`, refusing them is a decision we own.
@@ -63,8 +62,16 @@ enum SignInNavigation {
     /// A prefix match also accepts music.youtube.com.evil.test. Only the real
     /// HTTPS origin may expose a profile or supply the captured page scope.
     static func isMusicOrigin(_ url: URL?) -> Bool {
+        isTrustedOrigin(url, host: "music.youtube.com")
+    }
+
+    static func isDiscordOrigin(_ url: URL?) -> Bool {
+        isTrustedOrigin(url, host: "discord.com")
+    }
+
+    private static func isTrustedOrigin(_ url: URL?, host: String) -> Bool {
         url?.scheme?.lowercased() == "https"
-            && url?.host?.lowercased() == "music.youtube.com"
+            && url?.host?.lowercased() == host
             && (url?.port == nil || url?.port == 443)
             && url?.user == nil && url?.password == nil
     }
@@ -101,7 +108,8 @@ enum SignInNavigation {
         // hostname that happens to look like Google's cannot argue it into the
         // load path. That ordering is the whole difference between the two.
         guard scheme == "https" || scheme == "http" else { return .refuse(.notAWebPage) }
-        guard let host = url.host?.lowercased(), !host.isEmpty else { return .refuse(.unusable) }
+        guard scheme == "https", url.user == nil, url.password == nil,
+              let host = url.host, !host.isEmpty else { return .refuse(.unusable) }
         return .load
     }
 
@@ -127,7 +135,7 @@ enum SignInNavigation {
 
     /// Whether a page belongs to Google's sign-in, for the footer line that says so.
     static func isSignInHost(_ url: URL?) -> Bool {
-        guard let scheme = url?.scheme?.lowercased(), scheme == "https" || scheme == "http",
+        guard decision(for: url) == .load, url?.port == nil || url?.port == 443,
               let host = url?.host?.lowercased(), !host.isEmpty
         else { return false }
         return signInDomains.contains { host == $0 || host.hasSuffix("." + $0) }

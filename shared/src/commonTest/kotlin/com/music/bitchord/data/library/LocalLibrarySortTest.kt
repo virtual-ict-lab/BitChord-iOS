@@ -1,5 +1,10 @@
 package com.music.bitchord.data.library
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.double
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -168,6 +173,18 @@ class LocalLibrarySortTest {
     }
 
     // ---- The two together -------------------------------------------------
+
+    @Test
+    fun invalidDurationsDoNotBreakTheWholeLibraryDocument() {
+        val output = LocalLibraryBridge.view(
+            """[{"path":"a","durationSeconds":"NaN"},{"path":"b","durationSeconds":-1},
+                {"path":"c","durationSeconds":45.5}]""",
+            LocalMusicSort.TITLE_ASC.name,
+            "",
+        )
+        val rows = Json.parseToJsonElement(output).jsonArray
+        assertEquals(listOf(0.0, 0.0, 45.5), rows.map { it.jsonObject.getValue("durationSeconds").jsonPrimitive.double })
+    }
 
     @Test
     fun `filtering happens before the ordering is applied`() {

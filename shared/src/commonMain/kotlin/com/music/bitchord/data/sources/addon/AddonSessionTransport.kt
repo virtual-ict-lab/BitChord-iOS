@@ -11,7 +11,7 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.contentType
 import io.ktor.util.AttributeKey
 import io.ktor.utils.io.cancel
-import io.ktor.utils.io.readRemaining
+import com.music.bitchord.data.http.readBoundedPrefix
 import kotlinx.io.readByteArray
 
 /** Renewal documents are small JSON messages, never executable provider code. */
@@ -37,7 +37,7 @@ internal object AddonSessionTransport {
             val channel = response.bodyAsChannel()
             try {
                 if (response.status.value !in 200..299) throw AddonUnavailable("Addon renewal request failed")
-                val bytes = channel.readRemaining(MAX_BYTES.toLong() + 1).readByteArray()
+                val bytes = channel.readBoundedPrefix(MAX_BYTES.toLong() + 1).readByteArray()
                 if (bytes.size > MAX_BYTES) throw AddonException("Addon renewal response is too large")
                 bytes.decodeToString()
             } finally {

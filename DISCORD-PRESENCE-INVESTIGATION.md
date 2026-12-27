@@ -1,5 +1,14 @@
 # Discord presence investigation — 2026-11-13
 
+> Historical notes for builds 18–20. In the current source, sharing starts off
+> on each launch. Settings → Account & Integrations → Discord requires explicit
+> consent before reading a saved sign-in or starting a connection. Saving a new
+> sign-in is optional. Disconnecting ends the grant. Removing a saved sign-in
+> also clears BitChord's local credentials and reports Keychain failures.
+> This unofficial personal-account integration carries an
+> [account suspension risk](https://support.discord.com/hc/en-us/articles/115002192352-Automated-User-Accounts-Self-Bots).
+> Current lifecycle tests use an offline socket fixture.
+
 ## Resolution in build 20
 
 USB diagnostics from build 19 showed repeated HELLO followed by receive error 40,

@@ -100,13 +100,14 @@ object LocalLibraryBridge {
                 title = obj.string("title").orEmpty(),
                 artist = obj.string("artist").orEmpty(),
                 album = obj.string("album").orEmpty(),
-                durationSeconds = obj.double("durationSeconds") ?: 0.0,
+                durationSeconds = obj.double("durationSeconds")?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
                 dateAddedSeconds = obj.long("dateAddedSeconds"),
                 dateModifiedSeconds = obj.long("dateModifiedSeconds"),
             )
         }
     }.getOrElse {
-        DebugLog.w("local library document unreadable: ${it.message}")
+        // Decoder messages may contain snippets of the listener's file paths.
+        DebugLog.w("local library document unreadable")
         emptyList()
     }
 
@@ -119,7 +120,7 @@ object LocalLibraryBridge {
     }
 
     private fun JsonPrimitive.longOrNullCompat(): Long? =
-        contentOrNull?.toDoubleOrNull()?.toLong()
+        contentOrNull?.toDoubleOrNull()?.takeIf { it.isFinite() }?.toLong()
 
     private fun JsonObject.double(key: String): Double? {
         val primitive = this[key] as? JsonPrimitive ?: return null

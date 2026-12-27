@@ -40,8 +40,10 @@ actual object PlatformSettings {
         defaults.setBool(value, forKey = key)
     }
 
-    actual fun getFloat(key: String, default: Float): Float =
-        if (defaults.objectForKey(key) != null) defaults.floatForKey(key) else default
+    actual fun getFloat(key: String, default: Float): Float {
+        if (defaults.objectForKey(key) == null) return default
+        return defaults.floatForKey(key).takeIf { it.isFinite() } ?: default
+    }
 
     actual fun putFloat(key: String, value: Float) {
         defaults.setFloat(value, forKey = key)

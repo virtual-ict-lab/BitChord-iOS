@@ -18,13 +18,12 @@ import Security
 /// backup that would restore it to a different device.
 enum Keychain {
     private static let namespace: String = {
-        #if DEBUG
-        // The muted CLI diagnostic has its own container and credentials.
+        // A validation copy must never use a listener's credentials, even if
+        // the wrong build is provided to the diagnostic launcher.
         if let identifier = Bundle.main.bundleIdentifier,
-           identifier.hasPrefix("app.bitchord.BitChord.queuevalidation") {
+           identifier.hasPrefix("app.bitchord.BitChord.queuevalidation.run-") {
             return identifier
         }
-        #endif
         return "app.bitchord.BitChord"
     }()
     private static let service = namespace + ".credentials"
@@ -42,12 +41,16 @@ enum Keychain {
 
     /// A failed read and a missing item require different persistence decisions.
     static func read(_ account: String) -> (value: String?, available: Bool) {
+        read(query: baseQuery(account))
+    }
+
+    private static func read(query initial: [String: Any], synchronizable: Bool = false) -> (value: String?, available: Bool) {
         var result: AnyObject?
-        var query = baseQuery(account)
+        var query = initial
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return (nil, true) }
+        if status == errSecItemNotFound || (synchronizable && status == errSecMissingEntitlement) { return (nil, true) }
         guard status == errSecSuccess, let data = result as? Data,
               let value = String(data: data, encoding: .utf8) else { return (nil, false) }
         return (value, true)
@@ -66,7 +69,7 @@ enum Keychain {
         let update = SecItemUpdate(baseQuery(account) as CFDictionary, attributes as CFDictionary)
         if update == errSecSuccess { return true }
         guard update == errSecItemNotFound else {
-            NSLog("[BitChord] Keychain update failed for %@: %d", account, update)
+            NSLog("[BitChord] Keychain update failed (%d)", update)
             return false
         }
         var item = baseQuery(account)
@@ -75,7 +78,10 @@ enum Keychain {
         item[kSecAttrSynchronizable as String] = false
         let added = SecItemAdd(item as CFDictionary, nil)
         if added == errSecSuccess { return true }
-        NSLog("[BitChord] Keychain add failed for %@: %d", account, added)
+        if added == errSecDuplicateItem {
+            return SecItemUpdate(baseQuery(account) as CFDictionary, attributes as CFDictionary) == errSecSuccess
+        }
+        NSLog("[BitChord] Keychain add failed (%d)", added)
         return false
     }
 
@@ -83,21 +89,18 @@ enum Keychain {
     static func clear(_ account: String) -> Bool {
         let status = SecItemDelete(baseQuery(account) as CFDictionary)
         if status == errSecSuccess || status == errSecItemNotFound { return true }
-        NSLog("[BitChord] Keychain delete failed for %@: %d", account, status)
+        NSLog("[BitChord] Keychain delete failed (%d)", status)
         return false
     }
 
     /// Read the iCloud-synchronizable session item. It has a separate service
     /// and accessibility class from the local playback cookie.
     static func getSynchronizable(_ account: String) -> String? {
-        var query = synchronizableQuery(account)
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data
-        else { return nil }
-        return String(data: data, encoding: .utf8)
+        readSynchronizable(account).value
+    }
+
+    static func readSynchronizable(_ account: String) -> (value: String?, available: Bool) {
+        read(query: synchronizableQuery(account), synchronizable: true)
     }
 
     /// Upsert a synchronizable item using an accessibility class supported by
@@ -123,10 +126,9 @@ enum Keychain {
     @discardableResult
     static func clearSynchronizable(_ account: String) -> Bool {
         let status = SecItemDelete(synchronizableQuery(account) as CFDictionary)
-        // No iCloud Keychain capability means no shared item exists to clear;
-        // local sign-out must continue normally in that case.
-        return status == errSecSuccess || status == errSecItemNotFound
-            || status == errSecNotAvailable || status == errSecMissingEntitlement
+        // A temporary outage can leave the item in iCloud. Only a build that
+        // lacks the capability has no shared namespace to clean up.
+        return status == errSecSuccess || status == errSecItemNotFound || status == errSecMissingEntitlement
     }
 
     /// Whether an item exists but cannot be read yet — a device that has not been

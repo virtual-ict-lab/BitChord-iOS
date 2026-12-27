@@ -44,9 +44,8 @@ cpal = "0.18"
 lofty = "0.25"
 
 # §3.1 StreamingReader — blocking HTTP client behind a background fetch thread.
-# native-tls uses the system TLS (Secure Transport on Apple) so the TLS
-# fingerprint matches what googlevideo expects — rustls gets 403'd.
-ureq = { version = "2", features = ["native-tls"] }
+# The agent in decode/http_source.rs uses ureq 2's default rustls verifier.
+ureq = "2"
 
 # Mixer plumbing: control→render commands and the real-time output ring.
 crossbeam-channel = "0.5"

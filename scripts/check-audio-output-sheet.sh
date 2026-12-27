@@ -26,9 +26,9 @@ required = {
     "AirPlay row": "AirPlayOutputRow()",
     "app volume binding": "get: { controller.volume }",
     "pipeline navigation": "AudioPipelineSheet()",
-    "live negotiated format": "Text(pipelineSummary)",
-    "readable USB label": 'case .usbAudio: String(localized: "USB Audio")',
-    "readable CarPlay label": 'case .carAudio: String(localized: "CarPlay")',
+    "live negotiated format": "Text(verbatim: locale.appCatalogString(pipelineSummary))",
+    "readable USB label": 'case .usbAudio: locale.appCatalogString("USB Audio")',
+    "readable CarPlay label": 'case .carAudio: locale.appCatalogString("CarPlay")',
 }
 for name, needle in required.items():
     assert needle in sheet, f"missing {name}: {needle}"

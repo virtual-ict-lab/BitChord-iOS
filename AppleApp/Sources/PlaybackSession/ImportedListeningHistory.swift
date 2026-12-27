@@ -35,7 +35,33 @@ actor ImportedListeningHistory {
         if let archive { return archive }
         let value: Archive
         do {
-            value = try JSONDecoder().decode(Archive.self, from: Data(contentsOf: file))
+            var decoded = try JSONDecoder().decode(Archive.self, from: LibraryFile.readArchive(file))
+            // Each unique event increments exactly one song. A valid JSON
+            // archive can still contain damaged counters, so verify this
+            // invariant before merging or adding counts to live play totals.
+            var remaining = decoded.keys.count
+            var indexed: [String: Counts] = [:]
+            for song in decoded.songs.values {
+                guard song.plays > 0, song.plays <= remaining, (0...253_402_300_800_000).contains(song.last) else {
+                    throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid listening counts"))
+                }
+                remaining -= song.plays
+                // Unicode folding can change across system versions. Preserve
+                // the counts when two previously distinct song keys converge.
+                let key = LivePlaylistSong(title: song.title, artist: song.artist).id
+                if let other = indexed[key] {
+                    var merged = song.last > other.last ? song : other
+                    merged.plays = song.plays + other.plays
+                    indexed[key] = merged
+                } else {
+                    indexed[key] = song
+                }
+            }
+            guard remaining == 0 else {
+                throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Missing listening counts"))
+            }
+            decoded.songs = indexed
+            value = decoded
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             value = Archive()
         }
@@ -59,11 +85,13 @@ actor ImportedListeningHistory {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             #endif
-            let rows = try JSONDecoder().decode([Row].self, from: Data(contentsOf: url))
+            let data = try LibraryFile.read(url, maximumBytes: LibraryFile.maximumArchiveBytes, cancellable: true)
+            let rows = try JSONDecoder().decode([Row].self, from: data)
             guard rows.isEmpty || rows.contains(where: { $0.ts != nil || $0.time != nil && $0.titleUrl != nil }) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
             for row in rows {
+                try Task.checkCancellation()
                 guard let event = row.event else { report.skipped += 1; continue }
                 guard next.keys.insert(event.key).inserted else { report.duplicates += 1; continue }
                 let song = LivePlaylistSong(title: LivePlaylistSong.baseTitle(event.title, artist: event.artist), artist: event.artist)
@@ -75,13 +103,10 @@ actor ImportedListeningHistory {
             }
         }
         if report.added > 0 {
-            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             let data = try JSONEncoder().encode(next)
-            if report.recoveredArchive {
-                let backup = file.deletingLastPathComponent().appendingPathComponent("imported-listening-damaged-\(UUID()).json")
-                try FileManager.default.copyItem(at: file, to: backup)
-            }
-            try data.write(to: file, options: .atomic)
+            try Task.checkCancellation()
+            let backup = file.deletingLastPathComponent().appendingPathComponent("imported-listening-damaged-\(UUID()).json")
+            try LibraryFile.writeArchive(data, to: file, preservingOriginalAs: report.recoveredArchive ? backup : nil)
             archive = next
         }
         if report.added == 0 { report.recoveredArchive = false }
@@ -100,7 +125,8 @@ actor ImportedListeningHistory {
                   let instant = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(date))
                     ?? (try? Date.ISO8601FormatStyle().parse(date)) else { return nil }
             millis = (instant.timeIntervalSince1970 * 1000).rounded()
-            key = "\(service)|\(id)|\(Int64(millis))"
+            guard (0...253_402_300_800_000).contains(millis), let timestamp = Int64(exactly: millis) else { return nil }
+            key = "\(service)|\(id)|\(timestamp)"
             self.title = title
             self.artist = artist
         }

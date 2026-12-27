@@ -41,12 +41,17 @@ final class AppleDolbyRenderer {
               url.isFileURL || url.scheme == "https" else { throw Failure.unavailable }
         let asset = AVURLAsset(url: url)
         guard try await asset.load(.isPlayable) else { throw Failure.unavailable }
+        try Task.checkCancellation()
         guard preparation == revision else { throw CancellationError() }
         let item = AVPlayerItem(asset: asset)
         let instance = AVPlayer(playerItem: item)
         instance.volume = volume
         instance.automaticallyWaitsToMinimizeStalling = true
         player = instance
+        var prepared = false
+        defer {
+            if !prepared, preparation == revision, player === instance { stop() }
+        }
         if let group = try await asset.loadMediaSelectionGroup(for: .audible),
            let option = group.options.first(where: { option in
                option.mediaSubTypes.contains { $0.uint32Value == kAudioFormatEnhancedAC3 }
@@ -113,25 +118,37 @@ final class AppleDolbyRenderer {
             codec: isDeclaredAtmos && format.mFormatID == kAudioFormatEnhancedAC3 ? "EAC3-JOC" : (format.mFormatID == kAudioFormatEnhancedAC3 ? "EAC3" : "AC3"),
             sampleRate: PlayingSourceQuality.wholeMeasurement(format.mSampleRate), bitDepth: 0,
             channels: format.mChannelsPerFrame, kbps: bitrate)
+        if startAt.isFinite, startAt > 0 {
+            let target = result.durationSeconds > 0 ? min(startAt, result.durationSeconds) : startAt
+            await instance.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        // A different track can take over while the initial seek is pending.
+        // Never install observers for that old item on the new player.
+        try Task.checkCancellation()
+        guard preparation == revision, player === instance else { throw CancellationError() }
+        guard item.status == .readyToPlay else { throw Failure.unavailable }
         info = result
-        if startAt > 0 { await instance.seek(to: CMTime(seconds: startAt, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) }
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self, weak instance] _ in
-            Task { @MainActor in guard self?.player === instance else { return }; self?.onEnd?() }
+            Task { @MainActor in guard let instance, self?.player === instance else { return }; self?.onEnd?() }
         }
         failureObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self, weak instance] _ in
-            Task { @MainActor in guard self?.player === instance else { return }; self?.onFailure?() }
+            Task { @MainActor in guard let instance, self?.player === instance else { return }; self?.onFailure?() }
         }
         observation = item.observe(\.status, options: [.new]) { [weak self, weak instance] item, _ in
             guard item.status == .failed else { return }
-            Task { @MainActor in guard self?.player === instance else { return }; self?.onFailure?() }
+            Task { @MainActor in guard let instance, self?.player === instance else { return }; self?.onFailure?() }
         }
+        prepared = true
         return result
     }
     func play() { player?.playImmediately(atRate: rate) }
     func pause() { player?.pause() }
-    func seek(_ seconds: Double) { player?.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600)) }
+    func seek(_ seconds: Double) {
+        guard seconds.isFinite else { return }
+        player?.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600))
+    }
     func seekForPartyStart(_ seconds: Double) async -> Bool {
-        guard let player else { return false }
+        guard let player, seconds.isFinite, seconds >= 0 else { return false }
         return await player.seek(
             to: CMTime(seconds: seconds, preferredTimescale: 600),
             toleranceBefore: .zero, toleranceAfter: .zero

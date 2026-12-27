@@ -69,7 +69,6 @@ extension PlaybackController {
     struct ResolvePrefs: Sendable {
         let maxKbps: Int
         let wantLossless: Bool
-        let jiosaavn: Bool
         let canSubstitute: Bool
         let preferMusicOnly: Bool
 
@@ -80,9 +79,9 @@ extension PlaybackController {
             return ResolvePrefs(
                 maxKbps: Int(NetworkQuality.shared.maxKbps),
                 wantLossless: streamQuality == "LOSSLESS",
-                jiosaavn: PlatformSettings.shared.getBoolean(key: "jiosaavn_enabled", default: true),
                 canSubstitute: QualityUpgrade.canSubstituteForYouTube(),
-                preferMusicOnly: PlatformSettings.shared.getBoolean(key: "prefer_music_only", default: false)
+                preferMusicOnly: PlatformSettings.shared.getBoolean(key: "convert_video_to_audio", default: true)
+                    && PlatformSettings.shared.getBoolean(key: "prefer_music_only", default: false)
             )
         }
     }
@@ -186,16 +185,13 @@ extension PlaybackController {
         let videoId = String(entry.source.dropFirst(3))
         if mode.allowsGrowing, entry.requiresOriginalRecording != true, !(prefs.preferMusicOnly && entry.isVideo && !pinnedOriginal),
            let growing = streamGate.lock.withLock({ streamGate.growing[videoId] }),
-           FileManager.default.fileExists(atPath: growing),
-           !FileManager.default.fileExists(atPath: growing + ".failed"),
-           !FileManager.default.fileExists(atPath: growing + ".playback-cancelled") {
+           StreamFileCache.compatiblePlaybackIdentity(growing.quality, StreamFileCache.qualityIdentity),
+           !pinnedOriginal || growing.resolved.youtubeVideoId == videoId,
+           FileManager.default.fileExists(atPath: growing.resolved.source),
+           !FileManager.default.fileExists(atPath: growing.resolved.source + ".failed"),
+           !FileManager.default.fileExists(atPath: growing.resolved.source + ".playback-cancelled") {
             await latencyResolved?(ProcessInfo.processInfo.systemUptime, "cached", "stream cache")
-            return ResolveOutcome(
-                source: ResolvedSource(
-                    source: growing, headers: [:], kbps: 0, durationSec: streamGate.lock.withLock { streamGate.durations[videoId] }, origin: .cache
-                ),
-                leftover: nil
-            )
+            return ResolveOutcome(source: growing.resolved, leftover: nil)
         }
         // A track the listener has reverted is held on YouTube's own upload, so
         // there is nothing to look for: a substitute found here would be the
@@ -368,10 +364,10 @@ extension PlaybackController {
                 var source = try await resolveYouTube(videoId: twin, prefs: prefs,
                                                       refreshPlaybackURL: refreshPlaybackURL)
                 source.clientName = "counterpart " + (source.clientName ?? "unknown")
-                PlaybackDebugLog.shared.record("YouTube refused; playing its counterpart \(twin)", about: videoId)
+                PlaybackDebugLog.shared.record("YouTube refused, playing the matching counterpart", about: videoId)
                 return source
             } catch {
-                PlaybackDebugLog.shared.record("counterpart \(twin) failed too: \(error.localizedDescription)", about: videoId)
+                PlaybackDebugLog.shared.record("counterpart lookup also failed", about: videoId)
             }
         }
         throw error
@@ -432,13 +428,12 @@ extension PlaybackController {
         var refusedClients: [String] = []
         var retriedLookup = false
         func record(_ error: Error) {
-            // The per-client reasons, which the shared module carries and the
-            // sentence a listener sees does not. Recorded here because this is where
-            // the debug log lives, and a report that says "playback failed" is worth
-            // nothing next to one that says which client refused and why.
-            if let streamError = error as? InnertubeStreamResolver.StreamError {
-                PlaybackDebugLog.shared.record(streamError.raw, about: videoId)
-            }
+            // Raw provider replies include the video ID and arbitrary text.
+            guard error is InnertubeStreamResolver.StreamError else { return }
+            let verification = InnertubeStreamResolver.StreamError.isBotCheck(error)
+            PlaybackDebugLog.shared.record(
+                verification ? "playback verification requested" : "playback client lookup failed", about: videoId
+            )
         }
         /// One more lookup shared by callers retrying this recording.
         func retryLookup(after error: Error) async throws -> ResolvedYouTubeStream {
@@ -480,9 +475,6 @@ extension PlaybackController {
         var resolvedAt = ProcessInfo.processInfo.systemUptime
         var rangeRetry = 0
         while true {
-            if let seconds = stream.durationSeconds, seconds > 0 {
-                streamGate.lock.withLock { streamGate.durations[videoId] = seconds }
-            }
             do {
                 let localPath = try await streamViaKtor(
                     videoId: videoId, url: stream.url, headers: stream.headers,
@@ -503,7 +495,7 @@ extension PlaybackController {
                 let rejected = StreamDownloadBridge.shared.isInvalidFirstRange(message: reason)
                     || StreamDownloadBridge.shared.isRefusal(message: reason)
                 guard rejected else {
-                    DebugLog.shared.d(message: "\(videoId): stream failed: \(reason ?? "\(error)")")
+                    DebugLog.shared.d(message: "stream buffering failed, falling back to direct playback")
                     return ResolvedSource(
                         source: stream.url, headers: stream.headers, kbps: stream.kbps,
                         durationSec: stream.durationSeconds, loudnessDb: stream.loudnessDb,
@@ -513,7 +505,7 @@ extension PlaybackController {
                 }
                 refusedClients.append(stream.clientName ?? "unknown")
                 rangeRetry += 1
-                DebugLog.shared.d(message: "\(videoId): \(stream.clientName ?? "a client") refused (\(reason ?? "no reason")); asking another")
+                DebugLog.shared.d(message: "playback client refused, trying another client (attempt \(rangeRetry))")
                 stream = try await nextStream()
                 resolvedAt = ProcessInfo.processInfo.systemUptime
             }
@@ -726,10 +718,9 @@ extension PlaybackController {
         var tasks: [String: (id: UUID, task: Task<String, Error>)] = [:]
         /// Path of a download that has its first bytes, set before the
         /// downloader's continuation resumes so a second resolve cannot miss it.
-        var growing: [String: String] = [:]
-        var growingQuality: [String: String] = [:]
-        var growingKbps: [String: Int] = [:]
-        var durations: [String: Int] = [:]
+        /// Metadata and the path belong to the same range request, even if
+        /// another attempt for this video is resolving concurrently.
+        var growing: [String: (quality: String, resolved: ResolvedSource)] = [:]
         var requests: [String: (mediaID: String, path: String?)] = [:]
         var retired: [String: String] = [:]
         var keepingMediaIDs: Set<String> = []
@@ -771,10 +762,11 @@ extension PlaybackController {
     static func streamViaKtor(
         videoId: String, url: String, headers: [String: String], codec: String = "unknown", kbps: Int = 0, relativeLoudnessDb: Double? = nil, youtubeVideoId: String? = nil, durationSeconds: Int? = nil, maxKbps: Int = Int(Int32.max), expectedMimeType: String? = nil, firstRangeRetry: Int = 0
     ) async throws -> String {
-        let taskKey = videoId + "|" + StreamFileCache.qualityIdentity + "|" + DiskCache.hashName(url)
+        let qualityIdentity = StreamFileCache.qualityIdentity
+        let taskKey = videoId + "|" + qualityIdentity + "|" + DiskCache.hashName(url)
         let flight: (id: UUID, task: Task<String, Error>) = streamGate.lock.withLock {
             if let existing = streamGate.tasks[taskKey] { return existing }
-            let created = Task { try await streamViaKtorOnce(videoId: videoId, url: url, headers: headers, codec: codec, kbps: kbps, relativeLoudnessDb: relativeLoudnessDb, youtubeVideoId: youtubeVideoId, durationSeconds: durationSeconds, maxKbps: maxKbps, expectedMimeType: expectedMimeType, firstRangeRetry: firstRangeRetry) }
+            let created = Task { try await streamViaKtorOnce(videoId: videoId, qualityIdentity: qualityIdentity, url: url, headers: headers, codec: codec, kbps: kbps, relativeLoudnessDb: relativeLoudnessDb, youtubeVideoId: youtubeVideoId, durationSeconds: durationSeconds, maxKbps: maxKbps, expectedMimeType: expectedMimeType, firstRangeRetry: firstRangeRetry) }
             let flight = (id: UUID(), task: created)
             streamGate.tasks[taskKey] = flight
             return flight
@@ -794,9 +786,8 @@ extension PlaybackController {
     }
 
     private static func streamViaKtorOnce(
-        videoId: String, url: String, headers: [String: String], codec: String = "unknown", kbps: Int = 0, relativeLoudnessDb: Double? = nil, youtubeVideoId: String? = nil, durationSeconds: Int? = nil, maxKbps: Int = Int(Int32.max), expectedMimeType: String? = nil, firstRangeRetry: Int = 0
+        videoId: String, qualityIdentity: String, url: String, headers: [String: String], codec: String = "unknown", kbps: Int = 0, relativeLoudnessDb: Double? = nil, youtubeVideoId: String? = nil, durationSeconds: Int? = nil, maxKbps: Int = Int(Int32.max), expectedMimeType: String? = nil, firstRangeRetry: Int = 0
     ) async throws -> String {
-        let qualityIdentity = StreamFileCache.qualityIdentity
         let requestID = "playback:" + UUID().uuidString
         streamGate.lock.withLock { streamGate.requests[requestID] = (videoId, nil) }
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
@@ -811,8 +802,15 @@ extension PlaybackController {
                 if let path {
                     openedPath = path
                     DiskCache.allowLockedPlayback(URL(fileURLWithPath: path))
-                    streamGate.lock.withLock { streamGate.requests[requestID]?.path = path }
-                    streamGate.lock.withLock { streamGate.growing[videoId] = path; streamGate.growingQuality[videoId] = qualityIdentity; streamGate.growingKbps[videoId] = kbps }
+                    let resolved = ResolvedSource(
+                        source: path, headers: [:], kbps: kbps, codec: codec,
+                        durationSec: durationSeconds, loudnessDb: relativeLoudnessDb,
+                        clientName: "cache", origin: .cache, youtubeVideoId: youtubeVideoId
+                    )
+                    streamGate.lock.withLock {
+                        streamGate.requests[requestID]?.path = path
+                        streamGate.growing[videoId] = (qualityIdentity, resolved)
+                    }
                     Task {
                         await StreamFileCache.shared.noteGrowing(videoId: videoId, path: path, kbps: kbps, quality: qualityIdentity, relativeLoudnessDb: relativeLoudnessDb, youtubeVideoId: youtubeVideoId, durationSeconds: durationSeconds)
                         continuation.resume(returning: path)
@@ -845,18 +843,18 @@ extension PlaybackController {
                     Task {
                         await StreamFileCache.shared.store(videoId, path: path, sourceIdentity: DiskCache.hashName(url), codec: codec, kbps: kbps, quality: qualityIdentity, relativeLoudnessDb: relativeLoudnessDb, youtubeVideoId: youtubeVideoId, durationSeconds: durationSeconds)
                         streamGate.lock.withLock {
-                            if streamGate.growing[videoId] == path { streamGate.growing[videoId] = nil; streamGate.growingQuality[videoId] = nil; streamGate.growingKbps[videoId] = nil; streamGate.durations[videoId] = nil }
+                            if streamGate.growing[videoId]?.resolved.source == path { streamGate.growing[videoId] = nil }
                             streamGate.retired[path] = String(videoId.prefix(while: { $0 != "#" }))
                         }
                         releaseObsoleteStreams()
                     }
                 } else {
-                    if youtubeVideoId == nil, let message {
-                        print("[Playback] stream tail failed for \(videoId): \(message)")
+                    if youtubeVideoId == nil, message != nil {
+                        PlaybackDebugLog.shared.record("stream tail failed")
                     }
                     if let failedPath {
                         streamGate.lock.withLock {
-                            if streamGate.growing[videoId] == failedPath { streamGate.growing[videoId] = nil; streamGate.growingQuality[videoId] = nil; streamGate.growingKbps[videoId] = nil; streamGate.durations[videoId] = nil }
+                            if streamGate.growing[videoId]?.resolved.source == failedPath { streamGate.growing[videoId] = nil }
                             streamGate.retired[failedPath] = String(videoId.prefix(while: { $0 != "#" }))
                         }
                         Task { await StreamFileCache.shared.dropGrowing(videoId: videoId, path: failedPath) }

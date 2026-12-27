@@ -42,7 +42,8 @@ object RemoteArtReader {
         override val size: Long = EmbeddedArt.UNKNOWN_SIZE
 
         override suspend fun read(offset: Long, length: Int): ByteArray {
-            if (length <= 0 || offset < 0) return ByteArray(0)
+            if (length <= 0 || length > EmbeddedArt.MAX_WALK_BYTES || offset < 0 ||
+                offset > Long.MAX_VALUE - (length - 1)) return ByteArray(0)
             val headers = buildMap {
                 if (authHeader != null) put("Authorization", authHeader)
                 put("Range", "bytes=$offset-${offset + length - 1}")
@@ -52,7 +53,11 @@ object RemoteArtReader {
             return when (response.status) {
                 // Honoured. A server that sent less than asked for is within its
                 // rights, and the parsers all cope with a short read.
-                206 -> body.take(length).toByteArray()
+                206 -> {
+                    val start = response.contentRange?.substringAfter(' ')?.substringBefore('-')?.toLongOrNull()
+                    if (start != offset) return ByteArray(0)
+                    if (body.size > length) body.copyOf(length) else body
+                }
                 // Ignored: the body is the file from byte zero, so it is only usable
                 // for a read that wanted the front. `Http` has already cut it to
                 // `length` bytes, so taking it as it stands cannot pull a whole file

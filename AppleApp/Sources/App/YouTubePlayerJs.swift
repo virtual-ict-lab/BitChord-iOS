@@ -129,12 +129,12 @@ actor YouTubePlayerJs {
     }
 
     private func loadText(request: URLRequest) async throws -> String {
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              let url = http.url, url.scheme == "https", url.host == "www.youtube.com",
-              url.port == nil || url.port == 443, url.user == nil, url.password == nil,
-              data.count <= 5 * 1024 * 1024,
-              let text = String(data: data, encoding: .utf8), !text.isEmpty else {
+        guard let url = request.url, url.scheme == "https", url.host == "www.youtube.com",
+              url.port == nil || url.port == 443, url.user == nil, url.password == nil else {
+            throw PlayerJsError("Invalid player URL")
+        }
+        let data = try await GuardedHTTP.shared.document(for: request, maxBytes: 5 * 1024 * 1024).data
+        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else {
             throw PlayerJsError("Player script request failed")
         }
         return text

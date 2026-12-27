@@ -15,7 +15,6 @@ import com.music.bitchord.data.model.ShelfItem
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.SongMenu
 import com.music.bitchord.data.model.UserPlaylist
-import com.music.bitchord.data.settings.AppSettings
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -84,7 +83,8 @@ object InnertubeParser {
                 } else {
                     val fallback = cardCredits.firstOrNull { it.first === renderer }?.second
                     parseResponsiveListItem(renderer, fallback ?: Credits())?.let { song ->
-                        if (song.isVideo && !AppSettings.convertVideoToAudio.value) return@let
+                        // Whether playback should substitute an audio release must
+                        // never hide a video from the Videos tab or its lookup.
                         if (song.isVideo == includeVideos && seen.add("v:${song.videoId}")) {
                             add(SearchResult.Track(song))
                         }
@@ -154,9 +154,10 @@ object InnertubeParser {
     }
 
     private fun responsiveVideoId(renderer: JsonObject): String? =
-        renderer.o("playlistItemData").s("videoId")
+        renderer.o("playlistItemData").s("videoId")?.takeIf { it.isNotBlank() }
             ?: renderer.o("overlay").o("musicItemThumbnailOverlayRenderer").o("content")
                 .o("musicPlayButtonRenderer").o("playNavigationEndpoint").o("watchEndpoint").s("videoId")
+                ?.takeIf { it.isNotBlank() }
 
     /**
      * One track row. [fallback] is what the page it came from is billed to —
@@ -220,7 +221,7 @@ object InnertubeParser {
             albumId = credits.albumId ?: fallback.albumId,
             albumName = credits.albumName ?: fallback.albumName,
             // Only playlist rows carry one — absent on an album or search hit.
-            setVideoId = renderer.o("playlistItemData").s("playlistSetVideoId"),
+            setVideoId = renderer.o("playlistItemData").s("playlistSetVideoId")?.takeIf { it.isNotBlank() },
             // A music-video upload gives itself away with widescreen art
             // where a catalogue track has square cover art.
             isVideo = rowType == "video" || thumbnails.isNotSquare(),
@@ -413,9 +414,10 @@ object InnertubeParser {
         (endpoint.o("continuationCommand")
             ?: endpoint.o("commandExecutorCommand").a("commands")
                 ?.firstNotNullOfOrNull { it.o("continuationCommand") })
-            .s("token")
+            .s("token")?.takeIf { it.isNotBlank() }
             ?.let { return it }
         return collectRenderers(root, "nextContinuationData").firstOrNull().s("continuation")
+            ?.takeIf { it.isNotBlank() }
     }
 
     private fun carouselShelf(carousel: JsonObject): HomeShelf? {
@@ -720,19 +722,33 @@ object InnertubeParser {
      * generic walk.
      */
     fun parsePlaylistShelf(root: JsonElement): PlaylistShelfPage? {
-        val scope: JsonElement = root.o("continuationContents")
-            ?: root.o("contents").o("twoColumnBrowseResultsRenderer").o("secondaryContents")
-            ?: return null
-        val playlist = collectRenderers(scope, "musicPlaylistShelfRenderer").firstOrNull()
-            ?: scope.o("musicPlaylistShelfContinuation")
-            ?: return null
+        val contents = root.o("contents")
+        val tabs = contents.o("singleColumnBrowseResultsRenderer").a("tabs")
+            ?.mapNotNull { it.o("tabRenderer") }
+        val scope = root.o("continuationContents")
+            ?: contents.o("twoColumnBrowseResultsRenderer").o("secondaryContents")
+            ?: (tabs?.singleOrNull { it.s("selected") == "true" } ?: tabs?.singleOrNull()).o("content")
+        val playlist = if (scope != null) {
+            collectRenderers(scope, "musicPlaylistShelfRenderer").firstOrNull()
+                ?: scope.o("musicPlaylistShelfContinuation")
+                ?: return null
+        } else {
+            // Albums can use the same append action. Only identify an appended
+            // playlist from explicit occurrence IDs, never the action name alone.
+            root.a("onResponseReceivedActions")?.mapNotNull { it.o("appendContinuationItemsAction") }
+                ?.singleOrNull { action ->
+                    action.a("continuationItems").orEmpty().any {
+                        !it.o("musicResponsiveListItemRenderer").o("playlistItemData").s("playlistSetVideoId").isNullOrBlank()
+                    }
+                } ?: return null
+        }
 
         val pageCredit = pageCredit(root)
         val songs = collectRenderers(playlist, "musicResponsiveListItemRenderer")
             .mapNotNull { parseResponsiveListItem(it, pageCredit) }
             .distinctBy { it.setVideoId?.let { id -> "set:$id" } ?: "video:${it.videoId}" }
         val savedVideoIds = songs.mapTo(mutableSetOf()) { it.videoId }
-        val suggested = collectRenderers(scope, "musicResponsiveListItemRenderer")
+        val suggested = if (scope == null) emptyList() else collectRenderers(scope, "musicResponsiveListItemRenderer")
             .mapNotNull { parseResponsiveListItem(it, pageCredit) }
             .filter { it.setVideoId == null && it.videoId !in savedVideoIds }
             .distinctBy { it.videoId }
@@ -756,12 +772,12 @@ object InnertubeParser {
         val ids = contents.mapNotNull { item ->
             if (item.o("continuationItemRenderer") != null || item.o("messageRenderer") != null) return@mapNotNull null
             val row = item.o("musicResponsiveListItemRenderer") ?: error("Could not verify a playlist row")
-            row.o("playlistItemData").s("videoId") ?: parseResponsiveListItem(row)?.videoId
-                ?: error("Could not identify a playlist item")
+            responsiveVideoId(row) ?: error("Could not identify a playlist item")
         }
         val container = shelf ?: checkNotNull(appended)
         val next = continuationToken(container)
-        check(next != null || collectRenderers(container, "continuationItemRenderer").isEmpty()) {
+        check(next != null || (collectRenderers(container, "continuationItemRenderer").isEmpty() &&
+            collectRenderers(container, "nextContinuationData").isEmpty())) {
             "Could not read the next playlist page"
         }
         return ids to next
@@ -814,7 +830,7 @@ object InnertubeParser {
     fun parseWatchQueue(root: JsonElement): List<Song> {
         val out = LinkedHashMap<String, Song>()
         collectRenderers(root, "playlistPanelVideoRenderer").forEach { renderer ->
-            val videoId = renderer.s("videoId") ?: return@forEach
+            val videoId = renderer.s("videoId")?.takeIf { it.isNotBlank() } ?: return@forEach
             val title = renderer.o("title").runs()
             if (title.isBlank()) return@forEach
             // The byline packs artist, views and likes into one run list;

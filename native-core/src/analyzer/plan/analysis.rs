@@ -117,7 +117,7 @@ pub(super) fn analyze(
                 // confidently wrong one does not degrade at all. This is exactly
                 // a still-downloading file.
                 log::warn!(
-                    "whole-track analysis refused for {path}: decoded \
+                    "whole-track analysis refused: decoded \
                      {decoded_seconds:.1}s of a {duration:.1}s container"
                 );
             } else {
@@ -190,7 +190,7 @@ pub(super) fn analyze(
             let model_bpm = grid.bpm;
             let (grid, bar_beat, bar_source) = reconcile_grid(&analysis, grid);
             log::info!(
-                "automix analysis {path}: bar grid from {} — model {:.1} bpm/{} bars, DSP {:.1} bpm/{} \
+                "automix analysis: bar grid from {} — model {:.1} bpm/{} bars, DSP {:.1} bpm/{} \
                  bars; final {:.1} bpm, {} bars, model confidence {:.2}, beats {} span {:.1}..{:.1} of {:.1}s",
                 bar_source,
                 model_bpm,
@@ -210,7 +210,7 @@ pub(super) fn analyze(
         }
         None => {
             log::info!(
-                "automix analysis {path}: no beat-model grid — DSP tempo only \
+                "automix analysis: no beat-model grid — DSP tempo only \
                  ({:.1} bpm, confidence {:.2}). Transitions will be coarser; \
                  install the Automix beat model in Settings.",
                 analysis.bpm,
@@ -262,7 +262,7 @@ pub(super) fn analyze(
     let counted = fold_tempo(analysis.bpm);
     if (counted - analysis.bpm).abs() > 0.5 {
         log::info!(
-            "automix analysis {path}: tempo {:.1} BPM counted as {counted:.1} \
+            "automix analysis: tempo {:.1} BPM counted as {counted:.1} \
              (octave fold for planning)",
             analysis.bpm
         );
@@ -273,7 +273,7 @@ pub(super) fn analyze(
     // devices and the iPad report it, so a slow track is visible rather than
     // just felt.
     log::info!(
-        "automix analysis time {path}: {} ms",
+        "automix analysis time: {} ms",
         analysis_started.elapsed().as_millis()
     );
     analysis

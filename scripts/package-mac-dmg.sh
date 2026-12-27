@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset CDPATH
 
 usage() {
   cat <<'USAGE'
@@ -20,6 +21,7 @@ Options:
 The export is copied before processing and remains untouched. The DMG contains
 no provisioning profile, Developer ID signature, or iCloud entitlement. GitHub
 changes require confirmation; new releases require an existing pushed tag.
+Run XcodeGen first. Python 3 is used to inspect binary and XML property lists.
 USAGE
 }
 
@@ -45,16 +47,116 @@ done
 [[ "$publish" -eq 0 || "$create_release" -eq 0 ]] || fail "choose either --publish or --create-release"
 [[ "$replace_asset" -eq 0 || "$publish" -eq 1 ]] || fail "--replace-asset requires --publish"
 [[ -d "$export_dir" ]] || fail "export folder does not exist: $export_dir"
+export_dir="$(cd -P -- "$export_dir" && pwd -P)"
 app_source="$export_dir/BitChord.app"
 [[ -d "$app_source" ]] || fail "expected BitChord.app inside: $export_dir"
 if [[ -z "$output_dir" ]]; then output_dir="$export_dir"; fi
-mkdir -p "$output_dir"; output_dir="$(cd "$output_dir" && pwd)"
-input_plist="$app_source/Contents/Info.plist"
-build_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$input_plist")"
-[[ "$build_version" =~ ^[0-9]+$ ]] || fail 'export has no numeric build number'
+command -v python3 >/dev/null 2>&1 || fail 'required tool not found: python3'
+
+# Validate both the export and the copy before running any tool that rewrites
+# nested code. Frameworks use relative symlinks within the app bundle.
+inspect_bundle() {
+  python3 -I - "$1" "$version" "$output_dir" "$repo_root/AppleApp/project.yml" <<'PY_BUNDLE'
+import base64
+import binascii
+import os
+from pathlib import Path
+import plistlib
+import re
+import sys
+from urllib.parse import urlsplit
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit("Error: " + message)
+
+def component(value):
+    require(isinstance(value, str) and value not in ("", ".", "..") and
+            "/" not in value and "\\" not in value and value.isprintable(),
+            "invalid executable or icon name in Info.plist")
+    return value
+
+def inspect(app, identifier):
+    contents = app / "Contents"
+    require(not app.is_symlink() and not contents.is_symlink(), "linked bundle or Contents: " + app.name)
+    require((contents / "Info.plist").is_file(), "missing Info.plist for " + app.name)
+    with (contents / "Info.plist").open("rb") as source:
+        info = plistlib.load(source)
+    require(isinstance(info, dict), "invalid Info.plist for " + app.name)
+    require(info.get("CFBundleIdentifier") == identifier, "unexpected bundle identifier for " + app.name)
+    require(info.get("CFBundleShortVersionString") == sys.argv[2], "wrong version for " + app.name)
+    build = str(info.get("CFBundleVersion", ""))
+    require(re.fullmatch(r"[0-9]+", build) and int(build) > 0, "invalid build for " + app.name)
+    executable = component(info.get("CFBundleExecutable"))
+    binary = contents / "MacOS" / executable
+    require(binary.is_file() and not binary.is_symlink() and os.access(binary, os.X_OK),
+            "missing, linked or non-executable binary for " + app.name)
+    return info, build, executable
+
+def scan_error(error):
+    raise error
+
+bundle = Path(sys.argv[1])
+require(not bundle.is_symlink(), "BitChord.app must be a directory, not a link")
+root = bundle.resolve(strict=True)
+widget = root / "Contents" / "PlugIns" / "BitChordWidget.appex"
+require(widget.is_dir() and not widget.parent.is_symlink(), "missing or linked widget plug-in directory")
+for directory in (sys.argv[3], os.getenv("TMPDIR") or "/tmp"):
+    target = Path(directory).resolve()
+    require(root != target and root not in target.parents, "output and temporary files must stay outside BitChord.app")
+for parent, children, files in os.walk(root, onerror=scan_error):
+    for name in children + files:
+        item = Path(parent) / name
+        if name.lower().endswith(".appex"):
+            require(item == widget, "unexpected extension in BitChord.app")
+        if item.is_symlink():
+            require(not os.path.isabs(os.readlink(item)) and root in item.resolve(strict=True).parents,
+                    "bundle link must resolve inside BitChord.app")
+        else:
+            require(item.is_file() or item.is_dir(), "unsupported file in BitChord.app")
+        if name.lower() in ("embedded.mobileprovision", "embedded.provisionprofile"):
+            require(item.is_file() and not item.is_symlink(), "invalid embedded profile")
+
+app, build, executable = inspect(root, "app.bitchord.BitChord")
+widget_info, widget_build, widget_executable = inspect(widget, "app.bitchord.BitChord.widget")
+require(widget_build == build, "widget build does not match BitChord.app")
+revision = app.get("BitChordRevision", "unknown")
+require(isinstance(revision, str) and revision.isprintable() and
+        widget_info.get("BitChordRevision", "unknown") == revision, "widget revision does not match BitChord.app")
+require((root / "Contents/Frameworks/Sparkle.framework/Sparkle").is_file(), "missing Sparkle runtime")
+require(app.get("SUVerifyUpdateBeforeExtraction") is True and app.get("SURequireSignedFeed") is True,
+        "missing Sparkle update verification settings")
+# XcodeGen declares these two fields once as plain, single-line scalars.
+# Reject a stale export or ambiguous manifest before granting updater trust.
+manifest = Path(sys.argv[4]).read_text(encoding="utf-8")
+for field in ("SUFeedURL", "SUPublicEDKey"):
+    matches = re.findall(r"(?m)^[ \t]*" + field + r":[ \t]+([^ \t\r\n]+)[ \t]*$", manifest)
+    require(len(matches) == 1 and app.get(field) == matches[0], "unexpected Sparkle " + field)
+feed = urlsplit(app["SUFeedURL"])
+require(feed.scheme == "https" and feed.hostname and feed.username is None and feed.password is None and
+        not feed.query and not feed.fragment, "invalid Sparkle feed URL")
+try:
+    key = base64.b64decode(app["SUPublicEDKey"], validate=True)
+except (ValueError, binascii.Error):
+    raise SystemExit("Error: invalid Sparkle key encoding")
+require(len(key) == 32, "invalid Sparkle key length")
+icon = component(app.get("CFBundleIconFile") or "AppIcon")
+if not icon.endswith(".icns"):
+    icon += ".icns"
+require((root / "Contents/Resources" / icon).is_file(), "missing app icon")
+print(build, executable, widget_executable, icon, revision, sep="\n")
+PY_BUNDLE
+}
+bundle_info="$(inspect_bundle "$app_source")"
+{ IFS= read -r build_version; IFS= read -r executable; IFS= read -r widget_executable; IFS= read -r icon_name; } <<<"$bundle_info"
+mkdir -p -- "$output_dir"; output_dir="$(cd -P -- "$output_dir" && pwd -P)"
 dmg_name="BitChord-$version-build$build_version-mac-arm64.dmg"
 dmg_path="$output_dir/$dmg_name"
-[[ ! -e "$dmg_path" || "$overwrite" -eq 1 ]] || fail "DMG already exists: $dmg_path (pass --overwrite to replace it)"
+check_destination() {
+  [[ ! -L "$dmg_path" && ( ! -e "$dmg_path" || -f "$dmg_path" ) ]] || fail "DMG destination must be a regular file: $dmg_path"
+  [[ ! -e "$dmg_path" || "$overwrite" -eq 1 ]] || fail "DMG already exists: $dmg_path (pass --overwrite to replace it)"
+}
+check_destination
 [[ -z "$notes_file" || -f "$notes_file" ]] || fail "release notes file does not exist: $notes_file"
 [[ -z "$notes_file" || "$publish" -eq 1 || "$create_release" -eq 1 ]] || fail "--notes requires --publish or --create-release"
 [[ "$create_release" -eq 0 || -n "$notes_file" ]] || fail "--create-release requires --notes FILE"
@@ -62,7 +164,11 @@ dmg_path="$output_dir/$dmg_name"
 for tool in ditto codesign otool install_name_tool sips tiffutil hdiutil create-dmg osascript file lipo; do
   command -v "$tool" >/dev/null 2>&1 || fail "required tool not found: $tool"
 done
-[[ -x /usr/libexec/PlistBuddy ]] || fail "required tool not found: /usr/libexec/PlistBuddy"
+source_entitlements="$repo_root/AppleApp/BitChord.entitlements"
+source_widget_entitlements="$repo_root/AppleApp/BitChordWidget.entitlements"
+for source_plist in "$source_entitlements" "$source_widget_entitlements"; do
+  [[ -f "$source_plist" && ! -L "$source_plist" ]] || fail 'generate the app and widget entitlements with xcodegen generate --spec AppleApp/project.yml first'
+done
 if [[ "$publish" -eq 1 || "$create_release" -eq 1 ]]; then
   command -v gh >/dev/null 2>&1 || fail "GitHub CLI (gh) is required for --publish"
   gh auth status >/dev/null 2>&1 || fail "sign in to GitHub CLI first (gh auth login)"
@@ -72,30 +178,18 @@ if [[ "$publish" -eq 1 || "$create_release" -eq 1 ]]; then
   if [[ "$publish" -eq 1 ]]; then
     release_assets="$(gh release view "$tag" --repo "$github_repo" --json assets --jq '.assets[].name')" || fail "GitHub release $tag does not exist; use --create-release for a new release"
     if printf '%s\n' "$release_assets" | grep -Fxq "$dmg_name" && [[ "$replace_asset" -ne 1 ]]; then
-      fail "release already has BitChord-$version.dmg; pass --replace-asset to replace it"
+      fail "release already has $dmg_name; pass --replace-asset to replace it"
     fi
   elif gh release view "$tag" --repo "$github_repo" >/dev/null 2>&1; then
     fail "GitHub release $tag already exists; use --publish to add or update its asset"
   fi
 fi
 
-plist="$app_source/Contents/Info.plist"
-[[ -f "$plist" ]] || fail "app Info.plist not found"
-short_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
-build_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")"
-[[ "$short_version" == "$version" ]] || fail "export is version $short_version, not requested version $version"
-executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")"
-app_executable="$app_source/Contents/MacOS/$executable"
-[[ -f "$app_executable" ]] || fail "app executable not found: $app_executable"
-icon_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$plist" 2>/dev/null || true)"
-[[ -n "$icon_name" ]] || icon_name="AppIcon"
-[[ "$icon_name" == *.icns ]] || icon_name="$icon_name.icns"
-icon_source="$app_source/Contents/Resources/$icon_name"
-[[ -f "$icon_source" ]] || fail "app volume icon not found: $icon_source"
 background_source="$repo_root/artwork/cover-exports/DMG-background.png"
 [[ -f "$background_source" ]] || fail "DMG background not found: $background_source"
 
-stage="$(mktemp -d "${TMPDIR:-/tmp}/bitchord-dmg.XXXXXX")"
+tmp_parent="$(cd -P -- "${TMPDIR:-/tmp}" && pwd -P)"
+stage="$(mktemp -d "$tmp_parent/bitchord-dmg.XXXXXX")"
 mounted_device=""; mountpoint=""
 cleanup() {
   if [[ -n "$mounted_device" ]]; then hdiutil detach "$mounted_device" -quiet >/dev/null 2>&1 || true; fi
@@ -107,66 +201,70 @@ trap 'exit 143' TERM
 mkdir -p "$stage/payload"
 ditto "$app_source" "$stage/payload/BitChord.app"
 app="$stage/payload/BitChord.app"
+staged_info="$(inspect_bundle "$app")"
+[[ "$staged_info" == "$bundle_info" ]] || fail 'app metadata changed while copying the export'
+widget="$app/Contents/PlugIns/BitChordWidget.appex"
+icon_source="$app/Contents/Resources/$icon_name"
 rw_image="$stage/BitChord-$version-rw.dmg"
 created_image="$stage/BitChord-$version-created.dmg"
 candidate="$stage/BitChord-$version.dmg"
 safe_entitlements="$stage/ad-hoc-entitlements.plist"
 widget_entitlements="$stage/widget-ad-hoc-entitlements.plist"
-source_entitlements="$repo_root/AppleApp/BitChord.entitlements"
-source_widget_entitlements="$repo_root/AppleApp/BitChordWidget.entitlements"
 
 printf 'Preparing BitChord %s (build %s) as an unsigned, ad-hoc package…\n' "$version" "$build_version"
-# Save the input signature's entitlement claims before stripping it. The source
-# plist is also reported below, so unsigned builds still produce an audit list.
-codesign -d --entitlements :- "$app" > "$stage/input-entitlements.plist" 2>/dev/null || true
-profile_plists=()
-profile_index=0
-while IFS= read -r -d '' profile; do
-  profile_plist="$stage/profile-$profile_index.plist"
-  if security cms -D -i "$profile" > "$profile_plist" 2>/dev/null; then
-    profile_plists+=("$profile_plist")
-    profile_index=$((profile_index + 1))
-  fi
-done < <(find "$app" -name embedded.provisionprofile -type f -print0)
+# Use only the generated project permissions. Never decode a personal signing
+# profile into a temporary file or inherit new privileges without reviewing them.
+check_entitlements() {
+  python3 -I - "$@" <<'PY_ENTITLEMENTS'
+from pathlib import Path
+import plistlib
+import sys
 
-cp "$source_entitlements" "$safe_entitlements"
-/usr/libexec/PlistBuddy -c 'Delete :com.apple.developer.ubiquity-kvstore-identifier' "$safe_entitlements"
-/usr/libexec/PlistBuddy -c 'Delete :com.apple.security.application-groups' "$safe_entitlements"
-cp "$source_widget_entitlements" "$widget_entitlements"
-/usr/libexec/PlistBuddy -c 'Delete :com.apple.security.application-groups' "$widget_entitlements"
+role, source, destination, *signed = sys.argv[1:]
+sandbox = "com.apple.security.app-sandbox"
+allowed = {sandbox}
+if role == "app":
+    allowed.update(("com.apple.security.network.client", "com.apple.security.files.user-selected.read-write"))
 
-printf 'Ad-hoc app entitlements retained from source, except restricted iCloud KVS and App Groups.\n'
-has_input_entitlement() {
-  local key="$1" profile_plist
-  if /usr/libexec/PlistBuddy -c "Print :$key" "$stage/input-entitlements.plist" >/dev/null 2>&1 \
-     || /usr/libexec/PlistBuddy -c "Print :$key" "$source_entitlements" >/dev/null 2>&1; then return 0; fi
-  for profile_plist in ${profile_plists[@]+"${profile_plists[@]}"}; do
-    if /usr/libexec/PlistBuddy -c "Print :Entitlements:$key" "$profile_plist" >/dev/null 2>&1; then return 0; fi
-  done
-  return 1
+def read(path):
+    with Path(path).open("rb") as data:
+        values = plistlib.load(data)
+    if not isinstance(values, dict):
+        raise SystemExit("Error: invalid " + role + " entitlement plist")
+    return values
+
+expected = read(source)
+if not signed:
+    for key in ("com.apple.developer.ubiquity-kvstore-identifier", "com.apple.security.application-groups"):
+        if key in expected:
+            del expected[key]
+            print("Dropped " + key + " for the ad-hoc " + role + ".")
+if (set(expected) != allowed or any(type(value) is not bool for value in expected.values())
+        or (role == "widget" and not expected[sandbox])):
+    raise SystemExit("Error: unexpected " + role + " entitlements. Review AppleApp/project.yml and regenerate.")
+if signed:
+    actual = read(destination)
+    if actual != expected or any(type(value) is not bool for value in actual.values()):
+        raise SystemExit("Error: signed " + role + " entitlements differ from the reviewed settings")
+else:
+    if not expected[sandbox]:
+        print("Warning: the generated macOS app settings disable App Sandbox.", file=sys.stderr)
+    with Path(destination).open("xb") as output:
+        plistlib.dump(expected, output)
+PY_ENTITLEMENTS
 }
-for key in \
-  com.apple.developer.ubiquity-kvstore-identifier \
-  com.apple.security.application-groups \
-  com.apple.security.keychain-access-groups \
-  application-identifier \
-  com.apple.developer.team-identifier; do
-  if has_input_entitlement "$key"; then
-    case "$key" in
-      com.apple.developer.ubiquity-kvstore-identifier) reason="iCloud KVS requires a team-signed entitlement" ;;
-      com.apple.security.application-groups) reason="App Groups require a team-signed entitlement; the widget shared container is unavailable" ;;
-      com.apple.security.keychain-access-groups) reason="shared Keychain access groups require a team-signed entitlement" ;;
-      application-identifier|com.apple.developer.team-identifier) reason="ad-hoc signatures do not carry an application or team identity" ;;
-    esac
-    printf 'Dropped %s: %s.\n' "$key" "$reason"
-  fi
-done
-printf 'Audio-input entitlement omitted: the macOS app does not capture microphone input.\n'
+check_entitlements app "$source_entitlements" "$safe_entitlements"
+check_entitlements widget "$source_widget_entitlements" "$widget_entitlements"
 
-find "$app" -name embedded.provisionprofile -type f -delete
+# Strip both profile formats only from the private staging copy.
+find "$app" \( -iname embedded.provisionprofile -o -iname embedded.mobileprovision \) -type f -delete
+# A partial list from a failed process substitution would silently skip nested code.
+find "$app/Contents" -depth \( -name '*.appex' -o -name '*.framework' -o -name '*.xpc' -o -name '*.app' \) -print0 \
+  > "$stage/bundles" || fail 'could not enumerate nested code bundles'
+find "$app/Contents" -type f -name '*.dylib' -print0 > "$stage/dylibs" || fail 'could not enumerate dylibs'
 while IFS= read -r -d '' code_bundle; do
   codesign --remove-signature "$code_bundle" >/dev/null 2>&1 || true
-done < <(find "$app" -depth \( -name '*.appex' -o -name '*.framework' -o -name '*.xpc' -o -name '*.app' \) -print0)
+done < "$stage/bundles"
 codesign --remove-signature "$app" >/dev/null 2>&1 || true
 
 load_commands="$(otool -l "$app/Contents/MacOS/$executable")"
@@ -179,10 +277,11 @@ fi
 # part of their enclosing code bundle. No --deep signing: each nested bundle
 # gets its own seal.
 while IFS= read -r -d '' binary; do
-  if file -b "$binary" | grep -q 'Mach-O'; then
+  kind="$(file -b "$binary")"
+  if [[ "$kind" == *Mach-O* ]]; then
     codesign --force --sign - --timestamp=none "$binary"
   fi
-done < <(find "$app/Contents" -type f -name '*.dylib' -print0)
+done < "$stage/dylibs"
 sign_nested() {
   local bundle="$1" entitlements="${2:-}"
   [[ -e "$bundle" ]] || return 0
@@ -204,26 +303,29 @@ sign_nested "$app/Contents/PlugIns/BitChordWidget.appex" "$widget_entitlements"
 while IFS= read -r -d '' code_bundle; do
   case "$code_bundle" in
     "$app/Contents/Frameworks/Sparkle.framework"|"$app/Contents/Frameworks/BitChordShared.framework"|"$app/Contents/Frameworks/NativeCoreFFI.framework"|"$app/Contents/PlugIns/BitChordWidget.appex"|*/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc|*/Sparkle.framework/Versions/B/XPCServices/Installer.xpc|*/Sparkle.framework/Versions/B/Autoupdate|*/Sparkle.framework/Versions/B/Updater.app) ;;
-    *.appex) sign_nested "$code_bundle" "$widget_entitlements" ;;
+    *.appex) fail 'unexpected extension in staged copy' ;;
     *) sign_nested "$code_bundle" ;;
   esac
-done < <(find "$app/Contents" -depth \( -name '*.appex' -o -name '*.framework' -o -name '*.xpc' -o -name '*.app' \) -print0)
+done < "$stage/bundles"
 codesign --force --sign - --timestamp=none --entitlements "$safe_entitlements" "$app"
 codesign --verify --deep --strict "$app"
 lipo -verify_arch arm64 "$app/Contents/MacOS/$executable"
-signature_info="$(codesign -dv --verbose=4 "$app" 2>&1)"
-grep -Fq 'Signature=adhoc' <<<"$signature_info" || fail 'staged app is not ad-hoc signed'
-grep -Fq 'TeamIdentifier=not set' <<<"$signature_info" || fail 'ad-hoc app unexpectedly has a Team ID'
-if grep -E '^CodeDirectory .*flags=.*\(.*runtime' <<<"$signature_info" >/dev/null; then
-  fail 'ad-hoc app unexpectedly enables the hardened runtime'
-fi
-if grep -q '^Authority=' <<<"$signature_info"; then fail 'ad-hoc app unexpectedly has a signing authority'; fi
-codesign -d --entitlements :- "$app" > "$stage/final-entitlements.plist" 2>/dev/null
-for forbidden in com.apple.developer.ubiquity-kvstore-identifier com.apple.security.application-groups com.apple.security.keychain-access-groups application-identifier com.apple.developer.team-identifier; do
-  if /usr/libexec/PlistBuddy -c "Print :$forbidden" "$stage/final-entitlements.plist" >/dev/null 2>&1; then
-    fail "restricted entitlement remained after ad-hoc signing: $forbidden"
+lipo -verify_arch arm64 "$widget/Contents/MacOS/$widget_executable"
+lipo -verify_arch arm64 "$app/Contents/Frameworks/Sparkle.framework/Sparkle"
+verify_signature() {
+  local role="$1" bundle="$2" expected="$3" signature_info
+  signature_info="$(codesign -dv --verbose=4 "$bundle" 2>&1)"
+  grep -Fxq 'Signature=adhoc' <<<"$signature_info" || fail "staged $role is not ad-hoc signed"
+  grep -Fxq 'TeamIdentifier=not set' <<<"$signature_info" || fail "ad-hoc $role unexpectedly has a Team ID"
+  if grep -E '^CodeDirectory .*flags=.*\(.*runtime' <<<"$signature_info" >/dev/null; then
+    fail "ad-hoc $role unexpectedly enables the hardened runtime"
   fi
-done
+  if grep -q '^Authority=' <<<"$signature_info"; then fail "ad-hoc $role unexpectedly has a signing authority"; fi
+  codesign -d --entitlements :- "$bundle" > "$stage/$role-signed.plist" 2>/dev/null
+  check_entitlements "$role" "$expected" "$stage/$role-signed.plist" signed
+}
+verify_signature app "$app" "$safe_entitlements"
+verify_signature widget "$widget" "$widget_entitlements"
 
 # Finder uses a 2x TIFF representation on Retina. Keep the source artwork intact.
 # Preserve both requested PNG renditions, then convert them to TIFF because
@@ -236,6 +338,11 @@ tiffutil -cathidpicheck "$stage/dmg-background-1x.tiff" "$stage/dmg-background-2
 
 # Use a read/write staging image so the Finder layout can be saved and loaded
 # again from its .DS_Store before making the compressed, read-only distribution.
+volume_mountpoint="/Volumes/BitChord $version"
+check_mountpoint() {
+  [[ ! -e "$volume_mountpoint" && ! -L "$volume_mountpoint" ]] || fail "a BitChord volume already occupies: $volume_mountpoint"
+}
+check_mountpoint
 create-dmg \
   --overwrite \
   --volname "BitChord $version" \
@@ -253,14 +360,11 @@ create-dmg \
 
 hdiutil convert "$created_image" -format UDRW -o "$rw_image" >/dev/null
 
-volume_mountpoint="/Volumes/BitChord $version"
-if mount | grep -Fq " on $volume_mountpoint ("; then
-  fail "a stale BitChord volume is already mounted at: $volume_mountpoint"
-fi
+check_mountpoint
 attach_output="$(hdiutil attach -readwrite "$rw_image")"
 mounted_device="$(printf '%s\n' "$attach_output" | awk '/^\/dev\// {print $1; exit}')"
 mountpoint="$(printf '%s\n' "$attach_output" | awk '/\/Volumes\// { sub(/^.*\/Volumes\//, "/Volumes/"); print; exit }')"
-[[ -n "$mounted_device" && -n "$mountpoint" ]] || fail 'could not find the device and /Volumes mount path for the writable DMG'
+[[ -n "$mounted_device" && "$mountpoint" == "$volume_mountpoint" ]] || fail 'writable DMG did not mount at the expected Finder path'
 osascript - "$version" "$mountpoint" <<'APPLESCRIPT'
 on run argv
   set volumeName to "BitChord " & item 1 of argv
@@ -307,13 +411,19 @@ hdiutil detach "$mounted_device" -quiet
 mounted_device=""
 hdiutil convert "$rw_image" -format UDZO -imagekey zlib-level=9 -o "$candidate" >/dev/null
 hdiutil verify "$candidate" >/dev/null
-mv -f "$candidate" "$dmg_path"
+check_destination
+if [[ "$overwrite" -eq 1 ]]; then
+  mv -f "$candidate" "$dmg_path"
+else
+  mv -n "$candidate" "$dmg_path"
+fi
+[[ ! -e "$candidate" && -f "$dmg_path" && ! -L "$dmg_path" ]] || fail 'DMG could not be placed at the requested destination'
 printf 'Created and verified: %s\n' "$dmg_path"
 
 if [[ "$publish" -eq 1 ]]; then
   tag="v$version"
-  if [[ "$replace_asset" -eq 1 ]]; then printf 'This will replace BitChord-%s.dmg on GitHub release %s.\n' "$version" "$tag";
-  else printf 'This will add BitChord-%s.dmg to GitHub release %s.\n' "$version" "$tag"; fi
+  if [[ "$replace_asset" -eq 1 ]]; then printf 'This will replace %s on GitHub release %s.\n' "$dmg_name" "$tag";
+  else printf 'This will add %s to GitHub release %s.\n' "$dmg_name" "$tag"; fi
   read -r -p 'Continue? [y/N] ' answer
   [[ "$answer" == "y" || "$answer" == "Y" ]] || fail 'publishing cancelled'
   if [[ "$replace_asset" -eq 1 ]]; then gh release upload "$tag" "$dmg_path" --repo "$github_repo" --clobber

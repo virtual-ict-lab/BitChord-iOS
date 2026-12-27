@@ -10,16 +10,19 @@ use rtrb::Producer;
 use std::sync::atomic::Ordering;
 
 pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Producer<f32>) {
+    apply_command(state, cmd, ring, false);
+}
+
+fn apply_command(
+    state: &mut MixerState,
+    cmd: Command,
+    ring: &mut Producer<f32>,
+    source_checked: bool,
+) {
     match cmd {
         Command::ForSource { source, command } => {
-            let handed_off = state.transition.as_ref().is_some_and(|t| t.handed_off);
-            let voice = if handed_off {
-                state.incoming.as_ref().or(state.current.as_ref())
-            } else {
-                state.current.as_ref()
-            };
-            if voice.is_some_and(|voice| voice.info.source == source) {
-                handle_command(state, *command, ring);
+            if state.session_voice().is_some_and(|voice| voice.info.source == source) {
+                apply_command(state, *command, ring, true);
             } else if let Command::SwapSource { reply, .. } = *command {
                 let _ = reply.send(Err("source swap belongs to a superseded track".into()));
             }
@@ -37,7 +40,8 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
                 state.device_rate,
                 state.playback_speed,
                 state.skip_silence && state.sound_mode == SoundMode::Enhanced,
-                true,
+                // An explicit resume near the end is not a transition cue.
+                request.plan.cue_seconds > 0.0,
             ) {
                 Ok(mut voice) => {
                     voice.normalization_mode = state.loudness_mode;
@@ -65,9 +69,14 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
                             ..NerdSnapshot::default()
                         };
                     }
+                    // A replaced track may still have buffered audio until
+                    // the callback flushes it. It is not part of this position.
+                    state.position_ms.store(
+                        (voice.emitted_position_seconds() * 1000.0) as u64,
+                        Ordering::Relaxed,
+                    );
                     state.current = Some(voice);
                     state.playing = true;
-                    state.position_ms.store(0, Ordering::Relaxed);
                     state
                         .duration_ms
                         .store((duration * 1000.0) as u64, Ordering::Relaxed);
@@ -96,7 +105,7 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
             }
         },
         Command::QueueNext { mut request } => {
-            if let Some(current) = &state.current {
+            if let Some(current) = state.session_voice() {
                 request.plan = crate::playback_regions::constrain(
                     request.plan.into(),
                     current.regions.clone(),
@@ -120,10 +129,8 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
                     state.transition = None;
                     state.incoming = None;
                 }
-            } else if state
-                .current
-                .as_ref()
-                .is_some_and(|c| c.info.source == request.source)
+            } else if (source_checked || !state.session_is_incoming())
+                && state.session_voice().is_some_and(|c| c.info.source == request.source)
             {
                 // Same path as the playing voice is normally a duplicate and is
                 // dropped. An explicit gapless plan is a non-Automix loop;
@@ -131,11 +138,23 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
                 // reader so the output survives EOS without a fresh load.
                 if request.plan.fade_seconds > 0.0 || request.plan.style == TransitionStyle::Gapless
                 {
-                    log::info!(
-                        "queued self-mix for {} fade={:.1}s",
-                        request.title,
-                        request.plan.fade_seconds
-                    );
+                    // Once handed off, a request checked against the new
+                    // source belongs to its next play. An unscoped request
+                    // for that same deck may be a late plan for this fade.
+                    if state.transition.as_ref().is_some_and(|transition| {
+                        transition.phase == Phase::Arming && !transition.swap
+                    }) {
+                        // Replanning an already armed self-mix must not queue
+                        // an extra repeat. A different successor is obsolete.
+                        if request.plan.fade_seconds > 0.0
+                            && state.incoming.as_ref().is_some_and(|v| v.info.source == request.source)
+                        {
+                            state.upgrade_armed_plan(request);
+                            return;
+                        }
+                        state.bail();
+                    }
+                    log::info!("queued self-mix fade={:.1}s", request.plan.fade_seconds);
                     state.pending_next = Some(request);
                 } else {
                     log::debug!("queueNext ignored; already current");
@@ -177,6 +196,11 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
                     source: request.source.clone(),
                 })
                 .or_else(|| {
+                    // A quality candidate and a song already handed off are
+                    // both the current selection, never the next one.
+                    if state.transition.as_ref().is_some_and(|t| t.swap || t.handed_off) {
+                        return None;
+                    }
                     state.incoming.as_ref().map(|voice| QueuedTrack {
                         title: voice.info.title.clone(),
                         artist: voice.info.artist.clone(),
@@ -191,9 +215,10 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
         } => {
             // The upgrade candidate is not the next song and has not passed correlation yet.
             state.reject_pending_swap();
-            // A blend already sounding completes now: the listener asked for
-            // its target, not for the rest of the fade.
-            if state.incoming.is_some() {
+            // Once handed off, a skip belongs to pending_next. Promoting the
+            // incoming deck a second time would replay its handoff and discard
+            // the result of the matching PendingTrack query.
+            if state.pending_next.is_none() && state.incoming.is_some() && !state.session_is_incoming() {
                 let info = state.incoming.as_ref().map(|voice| voice.info.clone());
                 let arming_skip = skip_mix_enabled
                     && state.transition.as_ref().is_some_and(|transition| {
@@ -209,14 +234,13 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
                     let _ = reply.send(Ok(info));
                 } else {
                     state.promote_incoming();
-                    state.position_ms.store(0, Ordering::Relaxed);
                     if !state.playing {
                         state.playing = true;
                         state.set_state(crate::PlaybackState::Playing);
                     }
                     match info {
                         Some(info) => {
-                            log::info!("skip promoted blending {}", info.title);
+                            log::info!("skip promoted blending track");
                             let _ = reply.send(Ok(info));
                         }
                         None => {
@@ -225,7 +249,6 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
                     }
                 }
             } else if let Some(request) = state.pending_next.take() {
-                let title = request.title.clone();
                 match Voice::open(
                     &request,
                     state.spatial_enabled && state.sound_mode == SoundMode::Enhanced,
@@ -270,14 +293,14 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
                         }
                         state.publish_audible_position();
                         state.events.handoff(info.clone());
-                        log::info!("skip promoted queued {}", info.title);
+                        log::info!("skip promoted queued track");
                         let _ = reply.send(Ok(info));
                     }
                     Err(error) => {
                         // The track is not lost: put the request back so the
                         // planned blend (or a retry) still finds it.
                         state.pending_next = Some(request);
-                        log::warn!("skip could not open {title}: {error}");
+                        log::warn!("skip could not open queued track: {error}");
                         let _ = reply.send(Err(error));
                     }
                 }
@@ -362,7 +385,12 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
                     voice.regions = regions;
                 }
             }
-            if let (Some(current), Some(next)) = (&state.current, &mut state.pending_next) {
+            let session = if state.session_is_incoming() {
+                &state.incoming
+            } else {
+                &state.current
+            };
+            if let (Some(current), Some(next)) = (session, &mut state.pending_next) {
                 next.plan = crate::playback_regions::constrain(
                     next.plan.clone().into(),
                     current.regions.clone(),
@@ -409,12 +437,7 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
         Command::HoldTrackEnd(hold) => {
             state.hold_end = hold;
             if hold {
-                if state.transition.as_ref().is_some_and(|t| t.handed_off) {
-                    state.current = state.incoming.take();
-                    if let Some(voice) = &mut state.current {
-                        voice.release_transition_match();
-                    }
-                }
+                state.settle_for_reconfiguration();
                 state.pending_next = None;
                 state.incoming = None;
                 state.transition = None;
@@ -427,6 +450,7 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
         Command::SetBitPerfect(enabled) => {
             state.bit_perfect = enabled;
             if enabled {
+                state.settle_for_reconfiguration();
                 state.transition = None;
                 state.incoming = None;
                 state.pending_next = None;
@@ -545,6 +569,7 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
             });
         }
         Command::SetSoundMode(mode) => {
+            state.settle_for_reconfiguration();
             state.sound_mode = mode;
             state.clarity.set(mode, state.clarity_tuning.clone());
             state.protector.reset();
@@ -572,7 +597,12 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
             state.clarity.set(state.sound_mode, tuning);
         }
         Command::SetLoudnessMeasurement(m) => {
-            if let Some(v) = state.current.as_mut() {
+            let session = if state.session_is_incoming() {
+                &mut state.incoming
+            } else {
+                &mut state.current
+            };
+            if let Some(v) = session {
                 v.measured_loudness = Some(m);
             }
         }
@@ -589,7 +619,7 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
             };
             // The readout follows the switch without a reload: the gain each
             // voice *would* apply is recomputed for the one that is audible.
-            if let Some(current) = &state.current {
+            if let Some(current) = state.session_voice() {
                 let info = current.info.clone();
                 let db = current.loudness_db;
                 state.publish_nerd(&info, db);
@@ -624,12 +654,26 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
                 }
                 return;
             }
+            // The output owner may have timed out while decoding held the
+            // mixer. Do not change the active route or discard a valid ring
+            // unless it is still waiting with a live replacement consumer.
+            if let Some(reply) = acknowledged {
+                if reply.send(true).is_err() {
+                    return;
+                }
+            }
             state.output_generation = generation;
 
+            state.settle_for_reconfiguration();
             *ring = producer;
             let rate = rate.max(1);
             if rate != state.device_rate {
                 log::info!("output format {} Hz -> {rate} Hz", state.device_rate);
+                if let Some(transition) = &mut state.transition {
+                    transition.fade_frames = (transition.fade_frames as f64 * rate as f64
+                        / state.device_rate.max(1) as f64)
+                        .round() as u64;
+                }
                 state.device_rate = rate;
                 state.eq.retarget(rate, 2);
                 state.clarity.retarget(rate);
@@ -640,7 +684,14 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
                     v.retarget_device(rate, spatial, yaw);
                 }
                 if let Some(v) = &mut state.incoming {
+                    // The armed decoder is ahead by its pre-roll. Re-read it
+                    // at the new rate so the cue is neither skipped nor lost.
+                    let cue = v.emitted_position_seconds();
                     v.retarget_device(rate, spatial, yaw);
+                    if v.decoder.seek_seconds(cue).is_ok() {
+                        v.reset_processing();
+                    }
+                    super::prime_voice(v, rate);
                 }
                 for ret in &mut state.retiring {
                     ret.voice.retarget_device(rate, spatial, yaw);
@@ -671,9 +722,6 @@ pub(super) fn handle_command(state: &mut MixerState, cmd: Command, ring: &mut Pr
             }
             state.flush_ring.store(true, Ordering::Release);
             state.buffered_frames.store(0, Ordering::Relaxed);
-            if let Some(reply) = acknowledged {
-                let _ = reply.send(true);
-            }
         }
         Command::Shutdown => {
             state.stop_all();

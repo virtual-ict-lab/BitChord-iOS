@@ -17,6 +17,7 @@ struct SmartPlaylist: Codable, Identifiable, Equatable {
     func matches(plays: Int, last: Double?, now: Date, calendar: Calendar = .current) -> Bool {
         guard plays >= minimumPlays else { return false }
         guard recency != .any else { return true }
+        guard (1...365).contains(days) else { return false }
         let cutoff = calendar.date(byAdding: .day, value: -days, to: now) ?? now
         let recent = last.map { $0 >= cutoff.timeIntervalSince1970 * 1000 } ?? false
         return recency == .within ? recent : !recent

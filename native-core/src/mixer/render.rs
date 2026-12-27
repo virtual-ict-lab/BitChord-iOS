@@ -11,11 +11,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 fn diagnostic_stage_signature(state: &MixerState) -> u32 {
-    let primary = if state.transition.as_ref().is_some_and(|t| t.handed_off) {
-        state.incoming.as_ref().or(state.current.as_ref())
-    } else {
-        state.current.as_ref()
-    };
+    let primary = state.session_voice();
     let mut signature = 0u32;
     let mut set = |bit: u32, active: bool| {
         if active {
@@ -220,11 +216,6 @@ pub(super) fn render_available(state: &mut MixerState, ring: &mut Producer<f32>)
                 }
             }
         }
-        for voice in state.current.iter_mut().chain(state.incoming.iter_mut()) {
-            if let Some(error) = voice.decode_error.take() {
-                state.events.source_error(voice.info.source.clone(), error);
-            }
-        }
         if state.playing {
             state.publish_audible_position();
         }
@@ -254,6 +245,13 @@ pub(super) fn render_available(state: &mut MixerState, ring: &mut Producer<f32>)
             }
         }
 
+        // An incoming decoder can fail on its first pull. Deliver its error
+        // before the next fade step can reject or discard that voice.
+        for voice in state.current.iter_mut().chain(state.incoming.iter_mut()) {
+            if let Some(error) = voice.decode_error.take() {
+                state.events.source_error(voice.info.source.clone(), error);
+            }
+        }
         let draining_pipeline = produced == 0 && state.pipeline_tail_frames > 0;
         if produced > 0 {
             // The limiter's look-ahead holds audio in both modes; Enhanced also
@@ -323,11 +321,7 @@ pub(super) fn render_available(state: &mut MixerState, ring: &mut Producer<f32>)
             if publish_diagnostics {
                 if let Ok(mut nerd) = state.nerd.lock() {
                     let mut stages = Vec::new();
-                    let primary = if state.transition.as_ref().is_some_and(|t| t.handed_off) {
-                        state.incoming.as_ref().or(state.current.as_ref())
-                    } else {
-                        state.current.as_ref()
-                    };
+                    let primary = state.session_voice();
                     if let Some(v) = primary {
                         if !v.resampler.passthrough() {
                             stages.push("Rate conversion (libsoxr HQ)".into());

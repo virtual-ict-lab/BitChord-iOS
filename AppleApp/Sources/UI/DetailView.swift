@@ -46,13 +46,13 @@ struct DetailView: View {
     #endif
     @State private var saved = false
     @State private var saving = false
+    @State private var libraryActionRevision = UUID()
     @State private var consumedTokens: Set<String> = []
     @State private var continuation: String?
-    /// Whether a continuation fetch is in flight; the token stays put until it
-    /// succeeds, so this is what keeps duplicate requests out.
-    @State private var loadingMore = false
+    /// Only this task may advance the continuation for the current page.
     @State private var loadMoreTask: Task<Void, Never>?
     @State private var pageRequestID = UUID()
+    @State private var pageAccount: DetailAccount?
     @State private var showingAddSongs = false
     @State private var addedSongsNeedReload = false
     @State private var suggested: [DetailPageModel.SongPayload] = []
@@ -63,8 +63,9 @@ struct DetailView: View {
     @State private var subscribing = false
     @State private var renameTitle = ""
     @State private var renamePresented = false
-    @State private var privacy = "PRIVATE"
     @State private var privacyPresented = false
+    @State private var playlistGeneration: Int64?
+    @State private var editingPlaylist = false
     @State private var canvasURL: URL?
     @State private var canvasFallbackURL: URL?
     @State private var pinned = false
@@ -76,8 +77,14 @@ struct DetailView: View {
     /// `releaseLibrary`) so its save circle reflects the truth without loading
     /// the whole release page up front.
     @State private var latestReleaseLibraryId: String?
+    @State private var latestReleaseBrowseId: String?
+    private struct ReleaseRequest: Equatable {
+        let page: UUID
+        let browseId: String?
+    }
     @State private var latestReleaseSaved = false
     @State private var savingLatestRelease = false
+    @State private var latestReleaseRevision = UUID()
     /// The artist shelf whose "Show all" grid is pushed, if any. A stored value
     /// rather than a NavigationLink in the header, because the header's button
     /// is shared with Library rows that don't push (upstream's
@@ -100,7 +107,7 @@ struct DetailView: View {
 
     var body: some View {
         Group {
-            if loading {
+            if loading || pageAccount?.epoch != auth.sessionEpoch {
                 // The page as it is about to be, from the id alone — the same
                 // kind fallback `kind(of:)` uses when the payload is absent —
                 // so opening a detail moves nothing but the artwork and words
@@ -146,22 +153,23 @@ struct DetailView: View {
         .alert("Rename Playlist", isPresented: $renamePresented) {
             TextField("Title", text: $renameTitle)
             Button("Save") {
-                Task {
-                    _ = await LibraryActions.renamePlaylist(playlistId: browseId, title: renameTitle)
-                }
+                let title = renameTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                Task { await updatePlaylist(.rename(title)) }
             }
+            .disabled(renameTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) {}
         }
         .confirmationDialog("Playlist privacy", isPresented: $privacyPresented, titleVisibility: .visible) {
-            Button("Private") { Task { await setPrivacy("PRIVATE") } }
-            Button("Unlisted") { Task { await setPrivacy("UNLISTED") } }
-            Button("Public") { Task { await setPrivacy("PUBLIC") } }
+            Button("Private") { Task { await updatePlaylist(.privacy("PRIVATE")) } }
+            Button("Unlisted") { Task { await updatePlaylist(.privacy("UNLISTED")) } }
+            Button("Public") { Task { await updatePlaylist(.privacy("PUBLIC")) } }
             Button("Cancel", role: .cancel) {}
         }
         .task(id: auth.sessionEpoch) {
+            guard !Task.isCancelled else { return }
             showingAddSongs = false; addedSongsNeedReload = false
-            page = nil; continuation = nil; headerArt = nil
-            saving = false; subscribing = false; subscriptionOverride = nil
+            renamePresented = false; privacyPresented = false; renameTitle = ""
+            resetAccountIfNeeded()
             pinned = PlaylistPinning.pinnedIds().contains(browseId)
             await load()
         }
@@ -282,7 +290,7 @@ struct DetailView: View {
                         latestReleaseCard(card)
                             .padding(.horizontal, 16)
                             .padding(.bottom, 10)
-                            .task(id: card.browseId) {
+                            .task(id: ReleaseRequest(page: pageRequestID, browseId: card.browseId)) {
                                 await loadLatestReleaseLibrary(card)
                             }
                     }
@@ -724,7 +732,9 @@ struct DetailView: View {
                         activeColor: tint.accent,
                         disabled: subscribing
                     ) {
-                        Task { await toggleSubscription(subscription, artistName: page.title) }
+                        Task { [account = pageAccount] in
+                            await toggleSubscription(subscription, artistName: page.title, account: account)
+                        }
                     }
                 }
 
@@ -774,7 +784,7 @@ struct DetailView: View {
                         activeColor: tint.accent,
                         disabled: saving
                     ) {
-                        Task { await toggleSave(page) }
+                        Task { [account = pageAccount] in await toggleSave(page, account: account) }
                     }
                 }
 
@@ -868,7 +878,9 @@ struct DetailView: View {
                     renameTitle = page.title
                     renamePresented = true
                 }
-                Button("Privacy: \(privacy.capitalized)") {
+                // The page payload does not give us an authoritative privacy
+                // setting. Never present a public playlist as private.
+                Button("Playlist Privacy…") {
                     privacyPresented = true
                 }
                 Button("Remove Duplicates") {
@@ -882,19 +894,25 @@ struct DetailView: View {
     }
 
     private func confirmDelete(_ page: DetailPageModel) {
+        guard let generation = editableGeneration else { return }
         toast.requestConfirmation(ConfirmationRequest(
             title: "Delete this playlist?",
             message: "“\(page.title)” will be removed from your YouTube Music account. This cannot be undone.",
             confirm: "Delete Playlist"
         ) {
-            Task { await deletePlaylist(page) }
+            Task { await deletePlaylist(page, generation: generation) }
         })
     }
 
     /// Deletes an owned playlist and leaves the dead page behind it.
-    private func deletePlaylist(_ page: DetailPageModel) async {
-        if let failure = await LibraryActions.deletePlaylist(playlistId: browseId) {
-            toast.show("Couldn't delete it — \(failure)", kind: .failure)
+    private func deletePlaylist(_ page: DetailPageModel, generation: Int64) async {
+        guard generation == editableGeneration else { return }
+        editingPlaylist = true
+        defer { if generation == playlistGeneration { editingPlaylist = false } }
+        let failure = await LibraryActions.deletePlaylist(playlistId: browseId)
+        guard generation == PageSession.generation(), !Task.isCancelled else { return }
+        if failure != nil {
+            toast.show("Couldn’t confirm playlist changes. Check your library before trying again.", kind: .failure)
             return
         }
         NotificationCenter.default.post(name: .libraryPlaylistsChanged, object: nil)
@@ -1132,7 +1150,7 @@ struct DetailView: View {
             // The save circle is a sibling of the link, never inside its label:
             // a Button nested in a NavigationLink label is unreliable (the tap
             // opens the release or is swallowed), so the circle sits beside it.
-            if auth.signedIn, latestReleaseLibraryId != nil {
+            if auth.signedIn, latestReleaseBrowseId == card.browseId, latestReleaseLibraryId != nil {
                 CircleIconButton(
                     icon: Image(systemName: latestReleaseSaved ? "checkmark" : "plus"),
                     label: latestReleaseSaved ? "Remove from Library" : "Add to Library",
@@ -1140,7 +1158,9 @@ struct DetailView: View {
                     active: latestReleaseSaved,
                     disabled: savingLatestRelease
                 ) {
-                    Task { await toggleLatestReleaseSave() }
+                    Task { [account = pageAccount, pid = latestReleaseLibraryId] in
+                        await toggleLatestReleaseSave(pid: pid, account: account)
+                    }
                 }
             }
         }
@@ -1236,7 +1256,7 @@ struct DetailView: View {
                         }
                     }
                     .onMove { source, dest in
-                        Task { await reorder(from: source, to: dest) }
+                        Task { await reorder(from: source, to: dest, displayed: page) }
                     }
                 }
                 .listStyle(.plain)
@@ -1411,12 +1431,46 @@ struct DetailView: View {
         return (credit, meta)
     }
 
+    private struct DetailAccount: Equatable {
+        let epoch: Int
+        let generation: Int64
+    }
+
+    private var currentAccount: DetailAccount {
+        DetailAccount(epoch: auth.sessionEpoch, generation: PageSession.generation())
+    }
+
+    private func resetAccountIfNeeded() {
+        let account = currentAccount
+        guard pageAccount != account else { return }
+        cancelPaging()
+        pageAccount = account
+        playlistGeneration = nil
+        editingPlaylist = false
+        page = nil
+        continuation = nil
+        headerArt = nil
+        suggested = []
+        consumedTokens.removeAll()
+        saved = false
+        saving = false
+        subscribing = false
+        subscriptionOverride = nil
+        latestReleaseBrowseId = nil
+        latestReleaseLibraryId = nil
+        latestReleaseSaved = false
+        savingLatestRelease = false
+    }
+
     private func load(force: Bool = false) async {
+        guard !Task.isCancelled, pageAccount == currentAccount else { return }
+        cancelPaging()
         let request = UUID(); pageRequestID = request
-        let generation = PageSession.generation()
+        let account = currentAccount
+        // A refresh can return older library state after a successful save.
+        let actionRevision = saving || subscribing ? nil : libraryActionRevision
         loading = page == nil
         error = nil
-        subscriptionOverride = nil
         // Offline-first: a collection saved to this device opens from the
         // store before the network answers, and the network replaces it only
         // when it succeeds (upstream e99edae0). Without this, a saved
@@ -1434,28 +1488,33 @@ struct DetailView: View {
         do {
             if browseId.hasPrefix("UC") {
                 let result = try await InnertubeDetail.shared.browseArtist(browseId: browseId, force: force)
-                guard generation == PageSession.generation(), pageRequestID == request, !Task.isCancelled else { return }
+                guard account == currentAccount, pageRequestID == request, !Task.isCancelled else { return }
                 page = applyingPlaylistEdits(result)
                 if page?.songs.isEmpty == true {
                     let result = try await InnertubeDetail.shared.browse(browseId: browseId, force: force)
-                guard generation == PageSession.generation(), pageRequestID == request, !Task.isCancelled else { return }
-                page = applyingPlaylistEdits(result)
+                    guard account == currentAccount, pageRequestID == request, !Task.isCancelled else { return }
+                    page = applyingPlaylistEdits(result)
                 }
             } else {
                 let result = try await InnertubeDetail.shared.browse(browseId: browseId, force: force)
-                guard generation == PageSession.generation(), pageRequestID == request, !Task.isCancelled else { return }
+                guard account == currentAccount, pageRequestID == request, !Task.isCancelled else { return }
                 page = applyingPlaylistEdits(result)
             }
-            saved = page?.librarySaved ?? false
+            cancelPaging()
+            if actionRevision == libraryActionRevision {
+                saved = page?.librarySaved ?? false
+                subscriptionOverride = nil
+            }
+            playlistGeneration = page?.playlistOwned == true ? account.generation : nil
             consumedTokens.removeAll()
             continuation = page?.continuation
             suggested = page?.suggestedSongs ?? []
         } catch {
-            guard generation == PageSession.generation(), pageRequestID == request, !Task.isCancelled else { return }
+            guard account == currentAccount, pageRequestID == request, !Task.isCancelled else { return }
             AuthController.reportIfSessionExpired(error)
             if page == nil { self.error = error.localizedDescription }
         }
-        guard generation == PageSession.generation(), pageRequestID == request, !Task.isCancelled else { return }
+        guard account == currentAccount, pageRequestID == request, !Task.isCancelled else { return }
         loading = false
         mirrorPlaybackContext()
         if error == nil { await DownloadStore.shared.syncIfOwned(browseId: browseId) }
@@ -1466,19 +1525,14 @@ struct DetailView: View {
         page?.playlistOwned != true && controller.ownsPlaybackContextWindow(browseId)
     }
 
-    private func loadMore() async {
+    private func loadMore(request: UUID, account: DetailAccount) async {
         // The token is kept until a page actually arrives, because it is what the
         // retry and the "12+ songs" count both read. Clearing it before the await
-        // made a slow page — and a failed one for ever — look like the end of the
-        // playlist. `loadingMore` is what stops the last row asking twice.
-        guard !loadingMore, !playbackOwnsPaging else { return }
-        loadingMore = true
-        defer { loadingMore = false }
-        let generation = PageSession.generation()
-        let request = pageRequestID
+        // made a slow page look like the end of the playlist.
+        guard request == pageRequestID, account == currentAccount, !playbackOwnsPaging else { return }
         while let token = continuation, !token.isEmpty, !Task.isCancelled {
             guard let extra = try? await InnertubeDetail.shared.more(token: token),
-                  generation == PageSession.generation(), !Task.isCancelled, continuation == token,
+                  account == currentAccount, !Task.isCancelled, continuation == token,
                   pageRequestID == request, !playbackOwnsPaging, var page else { return }
             var known = Set(page.songs.map(\.playlistItemID))
             let additions = extra.songs.filter { known.insert($0.playlistItemID).inserted }
@@ -1492,20 +1546,26 @@ struct DetailView: View {
     }
 
     private func requestMoreIfNeeded() {
-        guard !playbackOwnsPaging, loadMoreTask == nil else { return }
+        guard !playbackOwnsPaging, loadMoreTask == nil, let account = pageAccount,
+              account == currentAccount else { return }
+        let request = pageRequestID
         loadMoreTask = Task { @MainActor in
-            await loadMore()
-            loadMoreTask = nil
+            await loadMore(request: request, account: account)
+            // Handoff or reload may already have installed the next page's task.
+            if !Task.isCancelled, request == pageRequestID { loadMoreTask = nil }
         }
+    }
+
+    private func cancelPaging() {
+        loadMoreTask?.cancel()
+        loadMoreTask = nil
     }
 
     /// Playback becomes the sole owner of paging once this page starts a
     /// context. Cancelling an in-flight view request leaves the token intact;
     /// the controller takes that token and mirrors completed pages back here.
     private func handoffContinuation(_ page: DetailPageModel) -> String? {
-        loadMoreTask?.cancel()
-        loadMoreTask = nil
-        loadingMore = false
+        cancelPaging()
         return continuation
     }
 
@@ -1538,12 +1598,12 @@ struct DetailView: View {
         return page
     }
 
-    private func toggleSave(_ page: DetailPageModel) async {
-        guard let pid = page.libraryPlaylistId else { return }
-        guard !saving else { return }
-        let generation = PageSession.generation()
+    private func toggleSave(_ page: DetailPageModel, account: DetailAccount?) async {
+        guard !saving, !Task.isCancelled, auth.signedIn, let account, account == pageAccount, account == currentAccount,
+              let pid = page.libraryPlaylistId, pid == self.page?.libraryPlaylistId else { return }
+        libraryActionRevision = UUID()
         saving = true
-        defer { saving = false }
+        defer { if account == pageAccount { saving = false } }
         let wasSaved = saved
         let next = !wasSaved
         // Optimistic, like the subscribe button beside it: flip now so the
@@ -1551,7 +1611,7 @@ struct DetailView: View {
         // Waiting on the network made the two library toggles disagree in feel.
         saved = next
         let failure = await LibraryActions.ratePlaylist(playlistId: pid, saved: next)
-        guard generation == PageSession.generation(), !Task.isCancelled else { return }
+        guard account == currentAccount, pid == self.page?.libraryPlaylistId, !Task.isCancelled else { return }
         if let failure {
             saved = wasSaved
             toast.show("Couldn’t update library: \(failure)", kind: .failure)
@@ -1562,41 +1622,55 @@ struct DetailView: View {
     /// the same way upstream's `releaseLibraryState(browseId)` does. The full
     /// page is cached, so this costs nothing extra if the release is opened.
     private func loadLatestReleaseLibrary(_ card: ShelfCard) async {
-        guard let browseId = card.browseId, !browseId.isEmpty else { return }
-        let generation = PageSession.generation()
+        guard !Task.isCancelled, let account = pageAccount, account == currentAccount else { return }
+        if latestReleaseBrowseId != card.browseId {
+            latestReleaseRevision = UUID()
+            latestReleaseBrowseId = card.browseId
+            latestReleaseLibraryId = nil
+            latestReleaseSaved = false
+            savingLatestRelease = false
+        }
+        guard !savingLatestRelease, let browseId = card.browseId, !browseId.isEmpty else { return }
         let request = pageRequestID
+        let revision = latestReleaseRevision
         guard let result = try? await InnertubeDetail.shared.browse(browseId: browseId, force: false),
-              generation == PageSession.generation(), pageRequestID == request, !Task.isCancelled else { return }
+              account == currentAccount, pageRequestID == request, latestReleaseBrowseId == browseId,
+              !savingLatestRelease, revision == latestReleaseRevision, !Task.isCancelled else { return }
         latestReleaseLibraryId = result.libraryPlaylistId
         latestReleaseSaved = result.librarySaved ?? false
     }
 
-    private func toggleLatestReleaseSave() async {
-        guard let pid = latestReleaseLibraryId, !savingLatestRelease else { return }
-        let generation = PageSession.generation()
+    private func toggleLatestReleaseSave(pid: String?, account: DetailAccount?) async {
+        guard !savingLatestRelease, !Task.isCancelled, auth.signedIn,
+              let account, account == pageAccount, account == currentAccount,
+              let pid, pid == latestReleaseLibraryId else { return }
+        let revision = UUID()
+        latestReleaseRevision = revision
         savingLatestRelease = true
-        defer { savingLatestRelease = false }
+        defer { if account == pageAccount, revision == latestReleaseRevision { savingLatestRelease = false } }
         let wasSaved = latestReleaseSaved
         let next = !wasSaved
         latestReleaseSaved = next
         let failure = await LibraryActions.ratePlaylist(playlistId: pid, saved: next)
-        guard generation == PageSession.generation(), !Task.isCancelled else { return }
+        guard account == currentAccount, revision == latestReleaseRevision, !Task.isCancelled else { return }
         if let failure {
             latestReleaseSaved = wasSaved
             toast.show("Couldn’t update library: \(failure)", kind: .failure)
         }
     }
 
-    private func toggleSubscription(_ subscription: ArtistSubscriptionPayload, artistName: String) async {
-        guard !subscribing else { return }
-        let generation = PageSession.generation()
+    private func toggleSubscription(_ subscription: ArtistSubscriptionPayload, artistName: String, account: DetailAccount?) async {
+        guard !subscribing, !Task.isCancelled, auth.signedIn, let account, account == pageAccount, account == currentAccount,
+              page?.subscription?.channelId == subscription.channelId else { return }
+        libraryActionRevision = UUID()
         subscribing = true
-        defer { subscribing = false }
+        defer { if account == pageAccount { subscribing = false } }
         let wasSubscribed = subscriptionOverride ?? subscription.subscribed
         let next = !wasSubscribed
         subscriptionOverride = next
         let failure = await LibraryActions.setSubscribed(channelId: subscription.channelId, subscribed: next)
-        guard generation == PageSession.generation(), !Task.isCancelled else { return }
+        guard account == currentAccount, page?.subscription?.channelId == subscription.channelId,
+              !Task.isCancelled else { return }
         if let failure {
             subscriptionOverride = wasSubscribed
             toast.show("Couldn’t update subscription: \(failure)", kind: .failure)
@@ -1605,33 +1679,85 @@ struct DetailView: View {
         }
     }
 
-    private func setPrivacy(_ value: String) async {
-        privacy = value
-        _ = await LibraryActions.setPlaylistPrivacy(playlistId: browseId, privacy: value)
+    private var editableGeneration: Int64? {
+        guard !editingPlaylist, auth.signedIn, page?.playlistOwned == true,
+              playlistGeneration == PageSession.generation() else { return nil }
+        return playlistGeneration
+    }
+
+    private enum PlaylistChange { case rename(String), privacy(String) }
+
+    private func updatePlaylist(_ change: PlaylistChange) async {
+        guard let generation = editableGeneration else { return }
+        editingPlaylist = true
+        defer { if generation == playlistGeneration { editingPlaylist = false } }
+        let failure: String?
+        switch change {
+        case .rename(let title):
+            failure = await LibraryActions.renamePlaylist(playlistId: browseId, title: title)
+        case .privacy(let value):
+            failure = await LibraryActions.setPlaylistPrivacy(playlistId: browseId, privacy: value)
+        }
+        guard generation == PageSession.generation(), !Task.isCancelled else { return }
+        if failure != nil {
+            toast.show("Couldn’t confirm playlist changes. Check your library before trying again.", kind: .failure)
+        }
+        NotificationCenter.default.post(name: .libraryPlaylistsChanged,
+                                        object: Set([PlaylistEdits.canonicalID(browseId)]))
     }
 
     private func removeDuplicates(_ page: DetailPageModel) async {
-        let generation = PageSession.generation()
+        guard let generation = editableGeneration else { return }
+        editingPlaylist = true
+        defer { if generation == playlistGeneration { editingPlaylist = false } }
         let pairs = page.songs.compactMap { song -> (setVideoId: String, videoId: String)? in
             guard let setVideoId = song.setVideoId else { return nil }
             return (setVideoId, song.videoId)
         }
         let failure = await LibraryActions.removeDuplicates(playlistId: browseId, songs: pairs)
-        guard generation == PageSession.generation(), !Task.isCancelled, failure == nil else { return }
+        guard generation == PageSession.generation(), !Task.isCancelled else { return }
+        if failure != nil {
+            toast.show("Couldn’t confirm playlist changes. Check your library before trying again.", kind: .failure)
+        }
         // Each successful server removal is already recorded, including a
         // partial batch. Never overwrite a newer page with this old snapshot.
         if let current = self.page { self.page = applyingPlaylistEdits(current) }
     }
 
-    private func reorder(from source: IndexSet, to dest: Int) async {
-        guard var page else { return }
-        page.songs.move(fromOffsets: source, toOffset: dest)
-        self.page = page
-        guard let from = source.first else { return }
+    private func reorder(from source: IndexSet, to dest: Int, displayed: DetailPageModel) async {
+        // A drag can finish after a removal or reload. An index is only valid
+        // for the exact list of occurrences from which the drag started.
+        guard let generation = editableGeneration, var updated = page,
+              source.count == 1, let from = source.first, updated.songs.indices.contains(from),
+              (0...updated.songs.count).contains(dest),
+              updated.songs.map(\.playlistItemID) == displayed.songs.map(\.playlistItemID),
+              let setVideoId = updated.songs[from].setVideoId, !setVideoId.isEmpty else {
+            toast.show("The playlist changed. Check again.", kind: .failure)
+            return
+        }
         let movedIndex = dest > from ? dest - 1 : dest
-        guard page.songs.indices.contains(movedIndex), let setVideoId = page.songs[movedIndex].setVideoId else { return }
-        let successor = page.songs.indices.contains(movedIndex + 1) ? page.songs[movedIndex + 1].setVideoId : nil
-        _ = await LibraryActions.movePlaylistItem(playlistId: browseId, setVideoId: setVideoId, successorSetVideoId: successor)
+        guard movedIndex != from else { return }
+        let original = updated
+        let moved = updated.songs.remove(at: from)
+        updated.songs.insert(moved, at: movedIndex)
+        let hasSuccessor = updated.songs.indices.contains(movedIndex + 1)
+        let successor = hasSuccessor ? updated.songs[movedIndex + 1].setVideoId : nil
+        // A missing successor tells the service to append to the entire list.
+        guard hasSuccessor ? successor?.isEmpty == false : continuation == nil else {
+            toast.show("The playlist changed. Check again.", kind: .failure)
+            return
+        }
+        editingPlaylist = true
+        defer { if generation == playlistGeneration { editingPlaylist = false } }
+        let request = pageRequestID
+        page = updated
+        let failure = await LibraryActions.movePlaylistItem(playlistId: browseId, setVideoId: setVideoId,
+                                                            successorSetVideoId: successor)
+        guard generation == PageSession.generation(), !Task.isCancelled, failure != nil else { return }
+        if pageRequestID == request, page?.songs.map(\.playlistItemID) == updated.songs.map(\.playlistItemID) {
+            page = original
+        }
+        toast.show("Couldn’t confirm playlist changes. Check your library before trying again.", kind: .failure)
     }
 
     private func loadCanvas(_ page: DetailPageModel) async {

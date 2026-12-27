@@ -16,6 +16,11 @@ object LrcLib {
     private const val BASE = "https://lrclib.net/api"
     private const val AGENT = "BitChord (https://github.com/bitchord)"
     private const val MIN_GAP_MS = 4_000L
+    // Repeated stamps expand a single line into multiple complete timelines.
+    // Bound the expanded representation, including the word ranges that the
+    // normalizer copies. A multi-hour recording still fits this budget.
+    private const val MAX_EVENTS = 100_000
+    private const val MAX_EXPANDED_CHARS = 8 * 1024 * 1024
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
@@ -109,24 +114,37 @@ object LrcLib {
 
     internal fun parseLrc(lrc: String): List<LyricLineDto> {
         var offsetMs = 0L
+        var eventsLeft = MAX_EVENTS
+        var charsLeft = MAX_EXPANDED_CHARS
         val rows = mutableListOf<LyricLineDto>()
         lrc.lineSequence().forEach { raw ->
             OFFSET.find(raw)?.let { match ->
-                offsetMs = match.groupValues[1].toLongOrNull() ?: 0L
+                offsetMs = match.groupValues[1].toIntOrNull()?.toLong() ?: 0L
                 return@forEach
             }
-            val stamps = STAMP.findAll(raw).toList()
+            val stamps = STAMP.findAll(raw).take(eventsLeft + 1).toList()
             if (stamps.isEmpty()) return@forEach
+            if (stamps.size > eventsLeft) return emptyList()
             val body = raw.replace(STAMP, "").trim()
-            val parsedWords = parseWordRuns(body)
+            if (body.length > charsLeft / stamps.size) return emptyList()
+            charsLeft -= body.length * stamps.size
+            val text = body.replace(WORD_STAMP, "").trim()
+            val maxWords = eventsLeft / stamps.size - 1
+            val words = parseWordRuns(body, maxWords) ?: return emptyList()
+            eventsLeft -= stamps.size * (words.size + 1)
+            // Inline word times are absolute for the first occurrence. Move
+            // their entire span with each repeated line before clipping at zero.
+            val firstStamp = msOf(stamps.first())
             stamps.forEach { stamp ->
+                val time = msOf(stamp) + offsetMs
+                val shift = time - firstStamp
                 rows += LyricLineDto(
-                    timeMs = (msOf(stamp) + offsetMs).coerceAtLeast(0L),
-                    text = body.replace(WORD_STAMP, "").trim(),
-                    words = parsedWords.map { word ->
+                    timeMs = time.coerceAtLeast(0L),
+                    text = text,
+                    words = if (shift == 0L || words.isEmpty()) words else words.map { word ->
                         word.copy(
-                            startMs = (word.startMs + offsetMs).coerceAtLeast(0L),
-                            endMs = (word.endMs + offsetMs).coerceAtLeast(0L),
+                            startMs = (word.startMs + shift).coerceAtLeast(0L),
+                            endMs = (word.endMs + shift).coerceAtLeast(0L),
                         )
                     },
                 )
@@ -161,8 +179,12 @@ object LrcLib {
         return LyricsMatching.normalize(normalized)
     }
 
-    private fun parseWordRuns(body: String): List<LyricWordDto> {
-        val marks = WORD_STAMP.findAll(body).toList()
+    internal fun hasLineStamp(text: String): Boolean = STAMP.containsMatchIn(text)
+
+    private fun parseWordRuns(body: String, maxWords: Int): List<LyricWordDto>? {
+        // Allow one trailing end marker with no text of its own.
+        val marks = WORD_STAMP.findAll(body).take(maxWords + 2).toList()
+        if (marks.size > maxWords + 1) return null
         if (marks.isEmpty()) return emptyList()
         val runs = marks.mapIndexed { index, mark ->
             val until = marks.getOrNull(index + 1)?.range?.first ?: body.length
@@ -172,7 +194,7 @@ object LrcLib {
             if (text.isBlank()) return@mapIndexedNotNull null
             val endMs = runs.getOrNull(index + 1)?.first ?: startMs
             LyricWordDto(startMs = startMs, endMs = maxOf(endMs, startMs), text = text.trim())
-        }
+        }.takeIf { it.size <= maxWords }
     }
 
     private fun msOf(mark: MatchResult): Long {

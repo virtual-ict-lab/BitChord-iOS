@@ -11,8 +11,8 @@ enum AuthStore {
     private static let account = "ytmusic.cookie"
     private static let sharedAccount = "ytmusic.session.shared"
 
-    static var cookie: String? {
-        get { Keychain.get(account) }
+    static var legacyCookie: (value: String?, available: Bool) {
+        Keychain.read(account)
     }
 
     @discardableResult
@@ -30,8 +30,9 @@ enum AuthStore {
     @discardableResult
     static func clear() -> Bool { Keychain.clear(account) }
 
-    static var sharedSession: SharedSessionCredential? {
-        SharedSessionCredential.decode(Keychain.getSynchronizable(sharedAccount))
+    static var sharedSession: (offer: SharedSessionCredential?, available: Bool) {
+        let item = Keychain.readSynchronizable(sharedAccount)
+        return (SharedSessionCredential.decode(item.value), item.available)
     }
 
     @discardableResult

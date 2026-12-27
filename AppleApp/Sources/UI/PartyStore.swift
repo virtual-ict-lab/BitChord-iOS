@@ -6,6 +6,13 @@ extension Notification.Name {
     static let partyMembershipDidChange = Notification.Name("BitChordPartyMembershipDidChange")
 }
 
+/// Keep the address and the preview together across sheet transitions.
+struct PartyJoinPreview {
+    let preview: PartyPreview
+    let address: String
+    let explicitServer: Bool
+}
+
 enum PartyFailureMessage: Equatable {
     case catalog(String)
     case server(String)
@@ -175,6 +182,7 @@ final class PartyStore {
 
     private func refreshPartySnapshot() {
         let coordinator = PartyCoordinator.shared
+        if let choice = coordinator.server.value as? ServerChoice, choice !== server { server = choice }
         let membership = coordinator.membership
         let snapshot = coordinator.session.current
         guard coordinator.membership === membership else { return }
@@ -216,7 +224,10 @@ final class PartyStore {
     }
 
     /// True when the listener or the build has provided a party server.
-    var hasServer: Bool { !PartyCoordinator.shared.defaultServer().isEmpty }
+    var hasServer: Bool {
+        let address = PartyCoordinator.shared.defaultServer()
+        return !address.isEmpty && serverProblem(address) == nil
+    }
 
     /// The party code, or empty when this device is not in one.
     ///
@@ -302,6 +313,14 @@ final class PartyStore {
     /// Whether an address is usable, and what is wrong with it if not.
     func serverProblem(_ raw: String) -> String? { PartyCoordinator.shared.serverProblem(raw: raw) }
 
+    func testServer(_ address: String) async -> ServerChoice? {
+        await withCheckedContinuation { continuation in
+            PartyCoordinator.shared.testServer(address: address) { choice, _ in
+                continuation.resume(returning: choice)
+            }
+        }
+    }
+
     func resolveServer() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             PartyCoordinator.shared.resolveServer { _ in
@@ -315,16 +334,18 @@ final class PartyStore {
 
     // MARK: - Joining and leaving
 
-    func create(nickname: String, autoplay: Bool) async throws {
+    func create(nickname: String, autoplay: Bool, maxMembers: Int32 = 5) async throws {
+        try Task.checkCancellation()
         setNickname(nickname)
         failure = nil
-        _ = try await createMembership(nickname: nickname, autoplay: autoplay)
+        _ = try await createMembership(nickname: nickname, autoplay: autoplay, maxMembers: maxMembers)
     }
 
-    func join(code: String, nickname: String) async throws {
+    func join(code: String, nickname: String, expectedServer: String) async throws {
+        try Task.checkCancellation()
         setNickname(nickname)
         do {
-            _ = try await joinMembership(code: code, nickname: nickname)
+            _ = try await joinMembership(code: code, nickname: nickname, expectedServer: expectedServer)
             failure = nil
         } catch {
             failure = Self.describe(error)
@@ -333,6 +354,7 @@ final class PartyStore {
     }
 
     func joinInvite(link: String, nickname: String) async throws {
+        try Task.checkCancellation()
         setNickname(nickname)
         do {
             _ = try await joinInviteMembership(link: link, nickname: nickname)
@@ -347,13 +369,15 @@ final class PartyStore {
     ///
     /// Both doors in — a tapped link and six characters typed — come through here, so
     /// what the listener agrees to is the same picture either way.
-    func preview(code: String, server: String? = nil) async throws -> PartyPreview {
+    func preview(code: String, server: String? = nil) async throws -> PartyJoinPreview {
         // The awaiting view may start its next lookup before the publish callback is delivered.
         defer { syncBusyFromCoordinator() }
-        let value = try await previewParty(code: code, server: server)
+        try Task.checkCancellation()
+        let address = server ?? PartyCoordinator.shared.defaultServer()
+        let value = try await previewParty(code: code, server: address)
         try Task.checkCancellation()
         failure = nil
-        return value
+        return PartyJoinPreview(preview: value, address: address, explicitServer: server != nil)
     }
 
     func leave() async {
@@ -445,9 +469,9 @@ final class PartyStore {
 /// Each resumes exactly once and never resumes with a failure: the caller catches, and
 /// `describe` is given the error to turn into a sentence.
 
-private func createMembership(nickname: String, autoplay: Bool) async throws -> PartyMembership {
+private func createMembership(nickname: String, autoplay: Bool, maxMembers: Int32) async throws -> PartyMembership {
     try await withCheckedThrowingContinuation { continuation in
-        PartyCoordinator.shared.create(nickname: nickname, autoplay: autoplay) { value, error in
+        PartyCoordinator.shared.create(nickname: nickname, autoplay: autoplay, maxMembers: maxMembers) { value, error in
             if let error { continuation.resume(throwing: error) }
             else if let value { continuation.resume(returning: value) }
             else { continuation.resume(throwing: PartyStoreError.noValue) }
@@ -455,9 +479,9 @@ private func createMembership(nickname: String, autoplay: Bool) async throws -> 
     }
 }
 
-private func joinMembership(code: String, nickname: String) async throws -> PartyMembership {
+private func joinMembership(code: String, nickname: String, expectedServer: String) async throws -> PartyMembership {
     try await withCheckedThrowingContinuation { continuation in
-        PartyCoordinator.shared.join(code: code, nickname: nickname) { value, error in
+        PartyCoordinator.shared.join(code: code, nickname: nickname, expectedServer: expectedServer) { value, error in
             if let error { continuation.resume(throwing: error) }
             else if let value { continuation.resume(returning: value) }
             else { continuation.resume(throwing: PartyStoreError.noValue) }
@@ -523,6 +547,17 @@ enum PartyAccountCache {
     }
 }
 
+/// Artwork supplied by a party is remote media. Never interpret it as a
+/// local-library reference, file URL or URL containing user credentials.
+enum PartyArtwork {
+    static func url(_ raw: String?) -> URL? {
+        guard let raw, let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http", url.host?.isEmpty == false,
+              url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+}
+
 extension QueueEntry {
     /// This queue entry as the party describes a track.
     ///
@@ -536,7 +571,7 @@ extension QueueEntry {
             videoId: videoId,
             title: title,
             artist: artist,
-            thumbnailUrl: presenceArtworkURL.flatMap { $0.hasPrefix("https://") ? $0 : nil },
+            thumbnailUrl: PartyArtwork.url(presenceArtworkURL).flatMap { $0.scheme == "https" ? $0.absoluteString : nil },
             durationMs: durationMilliseconds.map { KotlinLong(value: $0) },
             fromAutoplay: fromAutoplay
         )
@@ -555,7 +590,7 @@ extension QueueEntry {
             title: track.title,
             artist: track.artist,
             source: "yt:" + track.videoId,
-            thumbnailUrl: track.thumbnailUrl,
+            thumbnailUrl: PartyArtwork.url(track.thumbnailUrl)?.absoluteString,
             durationText: nil,
             albumName: nil,
             artworkData: nil,

@@ -4,6 +4,7 @@ import com.music.bitchord.data.DebugLog
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.sources.addon.AddonClient
 import com.music.bitchord.data.sources.addon.AddonNotFound
+import com.music.bitchord.data.sources.addon.AddonRefresh
 import com.music.bitchord.data.sources.addon.AddonStream
 import com.music.bitchord.data.sources.addon.AddonTrack
 import com.music.bitchord.data.sources.addon.AddonUnavailable
@@ -18,9 +19,10 @@ import com.music.bitchord.data.sources.addon.AddonUnavailable
  * as specified, which is a small amount of code precisely because the server does
  * the work.
  */
-class AddonSource(override val config: SourceConfig) : MusicSource, ConfigBacked {
+class AddonSource internal constructor(override val config: SourceConfig, sessions: AddonRefresh) : MusicSource, ConfigBacked {
+    constructor(config: SourceConfig) : this(config, AddonRefresh())
 
-    private val client = AddonClient(SourceRegistry.baseUrlOf(config), config.refreshUrl.takeIf { config.refreshEnabled })
+    private val client = AddonClient(SourceRegistry.baseUrlOf(config), config.refreshUrl.takeIf { config.refreshEnabled }, sessions)
 
     /** The manifest's policy flags, once read; the manifest call is cached anyway. */
     private suspend fun manifestFlags() = client.manifest().getOrNull()
@@ -45,6 +47,7 @@ class AddonSource(override val config: SourceConfig) : MusicSource, ConfigBacked
      * correct.
      */
     override suspend fun health(): SourceHealth {
+        if (!config.isComplete) return SourceHealth.Rejected("Check the source address and renewal link.")
         val manifest = client.manifest()
         manifest.exceptionOrNull()?.let { failure ->
             return when (failure) {
@@ -94,14 +97,14 @@ class AddonSource(override val config: SourceConfig) : MusicSource, ConfigBacked
             // A miss is not worth a line; anything else is, because this is the
             // only place that knows why an addon did not answer.
             if (failure !is AddonNotFound) {
-                DebugLog.w("${config.displayName} search failed: ${failure.message}")
+                DebugLog.w("Addon search failed", failure)
             }
             return emptyList()
         }
         return result.getOrDefault(emptyList())
             .asRows()
             .sortedByDescending { it.rank(request) }
-            .take(limit)
+            .take(limit.coerceAtLeast(0))
             .map { it.toSong(config.id) }
     }
 
@@ -110,7 +113,7 @@ class AddonSource(override val config: SourceConfig) : MusicSource, ConfigBacked
         val result = client.stream(trackId, request.tier)
         result.exceptionOrNull()?.let { failure ->
             if (failure !is AddonNotFound) {
-                DebugLog.w("${config.displayName} stream failed: ${failure.message}")
+                DebugLog.w("Addon stream failed", failure)
             }
             // A null return is a *miss*, not an error, and lets the resolver move
             // to the next source without recording a failure against this one.
@@ -168,7 +171,7 @@ internal data class AddonRow(
         val losslessRow = lossless || codec?.lowercase() in LOSSLESS_CODECS
         return when {
             request is StreamRequest.Lossless -> if (losslessRow) 10_000 else kbps ?: 0
-            losslessRow && request !is StreamRequest.Capped -> 10_000 + (kbps ?: 0)
+            losslessRow && request !is StreamRequest.Capped -> 10_000 + (kbps ?: 0).coerceAtMost(Int.MAX_VALUE - 10_000)
             else -> kbps ?: 0
         }
     }
@@ -196,7 +199,7 @@ internal fun AddonTrack.asRow(): AddonRow = AddonRow(
     artist = artist,
     album = album,
     durationSec = effectiveDurationSec,
-    artworkUrl = effectiveArtworkUrl,
+    artworkUrl = effectiveArtworkUrl?.takeIf { sourceUrl(it) != null },
     codec = effectiveCodec,
     kbps = bitrateKbps,
     sampleRateHz = sampleRateHz,
@@ -205,7 +208,8 @@ internal fun AddonTrack.asRow(): AddonRow = AddonRow(
     lossless = claimsLossless,
 )
 
-private fun List<AddonTrack>.asRows(): List<AddonRow> = map { it.asRow() }
+private fun List<AddonTrack>.asRows(): List<AddonRow> =
+    filter { it.id.isNotBlank() && it.title.isNotBlank() }.map { it.asRow() }
 
 /**
  * The stream an addon answered with, as this side's own type.
@@ -220,7 +224,7 @@ internal fun AddonStream.toSourceStream(
     request: StreamRequest,
 ): SourceStream? {
     // Decline encrypted answers so the resolver can try the next source.
-    if (url.isBlank() || isEncrypted) return null
+    if (isEncrypted || sourceUrl(url) == null || !validStreamHeaders(url, headers)) return null
     val claimedCodec = effectiveCodec?.lowercase()
     val claimedLossless = claimedCodec != null && claimedCodec in LOSSLESS_CODECS
     val servedKbps = effectiveBitrateKbps ?: 0

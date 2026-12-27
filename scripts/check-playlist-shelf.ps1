@@ -13,7 +13,7 @@ try {
     'package com.music.bitchord.data.settings; object AppSettings { object convertVideoToAudio { val value = false } }' |
         Set-Content -Encoding utf8 $stub
     $cp = (Get-ChildItem -LiteralPath $GradleLib -File | Where-Object {
-        $_.Name -match '^(kotlin-stdlib-|kotlinx-serialization-|annotations-)'
+        $_.Extension -eq '.jar' -and $_.Name -match '^(kotlin-stdlib-|kotlinx-serialization-|annotations-)'
     }).FullName -join [IO.Path]::PathSeparator
     $jar = Join-Path $scratch 'checks.jar'
     & $Java -cp "$GradleLib/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -classpath $cp -d $jar `

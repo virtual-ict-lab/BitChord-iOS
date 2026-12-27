@@ -30,7 +30,7 @@ object SpotifyCanvas {
     private data class TrackHit(val uri: String, val title: String, val artist: String, val album: String?)
 
     suspend fun search(title: String, artist: String, album: String?): CanvasArtworkDto? {
-        val token = SpotifyToken.accessToken() ?: return null
+        val token = SpotifyToken.authorization() ?: return null
         val hit = searchViaPathfinder(title, artist, album, token)
             ?: searchViaRest(title, artist, album, token)
             ?: return null
@@ -45,13 +45,13 @@ object SpotifyCanvas {
     }
 
     suspend fun searchAlbum(album: String, artist: String): CanvasArtworkDto? {
-        val token = SpotifyToken.accessToken() ?: return null
+        val token = SpotifyToken.authorization() ?: return null
         val (_, body) = canvasGetWithStatus(
             SEARCH_URL,
-            authHeaders(token),
+            authHeaders(token) ?: return null,
             query = mapOf("q" to "$album $artist", "type" to "album", "limit" to "10"),
         )
-        if (body == null) return null
+        if (body == null || !SpotifyToken.isCurrent(token)) return null
         val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
         val items = root["albums"]?.jsonObject?.get("items")?.jsonArray ?: return null
         for (item in items) {
@@ -79,9 +79,11 @@ object SpotifyCanvas {
         title: String,
         artist: String,
         album: String?,
-        token: String,
+        token: SpotifyAuthorization,
     ): TrackHit? {
+        if (!SpotifyToken.isCurrent(token)) return null
         val clientToken = SpotifyToken.clientToken() ?: return null
+        if (!SpotifyToken.isCurrent(token)) return null
         val searchTerm = listOfNotNull(title, artist, album).joinToString(" ")
         val variables = buildJsonObject {
             put("searchTerm", searchTerm)
@@ -98,7 +100,7 @@ object SpotifyCanvas {
             }
         }.toString()
         val headers = mapOf(
-            "Authorization" to "Bearer $token",
+            "Authorization" to "Bearer ${token.token}",
             "Client-Token" to clientToken,
             "App-platform" to "WebPlayer",
             "Accept" to "application/json",
@@ -113,6 +115,7 @@ object SpotifyCanvas {
                 "extensions" to extensions,
             ),
         )
+        if (!SpotifyToken.isCurrent(token)) return null
         val root = body?.let { runCatching { json.parseToJsonElement(it).jsonObject }.getOrNull() }
         val firstItem = root?.get("data")?.jsonObject
             ?.get("searchV2")?.jsonObject
@@ -132,14 +135,15 @@ object SpotifyCanvas {
         title: String,
         artist: String,
         album: String?,
-        token: String,
+        token: SpotifyAuthorization,
     ): TrackHit? {
         val query = listOfNotNull(title, artist, album).joinToString(" ")
         val (_, body) = canvasGetWithStatus(
             SEARCH_URL,
-            authHeaders(token),
+            authHeaders(token) ?: return null,
             query = mapOf("q" to query, "type" to "track", "limit" to "10"),
         )
+        if (!SpotifyToken.isCurrent(token)) return null
         val root = body?.let { runCatching { json.parseToJsonElement(it).jsonObject }.getOrNull() }
             ?: return null
         val items = root["tracks"]?.jsonObject?.get("items")?.jsonArray ?: return null
@@ -157,20 +161,22 @@ object SpotifyCanvas {
         return null
     }
 
-    private suspend fun firstTrackUri(albumId: String, token: String): String? {
+    private suspend fun firstTrackUri(albumId: String, token: SpotifyAuthorization): String? {
         val body = canvasGet(
             "$ALBUM_TRACKS_URL/$albumId/tracks",
-            authHeaders(token) + ("User-Agent" to CANVAS_UA),
+            authHeaders(token) ?: return null,
         ) ?: return null
+        if (!SpotifyToken.isCurrent(token)) return null
         val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
         return root["items"]?.jsonArray?.firstOrNull()
             ?.jsonObject?.get("uri")?.jsonPrimitive?.contentOrNull
     }
 
-    private suspend fun authHeaders(token: String): Map<String, String> {
-        val headers = mutableMapOf("Authorization" to "Bearer $token", "User-Agent" to CANVAS_UA)
+    private suspend fun authHeaders(token: SpotifyAuthorization): Map<String, String>? {
+        if (!SpotifyToken.isCurrent(token)) return null
+        val headers = mutableMapOf("Authorization" to "Bearer ${token.token}", "User-Agent" to CANVAS_UA)
         SpotifyToken.clientToken()?.let { headers["Client-Token"] = it }
-        return headers
+        return headers.takeIf { SpotifyToken.isCurrent(token) }
     }
 
     private fun isMatch(gotName: String, gotArtists: List<String>, wantName: String, wantArtist: String): Boolean {
@@ -183,9 +189,9 @@ object SpotifyCanvas {
 
     private data class CanvasHit(val id: String?, val url: String, val trackUri: String?)
 
-    private suspend fun fetchCanvasUrl(trackUri: String, token: String): String? {
+    private suspend fun fetchCanvasUrl(trackUri: String, token: SpotifyAuthorization): String? {
         val requestBody = encodeCanvasRequest(trackUri)
-        val headers = authHeaders(token) + mapOf(
+        val headers = (authHeaders(token) ?: return null) + mapOf(
             "Accept" to "application/protobuf",
             "Accept-Language" to "en",
             "User-Agent" to SPOTIFY_APP_UA,
@@ -193,7 +199,7 @@ object SpotifyCanvas {
         val response = runCatching {
             Http.postBytes(CANVAS_URL, requestBody, "application/protobuf", headers)
         }.getOrNull() ?: return null
-        val bytes = response.body?.takeIf { response.status in 200..299 } ?: return null
+        val bytes = response.body?.takeIf { response.status in 200..299 && SpotifyToken.isCurrent(token) } ?: return null
 
         val hits = decodeCanvasResponse(bytes)
         val structured = hits.firstOrNull { it.trackUri == trackUri }?.url ?: hits.firstOrNull()?.url

@@ -32,7 +32,8 @@ final class FriendsStore {
     @ObservationIgnored private var credential: FriendsCredential?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var activeAction: UUID?
-    @ObservationIgnored private var refreshFlight: (id: UUID, task: Task<FriendsSnapshot, Error>)?
+    private typealias Refresh = (id: UUID, started: ContinuousClock.Instant, task: Task<FriendsSnapshot, Error>)
+    @ObservationIgnored private var refreshFlight: Refresh?
     @ObservationIgnored private var heartbeat: Task<Void, Never>?
     @ObservationIgnored private var publication: Task<Void, Never>?
     @ObservationIgnored private var retiringPublication: Task<Void, Never>?
@@ -45,7 +46,7 @@ final class FriendsStore {
     @ObservationIgnored private var nextTasteCheck = Date.distantPast
     @ObservationIgnored private var lastAutoRefresh = Date.distantPast
     @ObservationIgnored private let rosterFreshness: Duration
-    @ObservationIgnored private var rosterDeadline: ContinuousClock.Instant?
+    @ObservationIgnored private var rosterDeadline: (started: ContinuousClock.Instant, due: ContinuousClock.Instant)?
     @ObservationIgnored private var rosterExpiry: Task<Void, Never>?
     @ObservationIgnored private var presenceError: Error?
     @ObservationIgnored private var tasteError: Error?
@@ -70,6 +71,14 @@ final class FriendsStore {
 
     private static func key(_ url: URL) -> String { "friends.identity." + url.absoluteString }
     private func pref(_ name: String) -> String { "friends." + (account?.id ?? "") + "." + (base?.absoluteString ?? "") + "." + name }
+    private func discardMixRetries(for id: String, at url: URL) {
+        // Retry keys include the recipient and optional mix title. Retain
+        // them through a disconnect, but not after the identity is gone.
+        let prefix = "friends.\(id).\(url.absoluteString).mix."
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
+            defaults.removeObject(forKey: key)
+        }
+    }
     private func mayHave(_ name: String) -> Bool { defaults.bool(forKey: pref(name + ".published")) }
     private func mark(_ name: String, _ value: Bool) { defaults.set(value, forKey: pref(name + ".published")) }
     private func saved(_ url: URL) throws -> FriendsCredential? {
@@ -127,7 +136,7 @@ final class FriendsStore {
     func setForeground(_ active: Bool) {
         let changed = active != foreground
         foreground = active
-        if active { expireStalePresence(); restore() }
+        if active { expireStaleEntries(); restore() }
         if changed { startHeartbeat(); if active { autoRefresh() } }
     }
     private func autoRefresh() {
@@ -137,7 +146,7 @@ final class FriendsStore {
     }
     func networkChanged() {
         guard credential != nil else { return }
-        expireStalePresence()
+        expireStaleEntries()
         if online() {
             if sharingPresence && currentTrack != nil || mayHave("presence") { presenceDue = Date() }
             if sharingTaste && sentTaste == nil || !sharingTaste && mayHave("taste") { tasteDue = Date() }
@@ -159,26 +168,30 @@ final class FriendsStore {
         if let previous = try saved(url) {
             let client = FriendsAPI(base: url, token: previous.token, session: session)
             do {
+                let started = ContinuousClock.now
                 let snapshot: FriendsSnapshot = try await client.read("GET", ["me"])
                 try check(stamp)
                 guard snapshot.id == previous.id else { throw FriendsError.invalidResponse }
-                activate(previous, at: url); apply(snapshot)
+                activate(previous, at: url); apply(snapshot, started: started)
             } catch let error as FriendsError {
                 try check(stamp)
-                if case .server(401, "unauthorized") = error, !writeSecret(Self.key(url), nil) { throw FriendsError.keychain }
+                if case .server(401, "unauthorized") = error {
+                    guard writeSecret(Self.key(url), nil) else { throw FriendsError.keychain }
+                    discardMixRetries(for: previous.id, at: url)
+                }
                 throw error
             }
             return
         }
         let name = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (1...48).contains(name.count) else { throw FriendsError.input }
+        guard FriendsAPI.validLabel(name, limit: 48) else { throw FriendsError.input }
         let client = FriendsAPI(base: url, token: nil, session: session)
         identity = try await client.read("POST", ["accounts"], body: JSONEncoder().encode(["nickname": name]))
         try check(stamp)
         guard Self.valid(identity) else { throw FriendsError.invalidResponse }
         let secret = try JSONEncoder().encode(identity)
         guard writeSecret(Self.key(url), String(decoding: secret, as: UTF8.self)) else {
-            if online() { _ = try? await FriendsAPI(base: url, token: identity.token, session: session).request("DELETE", ["account"]) }
+            if online() { try? await FriendsAPI(base: url, token: identity.token, session: session).write("DELETE", ["account"]) }
             throw FriendsError.keychain
         }
         activate(identity, at: url)
@@ -197,10 +210,10 @@ final class FriendsStore {
             retiringPublication = Task { [defaults, online] in
                 await prior?.value
                 guard online() else { return }
-                if removeTrack, (try? await client.request("PUT", ["presence"], body: Data(#"{"track":null}"#.utf8))) != nil {
+                if removeTrack, (try? await client.write("PUT", ["presence"], body: Data(#"{"track":null}"#.utf8))) != nil {
                     defaults.set(false, forKey: trackKey)
                 }
-                if removeTaste, online(), (try? await client.request("PUT", ["taste"], body: Data(#"{"tracks":[]}"#.utf8))) != nil {
+                if removeTaste, online(), (try? await client.write("PUT", ["taste"], body: Data(#"{"tracks":[]}"#.utf8))) != nil {
                     defaults.set(false, forKey: tasteKey)
                 }
             }
@@ -225,28 +238,33 @@ final class FriendsStore {
         let action = try beginAction(), stamp = generation
         defer { finish(action) }
         let client = try api()
-        do { _ = try await client.request("DELETE", ["account"]) }
+        do { try await client.write("DELETE", ["account"]) }
         catch FriendsError.server(401, "unauthorized") {
             // The first DELETE may have committed before its connection dropped.
             // A gateway-generated 401 or any other refusal still propagates.
         }
         try check(stamp)
         let cleared = writeSecret(Self.key(client.base), nil)
+        if let credential { discardMixRetries(for: credential.id, at: client.base) }
         mark("presence", false); mark("taste", false)
         detach(withdraw: false)
         if !cleared { throw FriendsError.keychain }
     }
 
-    private func apply(_ snapshot: FriendsSnapshot) {
-        let sameFriends = Set(friends.map(\.id)) == Set(snapshot.friends.map(\.id))
+    private func applyRoster(_ snapshot: FriendsSnapshot, started: ContinuousClock.Instant) {
         account = snapshot.account; friends = snapshot.friends; requests = snapshot.requests
-        scheduleRosterExpiry()
         invites = snapshot.invites
+        scheduleRosterExpiry(from: started)
+    }
+    private func apply(_ snapshot: FriendsSnapshot, started: ContinuousClock.Instant) {
+        let sameFriends = Set(friends.map(\.id)) == Set(snapshot.friends.map(\.id))
+        applyRoster(snapshot, started: started)
         // Preserve the user's place through heartbeat refreshes unless a relationship
         // changed. Unfriending also removes the server's previously shared mixes.
         let previousFirst = mixes.first?.id
         let boundary = snapshot.mixes.last?.id
-        if sameFriends, loadedExtra, let boundary, let index = mixes.firstIndex(where: { $0.id == boundary }),
+        if sameFriends, loadedExtra, snapshot.nextMixesBefore != nil,
+           let boundary, let index = mixes.firstIndex(where: { $0.id == boundary }),
            previousFirst == snapshot.mixes.first?.id {
             mixes = snapshot.mixes + mixes.dropFirst(index + 1)
         } else {
@@ -255,47 +273,76 @@ final class FriendsStore {
     }
     @ObservationIgnored private var loadedExtra = false
 
-    /// A successful GET is the last evidence these people were playing. The
-    /// server's heartbeat TTL also bounds how long a disconnected UI may show it.
-    private func scheduleRosterExpiry() {
+    /// Use the server's remaining lifetimes, capped at the v1 limits for
+    /// older servers. A slow response must not buy additional visibility.
+    private func scheduleRosterExpiry(from started: ContinuousClock.Instant) {
         rosterExpiry?.cancel(); rosterExpiry = nil; rosterDeadline = nil
-        guard friends.contains(where: { $0.nowPlaying != nil }) else { return }
-        let deadline = ContinuousClock.now.advanced(by: rosterFreshness), stamp = generation
-        rosterDeadline = deadline
+        let now = ContinuousClock.now
+        var next: ContinuousClock.Instant?
+        func expired(after lifetime: Duration) -> Bool {
+            let deadline = started.advanced(by: lifetime)
+            guard deadline > now else { return true }
+            next = min(next ?? deadline, deadline)
+            return false
+        }
+        for i in friends.indices where friends[i].nowPlaying != nil {
+            let friend = friends[i]
+            let seconds = min(100, max(0, friend.presenceExpiresIn ?? 100))
+            if expired(after: min(.seconds(seconds), rosterFreshness)) {
+                friends[i] = .init(id: friend.id, nickname: friend.nickname, nowPlaying: nil, presenceExpiresIn: nil)
+                lastAutoRefresh = .distantPast
+            }
+        }
+        let count = invites.count
+        invites.removeAll { expired(after: .seconds(min(600, max(0, $0.expiresIn ?? 600)))) }
+        if invites.count != count { lastAutoRefresh = .distantPast }
+        guard let deadline = next else { return }
+        let stamp = generation
+        rosterDeadline = (started, deadline)
         rosterExpiry = Task { [weak self] in
             do { try await ContinuousClock().sleep(until: deadline) } catch { return }
             guard let self, self.generation == stamp else { return }
-            self.expireStalePresence()
+            self.expireStaleEntries()
         }
     }
-    private func expireStalePresence() {
-        guard let deadline = rosterDeadline, ContinuousClock.now >= deadline else { return }
-        rosterDeadline = nil
-        friends = friends.map { .init(id: $0.id, nickname: $0.nickname, nowPlaying: nil) }
-        lastAutoRefresh = .distantPast
+    private func expireStaleEntries() {
+        guard let deadline = rosterDeadline, ContinuousClock.now >= deadline.due else { return }
+        scheduleRosterExpiry(from: deadline.started)
     }
     func refresh() async throws {
         let stamp = generation, client = try api()
-        let flight: (id: UUID, task: Task<FriendsSnapshot, Error>)
+        let flight: Refresh
         if let pending = refreshFlight { flight = pending }
         else {
-            flight = (UUID(), Task { try await client.read("GET", ["me"]) })
+            flight = (UUID(), ContinuousClock.now, Task { try await client.read("GET", ["me"]) })
             refreshFlight = flight
         }
         defer { if refreshFlight?.id == flight.id { refreshFlight = nil } }
         let snapshot = try await flight.task.value
         try check(stamp)
         guard snapshot.id == account?.id else { throw FriendsError.invalidResponse }
-        if refreshFlight?.id == flight.id { apply(snapshot); errorMessage = nil }
+        if refreshFlight?.id == flight.id { apply(snapshot, started: flight.started); errorMessage = nil }
     }
     func loadMoreMixes() async throws {
         guard let cursor = nextMix else { return }
         let action = try beginAction(), stamp = generation
         defer { finish(action) }
+        let originalFriends = Set(friends.map(\.id))
+        let started = ContinuousClock.now
         let page: FriendsSnapshot = try await api().read("GET", ["me"], before: cursor)
         try check(stamp)
         guard page.id == account?.id else { throw FriendsError.invalidResponse }
-        guard nextMix == cursor else { return }
+        guard nextMix == cursor, originalFriends == Set(friends.map(\.id)) else { return }
+        guard originalFriends == Set(page.friends.map(\.id)) else {
+            // The paginated response carries the current roster too. On a
+            // relationship change the previously loaded mixes may be gone,
+            // even if a network failure prevents reloading the first page.
+            refreshFlight?.task.cancel(); refreshFlight = nil
+            applyRoster(page, started: started)
+            mixes = []; nextMix = nil; loadedExtra = false
+            try await refresh()
+            return
+        }
         let existing = Set(mixes.map(\.id))
         mixes.append(contentsOf: page.mixes.filter { !existing.contains($0.id) })
         loadedExtra = true; nextMix = page.nextMixesBefore
@@ -303,7 +350,7 @@ final class FriendsStore {
     private func mutation(_ method: String, _ route: [String], _ body: Data? = nil, committed: () -> Void = {}) async throws {
         let action = try beginAction(), stamp = generation
         defer { finish(action) }
-        _ = try await api().request(method, route, body: body)
+        try await api().write(method, route, body: body)
         try check(stamp)
         refreshFlight?.task.cancel(); refreshFlight = nil; loadedExtra = false
         committed()
@@ -315,7 +362,9 @@ final class FriendsStore {
         guard code.utf8.count == 10, FriendsAPI.safeSegment(code) else { throw FriendsError.input }
         try await mutation("POST", ["requests"], JSONEncoder().encode(["code": code]))
     }
-    func accept(requesterID: String) async throws { try await mutation("POST", ["requests", requesterID, "accept"], Data("{}".utf8)) }
+    func accept(requesterID: String) async throws {
+        try await mutation("POST", ["requests", requesterID, "accept"], Data("{}".utf8)) { requests.removeAll { $0.id == requesterID } }
+    }
     func decline(requesterID: String) async throws {
         try await mutation("POST", ["requests", requesterID, "decline"], Data("{}".utf8)) { requests.removeAll { $0.id == requesterID } }
     }
@@ -340,7 +389,8 @@ final class FriendsStore {
         let client = try api()
         guard sharingTaste else { throw FriendsError.server(409, "taste_required") }
         let name = title?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard name?.count ?? 0 <= 120, FriendsAPI.safeSegment(friendID) else { throw FriendsError.input }
+        guard name.map({ $0.isEmpty || FriendsAPI.validLabel($0, limit: 120) }) ?? true,
+              FriendsAPI.safeSegment(friendID) else { throw FriendsError.input }
         let key = pref("mix." + friendID + "." + (name ?? ""))
         let requestID = defaults.string(forKey: key) ?? UUID().uuidString
         defaults.set(requestID, forKey: key)
@@ -361,7 +411,9 @@ final class FriendsStore {
     }
 
     private var currentTrack: FriendTrack? {
-        guard sharingPresence, let player, player.isPlaying, let entry = player.current else { return nil }
+        guard sharingPresence, let player, player.isPlaying,
+              player.pendingStartGeneration != player.playGeneration,
+              let entry = player.current else { return nil }
         if let song = FriendTrack(entry) { return song }
         guard entry.isLocal, entry.source.hasPrefix("/"),
               let id = DownloadStore.shared.selectedYouTubeVideoId(for: entry.source),
@@ -455,7 +507,7 @@ final class FriendsStore {
                     if track != nil { mark("presence", true) }
                     lastPresenceAttempt = now
                     let body = try JSONEncoder().encode(["track": track])
-                    _ = try await client.request("PUT", ["presence"], body: body)
+                    try await client.write("PUT", ["presence"], body: body)
                     try check(stamp)
                     presenceError = nil
                     mark("presence", track != nil)
@@ -464,7 +516,7 @@ final class FriendsStore {
                     nextTasteCheck = now.addingTimeInterval(3600)
                     guard sample != sentTaste, !sample.isEmpty || mayHave("taste") else { continue }
                     if !sample.isEmpty { mark("taste", true) }
-                    _ = try await client.request("PUT", ["taste"], body: JSONEncoder().encode(["tracks": sample]))
+                    try await client.write("PUT", ["taste"], body: JSONEncoder().encode(["tracks": sample]))
                     try check(stamp)
                     tasteError = nil
                     sentTaste = sample; mark("taste", !sample.isEmpty)

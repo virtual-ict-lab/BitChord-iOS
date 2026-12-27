@@ -1,6 +1,476 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Allow JavaScript from this module index?": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このモジュール一覧からのJavaScript実行を許可しますか？"
+          }
+        }
+      }
+    },
+    "Allow scripts": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "スクリプトを許可"
+          }
+        }
+      }
+    },
+    "Only allow scripts if you trust %@ to select external JavaScript and future updates. Scripts can see your search terms and track IDs and send them to other servers.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外部のJavaScriptと今後の更新を選ぶ配布元（%@）を信頼できる場合にのみ許可してください。スクリプトは検索語や曲のIDを読み取り、他のサーバーへ送信できます。"
+          }
+        }
+      }
+    },
+    "Off · turn on to review JavaScript access": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オフ · オンにするとJavaScriptの実行許可を確認できます"
+          }
+        }
+      }
+    },
+    "This HTTPS index selects external JavaScript and future updates. Changing the address turns scripts off. Turn the source on again to review access.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このHTTPSの一覧が、外部のJavaScriptと今後の更新を指定します。アドレスを変更するとスクリプトはオフになります。再びオンにすると、実行許可を確認できます。"
+          }
+        }
+      }
+    },
+    "Changing the addon address removes the previous renewal link. Enter a new link to renew this address.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アドオンのアドレスを変更すると、以前の更新リンクは削除されます。更新するには新しいリンクを入力してください。"
+          }
+        }
+      }
+    },
+    "Paste the addon's root URL or manifest.json address. Public servers require HTTPS. HTTP is allowed only on a trusted local network.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アドオンのルートURLまたはmanifest.jsonのアドレスを貼り付けてください。公開サーバーにはHTTPSが必要です。HTTPは信頼できるローカルネットワークでのみ使用できます。"
+          }
+        }
+      }
+    },
+    "Checking Discord sign-in…": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discordのログインを確認中…"
+          }
+        }
+      }
+    },
+    "Could not verify the Discord session. Try signing in again.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discordのセッションを確認できませんでした。もう一度ログインしてください。"
+          }
+        }
+      }
+    },
+    "Disconnect and turn off Rich Presence": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切断してRich Presenceをオフにする"
+          }
+        }
+      }
+    },
+    "Enable until I quit BitChord": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "BitChordを終了するまで有効にする"
+          }
+        }
+      }
+    },
+    "I understand the account and privacy risks": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アカウントとプライバシーへのリスクを理解しました"
+          }
+        }
+      }
+    },
+    "If a sign-in is already saved, it will be used. Otherwise you will be asked to sign in. Sharing starts off each time you launch BitChord.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存済みのログイン情報があれば使用します。なければログインを求められます。BitChordを起動するたびに共有はオフに戻ります。"
+          }
+        }
+      }
+    },
+    "Save a new sign-in in Keychain on this device": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しいログイン情報をこのデバイスのキーチェーンに保存"
+          }
+        }
+      }
+    },
+    "Sharing is off at launch. Open Discord above to review the risks, disconnect or remove a saved sign-in.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "起動時は共有がオフです。上の「Discord」でリスクの確認、切断、保存済みログイン情報の削除ができます。"
+          }
+        }
+      }
+    },
+    "This unofficial integration reads a personal Discord session token. It can act as your account. Discord prohibits automated user accounts and may suspend your account.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この非公式の連携はDiscordの個人用セッショントークンを読み取り、あなたのアカウントとして操作できます。Discordでは個人アカウントの自動操作が禁止されており、アカウントが停止される可能性があります。"
+          }
+        }
+      }
+    },
+    "Unlock your device to check for a saved Discord sign-in, then try again.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存済みのDiscordログイン情報を確認するには、デバイスのロックを解除して、もう一度お試しください。"
+          }
+        }
+      }
+    },
+    "When enabled, BitChord sends playback details, artwork and links to Discord. Your Discord profile may show what you are listening to.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有効にすると、BitChordは再生情報、アートワーク、リンクをDiscordに送信します。聴いている曲がDiscordプロフィールに表示される場合があります。"
+          }
+        }
+      }
+    },
+    "Discord rejected the connection. Sharing is off. If your sign-in expired, remove it below before trying again.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discordが接続を拒否したため、共有をオフにしました。ログインの有効期限が切れた場合は、下のボタンから保存済みの情報を削除して、もう一度お試しください。"
+          }
+        }
+      }
+    },
+    "Connecting to Discord": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discordに接続中"
+          }
+        }
+      }
+    },
+    "Authenticating with Discord": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discordで認証中"
+          }
+        }
+      }
+    },
+    "Connected to Discord": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discordに接続済み"
+          }
+        }
+      }
+    },
+    "Reconnecting to Discord": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discordに再接続中"
+          }
+        }
+      }
+    },
+    "Disconnected": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切断済み"
+          }
+        }
+      }
+    },
+    "QuickJS and c-vector": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "QuickJSとc-vector"
+          }
+        }
+      }
+    },
+    "QuickJS-KT embeds these native components for user-approved source modules.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "QuickJS-KTには、ユーザーが許可した音楽ソースのモジュールを実行するために、これらのネイティブコンポーネントが含まれています。"
+          }
+        }
+      }
+    },
+    "Discord account automation policy": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discordのアカウント自動化に関するポリシー"
+          }
+        }
+      }
+    },
+    "Discord sign-in data has been removed from this device.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このデバイスからDiscordのログイン情報を削除しました。"
+          }
+        }
+      }
+    },
+    "The Discord session may still be in Keychain. Unlock your device and try again.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discordのセッションがキーチェーンに残っている可能性があります。デバイスのロックを解除して、もう一度お試しください。"
+          }
+        }
+      }
+    },
+    "Remove saved Discord sign-in": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存済みのDiscordログイン情報を削除"
+          }
+        }
+      }
+    },
+    "Remove saved Discord sign-in?": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存済みのDiscordログイン情報を削除しますか？"
+          }
+        }
+      }
+    },
+    "This only clears BitChord’s saved sign-in on this device. It does not revoke sessions on Discord.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "削除されるのはこのデバイスのBitChordに保存されたログイン情報のみです。Discord側のセッションは無効になりません。"
+          }
+        }
+      }
+    },
+    "Presence off": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレゼンスはオフです"
+          }
+        }
+      }
+    },
+    "Retry Restoring Session": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "セッションの復元を再試行"
+          }
+        }
+      }
+    },
+    "The account was removed from this device, but the shared session may still be in iCloud Keychain.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このデバイスからアカウントを削除しました。共有セッションはiCloudキーチェーンに残っている可能性があります。"
+          }
+        }
+      }
+    },
+    "Retry Removing Shared Session": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有セッションの削除を再試行"
+          }
+        }
+      }
+    },
+    "Signing out requests removal of the shared session from iCloud Keychain. Devices that already adopted it may remain signed in.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サインアウトすると、iCloudキーチェーンに共有セッションの削除を要求します。すでにセッションを使用したデバイスでは、サインイン状態が続く場合があります。"
+          }
+        }
+      }
+    },
+    "Keychain could not save the change. Unlock your device and try again.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "キーチェーンに変更を保存できませんでした。デバイスのロックを解除して、もう一度お試しください。"
+          }
+        }
+      }
+    },
+    "The Last.fm session is still saved. Unlock your device and try signing out again.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last.fmのセッションがまだ保存されています。デバイスのロックを解除して、もう一度サインアウトしてください。"
+          }
+        }
+      }
+    },
+    "Could not authorise Last.fm. Please try again.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last.fmを認証できませんでした。もう一度お試しください。"
+          }
+        }
+      }
+    },
+    "Last.fm authorization was cancelled.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last.fmの認証がキャンセルされました。"
+          }
+        }
+      }
+    },
+    "Need a Last.fm API key and secret in Settings.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定でLast.fmのAPIキーとシークレットを入力してください。"
+          }
+        }
+      }
+    },
+    "Last.fm didn't return a session. Authorise the token first.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last.fmからセッションを取得できませんでした。先にトークンを承認してください。"
+          }
+        }
+      }
+    },
+    "Could not save the Last.fm session in Keychain. Please try again.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last.fmのセッションをキーチェーンに保存できませんでした。もう一度お試しください。"
+          }
+        }
+      }
+    },
+    "Set up at %@": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ に設定済み"
+          }
+        }
+      }
+    },
+    "Set up": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "設定済み"
+          }
+        }
+      }
+    },
+    "Not set up": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未設定"
+          }
+        }
+      }
+    },
     "Update with SideStore": {
       "localizations": {
         "ja": {
@@ -5075,6 +5545,26 @@
         }
       }
     },
+    "Couldn’t confirm playlist creation. Check your library before trying again.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレイリストを作成できたか確認できませんでした。もう一度試す前にライブラリを確認してください。"
+          }
+        }
+      }
+    },
+    "Couldn’t confirm playlist changes. Check your library before trying again.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレイリストに変更が反映されたか確認できませんでした。もう一度試す前にライブラリを確認してください。"
+          }
+        }
+      }
+    },
     "The playlist changed. Check again.": {
       "localizations": {
         "ja": {
@@ -5791,16 +6281,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Discord"
-          }
-        }
-      }
-    },
-    "Discord has no API for an app to set your presence, so this signs in as your account and speaks its protocol. Your token is stored on this device and only ever sent to Discord — but it is your whole account, and automating one is against Discord's terms of service. Bans for presence alone aren't a thing anyone reports; it's still your call.": {
-      "localizations": {
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discordには、アプリからアクティビティを設定するAPIがありません。そこでBitChordは、あなたのアカウントでログインし、Discordの通信方式を使います。トークンはこのデバイスに保存され、送信先はDiscordだけですが、アカウント全体にアクセスできるものです。また、アカウントの自動操作はDiscordの利用規約に違反します。アクティビティ表示だけで利用停止になったという報告はありませんが、その点を踏まえてご判断ください。"
           }
         }
       }
@@ -12713,12 +13193,12 @@
         }
       }
     },
-    "Paste the sp_dc cookie from an open Spotify web session. BitChord uses it only to look up looping motion art. Leave blank to skip.": {
+    "The optional sp_dc cookie lets BitChord look up looping motion art and access your Spotify playlists for import. Leave blank to skip.": {
       "localizations": {
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "Spotifyにログインしたブラウザからsp_dc Cookieを貼り付けてください。BitChordはループ動画のアートワークを探すときだけ、このCookieを使用します。使わない場合は空欄にしてください。"
+            "value": "Spotifyのsp_dc Cookieを入力すると、ループ動画のアートワークを検索したり、自分のプレイリストを読み込んだりできます。使わない場合は空欄にしてください。"
           }
         }
       }
@@ -16421,16 +16901,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "%@をすべて表示"
-          }
-        }
-      }
-    },
-    "Show what you’re playing on your Discord profile, updating as the track does.": {
-      "localizations": {
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discordのプロフィールに再生中の曲を表示します。曲が変わると自動で更新されます。"
           }
         }
       }
@@ -25605,12 +26075,82 @@
         }
       }
     },
+    "Couldn’t export this backup. Check your listening history and available storage, then try again.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このバックアップを書き出せませんでした。再生履歴と空き容量を確認して、もう一度お試しください。"
+          }
+        }
+      }
+    },
     "Couldn’t restore this backup. Check the JSON file and unlock the device, then try again.": {
       "localizations": {
         "ja": {
           "stringUnit": {
             "state": "translated",
             "value": "バックアップを復元できませんでした。JSONファイルを確認し、端末のロックを解除してからやり直してください。"
+          }
+        }
+      }
+    },
+    "Enter a Wikimedia URL without credentials or a fragment.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "認証情報やフラグメントを含まない Wikimedia の URL を入力してください。"
+          }
+        }
+      }
+    },
+    "Enter the WebDAV folder URL without credentials, a query or a fragment.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "認証情報、クエリ、フラグメントを含まない WebDAV フォルダの URL を入力してください。"
+          }
+        }
+      }
+    },
+    "Use HTTPS to send WebDAV credentials outside your local network.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ローカルネットワーク外に WebDAV の認証情報を送信するには HTTPS を使ってください。"
+          }
+        }
+      }
+    },
+    "HTTP sends WebDAV credentials without encryption. Use HTTPS when possible.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HTTP では WebDAV の認証情報が暗号化されません。可能な限り HTTPS を使ってください。"
+          }
+        }
+      }
+    },
+    "Review these downloads individually before deleting local copies.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "端末の曲を削除する前に、1曲ずつ確認してください。"
+          }
+        }
+      }
+    },
+    "Some local copies are still on this device. Check Downloads.": {
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "端末に残っている曲があります。「ダウンロード」を確認してください。"
           }
         }
       }

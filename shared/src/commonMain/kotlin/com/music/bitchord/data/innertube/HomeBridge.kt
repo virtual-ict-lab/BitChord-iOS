@@ -13,6 +13,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
@@ -89,9 +91,10 @@ object HomeBridge {
                 })
             } catch (e: Throwable) {
                 callback.onResult(null, true, e.message ?: "Feed unavailable")
-            } finally { updateRequests { it - id } }
+            }
         }
         updateRequests { it + (id to job) }
+        job.invokeOnCompletion { updateRequests { it - id } }
         job.start()
         return id
     }
@@ -117,9 +120,13 @@ object HomeBridge {
                             }))
                         }
                     } else InnertubeParser.parseHome(browse(name))
-                } catch (e: CancellationException) { throw e }
-                  catch (_: Exception) { emptyList() }
-                completed.send(index to shelves)
+                } catch (_: CancellationException) {
+                    // A single supplement can time out independently. Its launch
+                    // does not cancel the parent, which still expects one result.
+                    currentCoroutineContext().ensureActive()
+                    emptyList()
+                } catch (_: Exception) { emptyList() }
+                completed.trySend(index to shelves)
             }
         }
         try {
@@ -135,7 +142,7 @@ object HomeBridge {
             emit(false)
             repeat(extras.size) { count ->
                 val (index, shelves) = completed.receive()
-                parts[if (home && index == 0) 0 else index + (if (home) 1 else 1)] = shelves
+                parts[if (home && index == 0) 0 else index + 1] = shelves
                 // Home parts: history=0, primary=1, releases=2, explore=3.
                 emit(count == extras.lastIndex)
             }
@@ -167,6 +174,7 @@ object HomeBridge {
                     Innertube.browse("FEmusic_moods_and_genres")
                 )
                 check(sections.isNotEmpty()) { "No mood or genre categories" }
+                Innertube.checkSession(generation)
                 callback.onResult(
                     json.encodeToString(
                         ListSerializer(MoodGenreSection.serializer()), sections
@@ -188,8 +196,7 @@ object HomeBridge {
      * two categories can share an id and differ only by params, and collapsing
      * them would show one category's playlists under another's name.
      */
-    private suspend fun categoryShelves(browseId: String, params: String?): List<HomeShelf> {
-        val generation = Innertube.sessionGeneration
+    private suspend fun categoryShelves(browseId: String, params: String?, generation: Long): List<HomeShelf> {
         val key = "$generation:$browseId:${params.orEmpty()}"
         val flight = moodLock.withLock {
             Innertube.checkSession(generation)
@@ -219,7 +226,7 @@ object HomeBridge {
         bridgeScope.launch {
             try {
                 Innertube.checkSession(generation)
-                val shelves = categoryShelves(browseId, params)
+                val shelves = categoryShelves(browseId, params, generation)
                 callback.onResult(json.encodeToString(HomeFeed.serializer(), HomeFeed(shelves)), null)
             } catch (e: Throwable) { callback.onResult(null, e.message ?: "Category unavailable") }
         }
@@ -229,7 +236,7 @@ object HomeBridge {
         bridgeScope.launch {
             try {
                 Innertube.checkSession(generation)
-                val cover = categoryShelves(browseId, params).asSequence().flatMap { it.items.asSequence() }
+                val cover = categoryShelves(browseId, params, generation).asSequence().flatMap { it.items.asSequence() }
                     .mapNotNull { it.thumbnailUrl }.firstOrNull { it.isNotBlank() }
                 callback.onResult(cover, null)
             } catch (e: Throwable) { callback.onResult(null, e.message ?: "Artwork unavailable") }
@@ -247,6 +254,7 @@ object HomeBridge {
                     shelves = InnertubeParser.parseHomeContinuation(response),
                     continuation = InnertubeParser.continuationToken(response),
                 )
+                Innertube.checkSession(generation)
                 callback.onResult(json.encodeToString(HomeFeed.serializer(), feed), null)
             } catch (e: Throwable) {
                 callback.onResult(null, e.message ?: e.toString())
@@ -278,6 +286,7 @@ object HomeBridge {
                     return@launch
                 }
                 val songs = fetchHistory()
+                Innertube.checkSession(generation)
                 callback.onResult(json.encodeToString(ListSerializer(Song.serializer()), songs), null)
             } catch (e: Throwable) {
                 callback.onResult(null, e.message ?: e.toString())

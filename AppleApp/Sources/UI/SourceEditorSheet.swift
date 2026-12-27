@@ -24,8 +24,13 @@ struct SourceEditorSheet: View {
     @State private var testing = false
     @State private var result: TestOutcome?
     @State private var saving = false
-    @State private var autoRefresh = false
-    @State private var refreshUrl = ""
+    @State private var savedRenewal = Renewal()
+    @State private var replacementRenewal = Renewal()
+
+    private struct Renewal {
+        var enabled = false
+        var link = ""
+    }
 
     struct TestOutcome {
         var name: String
@@ -33,6 +38,20 @@ struct SourceEditorSheet: View {
     }
 
     private var isNew: Bool { config.id.isEmpty }
+
+    // Editing a provider draft must never send the saved provider's link,
+    // including from Test. Reverting to the original address restores its draft.
+    private var replacingAddon: Bool {
+        config.kind == "ADDON" && !isNew &&
+            !SourceResolverBridge.shared.sameAddonAddress(first: config.baseUrl, second: normalised)
+    }
+    private var renewal: Binding<Renewal> { replacingAddon ? $replacementRenewal : $savedRenewal }
+    private var autoRefresh: Bool { renewal.wrappedValue.enabled }
+    private var refreshUrl: String { renewal.wrappedValue.link }
+    private var preserveUnavailable: Bool {
+        !replacingAddon && config.refreshUrlUnavailable == true &&
+            refreshUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     /// The kind's name, passed to the registry as a string.
     ///
@@ -46,6 +65,7 @@ struct SourceEditorSheet: View {
             Form {
                 Section {
                     TextField("https://…", text: $url)
+                        .privacySensitive()
                         .textContentType(.URL)
                         #if os(iOS)
                         .keyboardType(.URL)
@@ -61,9 +81,10 @@ struct SourceEditorSheet: View {
 
                 if config.kind == "ADDON" {
                     Section {
-                        Toggle("Automatically renew temporary URLs", isOn: $autoRefresh)
+                        Toggle("Automatically renew temporary URLs", isOn: renewal.enabled)
                         if autoRefresh {
-                            TextField("Renewal link from the addon provider", text: $refreshUrl)
+                            TextField("Renewal link from the addon provider", text: renewal.link)
+                                .privacySensitive()
                                 .textContentType(.URL)
                                 #if os(iOS)
                                 .keyboardType(.URL)
@@ -74,7 +95,9 @@ struct SourceEditorSheet: View {
                     } header: {
                         Text("Automatic renewal")
                     } footer: {
-                        if config.refreshUrlUnavailable == true {
+                        if replacingAddon && (config.refreshEnabled == true || config.refreshUrlUnavailable == true || config.refreshUrl?.isEmpty == false) {
+                            Text("Changing the addon address removes the previous renewal link. Enter a new link to renew this address.")
+                        } else if config.refreshUrlUnavailable == true {
                             Text("The renewal link is temporarily unavailable. Unlock your device or Keychain, then reopen this editor to edit it.")
                         }
                         Text("Use a renewal link supplied by the addon provider. Supported services can return a fresh addon URL automatically. Pages requiring sign-in or a CAPTCHA need manual renewal.")
@@ -91,7 +114,7 @@ struct SourceEditorSheet: View {
                             if testing { ProgressView().controlSize(.small) }
                         }
                     }
-                    .disabled(testing || !validConfiguration)
+                    .disabled(testing || saving || !validConfiguration)
 
                     if let result, !testing {
                         Label {
@@ -121,38 +144,45 @@ struct SourceEditorSheet: View {
         #if os(macOS)
         .frame(minWidth: 460, minHeight: 380)
         #endif
+        .onChange(of: url) { old, new in
+            result = nil
+            if config.kind == "ADDON", !isNew,
+               !SourceResolverBridge.shared.sameAddonAddress(first: old, second: new) {
+                replacementRenewal = Renewal()
+            }
+        }
+        .onChange(of: refreshUrl) { _, _ in result = nil }
+        .onChange(of: autoRefresh) { _, _ in result = nil }
         .onAppear {
             url = config.baseUrl
             name = config.label
-            autoRefresh = config.refreshEnabled ?? false
-            refreshUrl = config.refreshUrl ?? ""
+            savedRenewal = Renewal(enabled: config.refreshEnabled ?? false, link: config.refreshUrl ?? "")
         }
     }
 
     /// The URL as it will be stored.
     ///
-    /// Trailing slashes go: two sources that differ only by one are two rows that
-    /// look like one, and the duplicate check that stops a source being added
-    /// twice would not see them as the same.
+    /// Keep the exact module address. Its path resolves relative script URLs
+    /// and a slash in its query can be part of a signed link.
     private var normalised: String {
-        url.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        return config.isModule ? trimmed : trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
     private var validConfiguration: Bool {
-        !normalised.isEmpty && (!autoRefresh || !refreshUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || config.refreshUrlUnavailable == true)
+        let link = refreshUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if replacingAddon, !link.isEmpty, link == config.refreshUrl?.trimmingCharacters(in: .whitespacesAndNewlines) { return false }
+        return !normalised.isEmpty && (!autoRefresh || !link.isEmpty || preserveUnavailable)
     }
 
     /// What the kind actually needs, said before the field rather than after a
     /// failure.
     private var urlHelp: LocalizedStringKey {
         switch config.kind {
-        case "MODULE":
-            return "The module index — the JSON document listing plugins. Each plugin ships a JavaScript file that BitChord runs to search and stream."
-        case "CUSTOM_MODULE":
-            return "A module index configured by an earlier build. Still works, but new sources should be addons."
+        case "MODULE", "CUSTOM_MODULE":
+            return "This HTTPS index selects external JavaScript and future updates. Changing the address turns scripts off. Turn the source on again to review access."
         default:
-            return "Paste the addon's URL — either its root or its manifest.json. BitChord reads what it can search and stream, then asks it for tracks over plain HTTP."
+            return "Paste the addon's root URL or manifest.json address. Public servers require HTTPS. HTTP is allowed only on a trusted local network."
         }
     }
 
@@ -183,12 +213,16 @@ struct SourceEditorSheet: View {
         guard validConfiguration else { return }
         testing = true
         result = nil
+        let testedURL = normalised
+        let testedRenewal = refreshUrl
+        let testedRefresh = autoRefresh
         SourceResolverBridge.shared.probeCandidateWithRefresh(
             kind: kindName, baseUrl: normalised, label: name,
             refreshEnabled: autoRefresh, refreshUrl: refreshUrl,
             callback: Verdict { ok, message in
                 Task { @MainActor in
                     testing = false
+                    guard testedURL == normalised, testedRenewal == refreshUrl, testedRefresh == autoRefresh else { return }
                     let detail = message ?? ""
                     result = TestOutcome(
                         name: ok ? "ok" : "rejected",
@@ -225,16 +259,17 @@ struct SourceEditorSheet: View {
             enabled: config.enabled,
             refreshEnabled: autoRefresh,
             refreshUrl: refreshUrl,
-            preserveUnavailableRefreshUrl: config.refreshUrlUnavailable == true && refreshUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            preserveUnavailableRefreshUrl: preserveUnavailable,
+            expectedBaseUrl: isNew ? nil : config.baseUrl,
             callback: Saved { ok, message in
                 Task { @MainActor in
-                    saving = false
                     guard ok else {
+                        saving = false
                         toast.show(message ?? "Could not save this source", kind: .failure)
                         return
                     }
-                    await onSaved()
                     dismiss()
+                    await onSaved()
                 }
             }
         )

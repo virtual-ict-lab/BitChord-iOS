@@ -31,7 +31,7 @@ struct WebDavSettingsSheet: View {
 
     @MainActor init() {
         let store = WebDavStore.shared
-        _url = State(initialValue: store.url)
+        _url = State(initialValue: store.isConfigured ? store.url : "")
         _username = State(initialValue: store.username)
     }
 
@@ -58,6 +58,10 @@ struct WebDavSettingsSheet: View {
                 Text("Share")
             } footer: {
                 Text(footer)
+                if needsCredentials && url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("http://") {
+                    Text("HTTP sends WebDAV credentials without encryption. Use HTTPS when possible.")
+                        .foregroundStyle(.orange)
+                }
             }
 
             Section {
@@ -93,7 +97,7 @@ struct WebDavSettingsSheet: View {
                 .disabled(url.trimmingCharacters(in: .whitespaces).isEmpty)
             }
 
-            if WebDavStore.shared.isConfigured {
+            if WebDavStore.shared.hasPassword || !WebDavStore.shared.url.isEmpty || !WebDavStore.shared.username.isEmpty {
                 Section {
                     Button("Disconnect", role: .destructive) {
                         guard WebDavStore.shared.forget() else { showCredentialError(); return }
@@ -125,10 +129,25 @@ struct WebDavSettingsSheet: View {
         .onChange(of: url) { _, _ in resetTest() }
         .onChange(of: password) { _, _ in resetTest() }
         .onChange(of: username) { _, _ in resetTest() }
+        .onChange(of: WebDavStore.shared.configurationRevision) { _, _ in resetTest() }
     }
 
     private var canReusePassword: Bool {
         WebDavStore.shared.hasPassword && WebDavStore.shared.canReusePassword(url: url, username: username)
+    }
+
+    private var needsCredentials: Bool {
+        !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !password.isEmpty || canReusePassword
+    }
+
+    private var addressProblem: String? {
+        guard WebDavBridge.shared.isValidAddress(url: url) else {
+            return String(localized: "Enter the WebDAV folder URL without credentials, a query or a fragment.")
+        }
+        guard !needsCredentials || WebDavBridge.shared.canSendCredentials(url: url) else {
+            return String(localized: "Use HTTPS to send WebDAV credentials outside your local network.")
+        }
+        return nil
     }
 
     private var passwordHint: String {
@@ -150,16 +169,19 @@ struct WebDavSettingsSheet: View {
 
     private func test() async {
         resetTest()
+        if let addressProblem { problem = addressProblem; return }
         let id = UUID()
+        let revision = WebDavStore.shared.configurationRevision
         activeTest = id
         let answer = await WebDavStore.shared.test(
             url: url.trimmingCharacters(in: .whitespaces),
             username: username.trimmingCharacters(in: .whitespaces),
-            // A blank field reuses the secret only for its original origin and account.
-            password: password.isEmpty && canReusePassword ? nil : password
+            // The bridge decides whether reuse is allowed, including after unlock.
+            password: password.isEmpty ? nil : password
         )
         guard activeTest == id else { return }
         activeTest = nil
+        guard revision == WebDavStore.shared.configurationRevision else { return }
         if let answer {
             problem = answer
         } else {
@@ -169,10 +191,15 @@ struct WebDavSettingsSheet: View {
 
     private func save() {
         let trimmedUrl = url.trimmingCharacters(in: .whitespaces)
+        if let addressProblem {
+            resetTest()
+            problem = addressProblem
+            return
+        }
         guard WebDavStore.shared.save(
             url: trimmedUrl,
             username: username.trimmingCharacters(in: .whitespaces),
-            password: password.isEmpty && canReusePassword ? nil : password
+            password: password.isEmpty ? nil : password
         ) else { showCredentialError(); return }
         // The stored address is the normalized one — a scheme added, trailing slashes
         // trimmed — so the field is re-read rather than left showing what was typed.

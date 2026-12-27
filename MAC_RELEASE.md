@@ -10,6 +10,11 @@ container are unavailable in this ad-hoc package.
 
 ## Build and package
 
+The packaging script uses Python 3 to validate both bundles, the updater
+configuration and the signing entitlements. Run
+`python3 scripts/test_package_mac_dmg.py` for a local test with simulated Apple
+tools. The real signing and disk image checks require macOS.
+
 Create an Apple Silicon Release archive without code signing, then copy its app
 bundle into a folder named `BitChord.app` inside an export directory:
 

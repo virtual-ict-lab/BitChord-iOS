@@ -292,6 +292,177 @@ for id in AutomixModelStore.ModelID.allCases {
     }
 }
 
+// MARK: - 1d. Fallback recovery requires an independent verification record
+
+print("\nverified fallback recovery")
+for id in AutomixModelStore.ModelID.allCases {
+    let directory = temporaryDirectory("recovery-\(id.rawValue)")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let name = specName(for: id)
+    let file = directory.appendingPathComponent(name)
+    let fallback = directory.appendingPathComponent(name + ".prev")
+    let sidecar = directory.appendingPathComponent("installed.json")
+    let newBytes = Data(repeating: 0x66, count: 2048)
+    try newBytes.write(to: file)
+    let current = spec(id, path: "unused", name: name, sha: sha256(of: file), size: 2048)
+    try FileManager.default.removeItem(at: file)
+    try Data(repeating: 0x55, count: 2048).write(to: fallback)
+    let older = spec(id, path: "unused", name: name, sha: sha256(of: fallback), size: 2048)
+    let orphan = makeStore(directory: directory, specs: [current])
+    check("\(id.rawValue) no trust before refresh", analyzerPath(orphan, id).isEmpty)
+    await orphan.refresh()
+    check("\(id.rawValue) orphan fallback is unavailable",
+          !orphan.isUsingPreviousGraph(id) && analyzerPath(orphan, id).isEmpty
+            && orphan.status(of: id) == .notInstalled)
+    check("\(id.rawValue) orphan has no self-issued receipt", !FileManager.default.fileExists(atPath: sidecar.path))
+    if id == .beatCoreML {
+        let receipt = AutomixModelStore.Record(sha256: older.sha256, bytes: 2048, installedAt: Date())
+        try JSONEncoder().encode([name + ".prev": receipt]).write(to: sidecar)
+        await orphan.refresh()
+        let rebuilt = await orphan.recompileBeatCoreML()
+        check("an old self-issued receipt cannot authorize compilation", rebuilt == nil)
+        let compiled = directory.appendingPathComponent("BeatThisFinal0.mlmodelc.prev")
+        check("no compiled fallback created from unknown bytes", !FileManager.default.fileExists(atPath: compiled.path))
+    }
+
+    // A rollback pin can recover even a legacy ONNX fallback without a receipt.
+    let rollback = makeStore(directory: directory, specs: [older])
+    await rollback.refresh()
+    check("\(id.rawValue) matching rollback pin restores the canonical file",
+          rollback.installedPath(id) == file.path && !analyzerPath(rollback, id).isEmpty)
+    try FileManager.default.moveItem(at: file, to: fallback)
+    let interrupted = makeStore(directory: directory, specs: [current])
+    await interrupted.refresh()
+    check("\(id.rawValue) interrupted parking recovers the matching receipt",
+          interrupted.isUsingPreviousGraph(id) && !analyzerPath(interrupted, id).isEmpty)
+    let relaunched = makeStore(directory: directory, specs: [current])
+    await relaunched.refresh()
+    check("\(id.rawValue) verified fallback survives relaunch", relaunched.isUsingPreviousGraph(id))
+
+    // A same-size replacement after refresh must not reach the loader.
+    let damaged = Data(repeating: 0x77, count: 2048)
+    try damaged.write(to: fallback, options: .atomic)
+    check("\(id.rawValue) changed fallback is hidden immediately",
+          !relaunched.isUsingPreviousGraph(id) && analyzerPath(relaunched, id).isEmpty)
+    let accepted = await relaunched.verify(id)
+    check("\(id.rawValue) verify rejects a changed fallback", !accepted)
+    await relaunched.refresh()
+    check("\(id.rawValue) refresh cannot bless a changed fallback",
+          relaunched.status(of: id) == .notInstalled && analyzerPath(relaunched, id).isEmpty)
+
+    try newBytes.write(to: directory.appendingPathComponent(name + ".part"))
+    await relaunched.refresh()
+    check("\(id.rawValue) pending install replaces damaged fallback",
+          relaunched.status(of: id).isInstalled && !FileManager.default.fileExists(atPath: fallback.path))
+    try damaged.write(to: file, options: .atomic)
+    await relaunched.refresh()
+    check("\(id.rawValue) same-size damage invalidates a current receipt",
+          !relaunched.status(of: id).isInstalled && analyzerPath(relaunched, id).isEmpty)
+}
+
+do {
+    let directory = temporaryDirectory("compile-recovery")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let name = specName(for: .beatCoreML)
+    let file = directory.appendingPathComponent(name)
+    let part = directory.appendingPathComponent(name + ".part")
+    let fallback = directory.appendingPathComponent(name + ".prev")
+    let compiled = directory.appendingPathComponent("BeatThisFinal0.mlmodelc.prev")
+    try Data(repeating: 0x31, count: 512).write(to: file)
+    let old = spec(.beatCoreML, path: "unused", name: name, sha: sha256(of: file), size: 512)
+    let original = makeStore(directory: directory, specs: [old])
+    await original.refresh()
+    try Data(repeating: 0x32, count: 512).write(to: part)
+    let newer = spec(.beatCoreML, path: "unused", name: name, sha: sha256(of: part), size: 512)
+    let failing = AutomixModelStore(directory: directory, specs: [newer], compileCoreML: { _, _ in false })
+    await failing.refresh()
+    check("a failed compile keeps the last working accelerator",
+          failing.beatCoreML?.identity == old.sha256 && failing.isUsingPreviousGraph(.beatCoreML))
+    try Data([1, 2, 3]).write(to: compiled.appendingPathComponent("unrelated"))
+    check("changed compiled fallback is not paired with a verified archive", failing.beatCoreML == nil)
+    let retry = makeStore(directory: directory, specs: [newer])
+    await retry.refresh()
+    check("retry builds the current version from the verified archive",
+          retry.status(of: .beatCoreML).isInstalled && retry.beatCoreML?.identity == newer.sha256)
+    check("a working replacement retires both old files",
+          !FileManager.default.fileExists(atPath: fallback.path) && !FileManager.default.fileExists(atPath: compiled.path))
+}
+
+do {
+    let directory = temporaryDirectory("cancel-before-start")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = makeStore(directory: directory, specs: [])
+    store.start(.beat, allowMetered: false)
+    store.remove(.beat)
+    await Task.yield()
+    check("a cancelled queued download cannot restore status after removal",
+          store.status(of: .beat) == .notInstalled)
+}
+
+do {
+    let directory = temporaryDirectory("remove-while-compiling")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let name = specName(for: .beatCoreML)
+    let part = directory.appendingPathComponent(name + ".part")
+    try Data(repeating: 0x45, count: 512).write(to: part)
+    let current = spec(.beatCoreML, path: "unused", name: name, sha: sha256(of: part), size: 512)
+    let started = DispatchSemaphore(value: 0)
+    let resume = DispatchSemaphore(value: 0)
+    let store = AutomixModelStore(directory: directory, specs: [current], compileCoreML: { _, destination in
+        started.signal()
+        guard resume.wait(timeout: .now() + 10) == .success else { return false }
+        try? FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        return true
+    })
+    let installing = Task { @MainActor in await store.refresh() }
+    let running = await Task.detached { started.wait(timeout: .now() + 10) == .success }.value
+    check("verified pending archive reaches the compiler", running)
+    store.remove(.beatCoreML)
+    resume.signal()
+    await installing.value
+    check("removed model stays absent after the old compile finishes",
+          store.status(of: .beatCoreML) == .notInstalled && store.beatCoreML == nil)
+    let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+    check("no compiled bundle, snapshot or scratch is resurrected", Set(files).isSubset(of: ["installed.json"]))
+}
+
+do {
+    let directory = temporaryDirectory("fallback-link")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let name = specName(for: .beat)
+    let unrelated = directory.appendingPathComponent("unrelated")
+    let previous = directory.appendingPathComponent(name + ".prev")
+    try Data(repeating: 0x23, count: 512).write(to: unrelated)
+    try FileManager.default.createSymbolicLink(at: previous, withDestinationURL: unrelated)
+    let current = spec(.beat, path: "unused", name: name, sha: sha256(of: unrelated), size: 512)
+    let store = makeStore(directory: directory, specs: [current])
+    await store.refresh()
+    check("a symbolic link cannot become the pinned graph", !store.beatAvailable && store.analyzerPaths.beat.isEmpty)
+    store.remove(.beat)
+    check("removing a fallback link leaves its target intact", storedSize(unrelated) == 512)
+}
+
+do {
+    let directory = temporaryDirectory("bounded-update")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let name = specName(for: .beat)
+    let part = directory.appendingPathComponent(name + ".part")
+    try Data(repeating: 0x34, count: 128).write(to: part)
+    let limited = spec(.beat, path: "good.bin", name: name, sha: fixture.goodSHA, size: 512)
+    let store = makeStore(directory: directory, specs: [limited])
+    await store.download(.beat, allowMetered: true)
+    check("oversized response leaves resume bytes intact", storedSize(part) == 128)
+    check("oversized response cannot install a model", !store.beatAvailable)
+
+    let unrelated = directory.appendingPathComponent("unrelated")
+    try FileManager.default.moveItem(at: part, to: unrelated)
+    try FileManager.default.createSymbolicLink(at: part, withDestinationURL: unrelated)
+    let correct = spec(.beat, path: "good.bin", name: name, sha: fixture.goodSHA, size: fixture.size)
+    let retry = makeStore(directory: directory, specs: [correct])
+    await retry.download(.beat, allowMetered: true)
+    check("resume does not append through a symbolic link", storedSize(unrelated) == 128)
+}
+
 // MARK: - 1e. The old 113 MB vocal download is removed, and the new one is kept
 
 print("\nlegacy vocal download")

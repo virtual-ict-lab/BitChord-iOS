@@ -102,14 +102,14 @@ object ServerUrl {
         val rawPath = rest.substringAfter('/', "")
         if (authority.isEmpty()) return ServerUrlValidationResult.Invalid(ServerUrlError.InvalidHost)
 
-        // Userinfo is dropped rather than refused: it is never meaningful here, and
-        // a URL carrying credentials to a party server is not one anybody means.
-        val hostPort = authority.substringAfterLast('@')
-
-        val (hostPart, portPart) = splitHostPort(hostPort)
+        // Never silently discard part of the authority. The same address is used
+        // for the preview, membership request and authenticated socket.
+        if ('@' in authority) return ServerUrlValidationResult.Invalid(ServerUrlError.InvalidHost)
+        val (hostPart, portPart) = splitHostPort(authority)
+            ?: return ServerUrlValidationResult.Invalid(ServerUrlError.InvalidHost)
         val port = when {
             portPart == null -> -1
-            !portPart.all { it.isDigit() } || portPart.isEmpty() ->
+            !portPart.all { it in '0'..'9' } || portPart.isEmpty() ->
                 return ServerUrlValidationResult.Invalid(ServerUrlError.InvalidPort)
             else -> portPart.toIntOrNull()
                 ?: return ServerUrlValidationResult.Invalid(ServerUrlError.InvalidPort)
@@ -121,8 +121,12 @@ object ServerUrl {
         val host = canonicalHost(hostPart) ?: return ServerUrlValidationResult.Invalid(ServerUrlError.InvalidHost)
 
         val segments = rawPath.split('/').filter { it.isNotEmpty() }
-        if (segments.any { it == "." || it == ".." }) {
-            return ServerUrlValidationResult.Invalid(ServerUrlError.InvalidPath)
+        for (segment in segments) {
+            val decoded = JamInviteLink.percentDecode(segment, strict = true)
+                ?: return ServerUrlValidationResult.Invalid(ServerUrlError.InvalidPath)
+            if (decoded == "." || decoded == ".." || decoded.any { it == '/' || it == '\\' || it.isISOControl() }) {
+                return ServerUrlValidationResult.Invalid(ServerUrlError.InvalidPath)
+            }
         }
         // A base has no trailing slash, so that appending "/api/parties" cannot
         // produce a doubled separator. This is the single most common thing to get
@@ -147,30 +151,58 @@ object ServerUrl {
      * The bracket check is the whole reason this is not `split(":")`: without it,
      * `[::1]:8000` loses its port and `[::1]` is read as a host with an empty port.
      */
-    private fun splitHostPort(hostPort: String): Pair<String, String?> {
+    private fun splitHostPort(hostPort: String): Pair<String, String?>? {
         if (hostPort.startsWith("[")) {
             val close = hostPort.indexOf(']')
-            if (close < 0) return hostPort to null
+            if (close < 0) return null
             val host = hostPort.substring(0, close + 1)
             val after = hostPort.substring(close + 1)
-            return host to after.takeIf { it.startsWith(":") }?.substring(1)
+            if (after.isEmpty()) return host to null
+            if (!after.startsWith(":")) return null
+            return host to after.substring(1)
         }
         val colon = hostPort.lastIndexOf(':')
         if (colon < 0) return hostPort to null
+        if (colon != hostPort.indexOf(':')) return null
         return hostPort.substring(0, colon) to hostPort.substring(colon + 1)
+    }
+
+    private fun isIPv4(address: String): Boolean {
+        val octets = address.split('.')
+        return octets.size == 4 && octets.all {
+            it.length in 1..3 && (it.length == 1 || it.first() != '0') &&
+                it.all { ch -> ch in '0'..'9' } && it.toInt() <= 255
+        }
+    }
+
+    private fun isIPv6(address: String): Boolean {
+        // Eight 16-bit words. A single "::" replaces at least one word, and
+        // a final dotted-decimal IPv4 address accounts for the last two.
+        if (address.length !in 2..45) return false
+        val words = if ('.' in address) {
+            val tail = address.substringAfterLast(':', "")
+            if (!isIPv4(tail)) return false
+            address.dropLast(tail.length) + "0:0"
+        } else address
+        val halves = words.split("::", limit = 3)
+        if (halves.size > 2) return false
+        var count = 0
+        for (half in halves) {
+            if (half.isEmpty()) continue
+            for (word in half.split(':')) {
+                if (word.length !in 1..4 || word.any { it !in "0123456789abcdefABCDEF" }) return false
+                count++
+            }
+        }
+        return if (halves.size == 2) count < 8 else count == 8
     }
 
     /** The canonical form of a host, or null when it is not a host. */
     private fun canonicalHost(rawHost: String): String? {
         if (rawHost.isEmpty()) return null
 
-        // IPv6, bracketed or not, is canonicalised rather than label-checked: a
-        // colon in a host can only be an address literal, and treating it as a
-        // name is how `[::1]` gets refused as having a malformed label.
-        val unbracketed = rawHost.removePrefix("[").removeSuffix("]")
-        if (unbracketed.contains(':')) {
-            if (unbracketed.isEmpty()) return null
-            return "[${unbracketed.lowercase()}]"
+        if (rawHost.startsWith('[') && rawHost.endsWith(']')) {
+            return rawHost.lowercase().takeIf { isIPv6(it.substring(1, it.lastIndex)) }
         }
 
         // `localhost` is the one single-label host allowed, because a party server
@@ -186,6 +218,13 @@ object ServerUrl {
 
         val labels = rawHost.split('.')
         if (labels.size < 2) return null
+        // Browsers also parse mixed hexadecimal and decimal forms as IPv4.
+        // Only the same four decimal octets are stable across both transports.
+        val numericAddress = labels.all { part ->
+            part.all { it in '0'..'9' } || (part.startsWith("0x", ignoreCase = true) &&
+                part.drop(2).all { it in "0123456789abcdefABCDEF" })
+        }
+        if (numericAddress && !isIPv4(rawHost)) return null
         for (label in labels) {
             if (label.isEmpty() || label.length > MAX_LABEL_LENGTH) return null
             if (!label.matches(LABEL)) return null

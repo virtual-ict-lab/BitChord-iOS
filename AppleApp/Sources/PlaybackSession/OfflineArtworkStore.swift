@@ -44,8 +44,21 @@ actor OfflineArtworkStore {
     nonisolated static func coverURL(audioPath: String) -> URL { URL(fileURLWithPath: audioPath).appendingPathExtension("artwork") }
     nonisolated private static func recordURL(_ audioPath: String) -> URL { URL(fileURLWithPath: audioPath).appendingPathExtension("artwork.json") }
     nonisolated static func remove(audioPath: String) {
-        try? FileManager.default.removeItem(at: coverURL(audioPath: audioPath))
-        try? FileManager.default.removeItem(at: recordURL(audioPath))
+        guard DiskCache.isDirectory(coverURL(audioPath: audioPath).deletingLastPathComponent()) else { return }
+        DiskCache.removeFile(coverURL(audioPath: audioPath))
+        DiskCache.removeFile(recordURL(audioPath))
+    }
+
+    nonisolated private static func isAudioFile(_ path: String) -> Bool {
+        let file = URL(fileURLWithPath: path, isDirectory: false)
+        return DiskCache.isDirectory(file.deletingLastPathComponent()) && DiskCache.isRegularFile(file)
+    }
+
+    // Both sidecar destinations must be usable before replacing either one.
+    nonisolated private static func canWriteFile(_ url: URL) -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) != 0 { return errno == ENOENT }
+        return info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) && info.st_nlink == 1
     }
 
     nonisolated private static func dimensions(_ data: Data) -> (width: Int, height: Int)? {
@@ -85,19 +98,22 @@ actor OfflineArtworkStore {
     }
 
     private func read(_ url: URL, limit: Int = 2 * 1024 * 1024) -> Data? {
-        guard let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber,
-              bytes.intValue > 0, bytes.intValue <= limit else { return nil }
+        guard DiskCache.isDirectory(url.deletingLastPathComponent()),
+              let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let bytes = attributes[.size] as? NSNumber,
+              bytes.int64Value > 0, bytes.int64Value <= Int64(limit) else { return nil }
         return try? Data(contentsOf: url)
     }
     func image(_ data: Data) -> Data? { Self.normalized(data) }
     private func loadOwners() {
         guard owners == nil else { return }
         owners = [:]
-        for directory in audioDirectories {
+        for directory in audioDirectories where DiskCache.isDirectory(directory) {
             let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
             for file in files where file.lastPathComponent.hasSuffix(".artwork.json") {
                 let path = file.deletingPathExtension().deletingPathExtension().path
-                if FileManager.default.fileExists(atPath: path), let data = read(file, limit: 4096),
+                if Self.isAudioFile(path), let data = read(file, limit: 4096),
                    let record = try? JSONDecoder().decode(Record.self, from: data) {
                     owners?[record.key, default: []].insert(path)
                 }
@@ -105,7 +121,7 @@ actor OfflineArtworkStore {
         }
     }
     func data(audioPath: String, matchingKey: String? = nil) -> Data? {
-        guard FileManager.default.fileExists(atPath: audioPath),
+        guard Self.isAudioFile(audioPath),
               let metadata = read(Self.recordURL(audioPath), limit: 4096),
               let record = try? JSONDecoder().decode(Record.self, from: metadata),
               matchingKey == nil || record.key == matchingKey,
@@ -158,8 +174,9 @@ actor OfflineArtworkStore {
     }
     func clearTransientImages() {
         cacheGeneration &+= 1
+        guard DiskCache.isDirectory(imageDirectory) else { return }
         let files = (try? FileManager.default.contentsOfDirectory(at: imageDirectory, includingPropertiesForKeys: nil)) ?? []
-        for file in files where Self.isRawImageFile(file) { try? FileManager.default.removeItem(at: file) }
+        for file in files where Self.isRawImageFile(file) { DiskCache.removeFile(file) }
     }
 
     nonisolated static func isRawImageFile(_ url: URL) -> Bool {
@@ -170,18 +187,20 @@ actor OfflineArtworkStore {
         guard let image = Self.normalized(data), let pixels = Self.pixels(image) else { return nil }
         if let generation, generation != cacheGeneration { return image }
         try? FileManager.default.createDirectory(at: imageDirectory, withIntermediateDirectories: true)
+        guard DiskCache.isDirectory(imageDirectory) else { return image }
         let key = Self.key(url: url, headers: headers)
         if requestedPixels > pixels {
             let file = imageDirectory.appendingPathComponent("rendition-" + key)
             let previous = read(file, limit: 512).flatMap { try? JSONDecoder().decode(Rendition.self, from: $0) }
-            if requestedPixels >= (previous?.requested ?? 0) {
-                try? JSONEncoder().encode(Rendition(requested: requestedPixels, received: pixels)).write(to: file, options: .atomic)
+            if requestedPixels >= (previous?.requested ?? 0), Self.canWriteFile(file),
+               let record = try? JSONEncoder().encode(Rendition(requested: requestedPixels, received: pixels)),
+               (try? record.write(to: file, options: .atomic)) != nil {
                 DiskCache.allowLockedPlayback(file)
             }
         }
         let file = imageDirectory.appendingPathComponent("cover-" + key)
         if let saved = cachedData(url: url, headers: headers), (Self.pixels(saved) ?? 0) >= pixels { return saved }
-        try? image.write(to: file, options: .atomic)
+        guard Self.canWriteFile(file), (try? image.write(to: file, options: .atomic)) != nil else { return image }
         DiskCache.allowLockedPlayback(file)
         if Date().timeIntervalSince(lastTrim) > 60 {
             lastTrim = Date(); DiskCache.trimFolder(imageDirectory, limitBytes: diskLimit)
@@ -189,7 +208,7 @@ actor OfflineArtworkStore {
         return image
     }
     @discardableResult func retain(data: Data, url: String, headers: [String: String], audioPath: String) -> Data? {
-        guard FileManager.default.fileExists(atPath: audioPath), let pixels = Self.pixels(data) else { return nil }
+        guard Self.isAudioFile(audioPath), let pixels = Self.pixels(data) else { return nil }
         let key = Self.key(url: url, headers: headers)
         if let metadata = read(Self.recordURL(audioPath), limit: 4096),
            let saved = try? JSONDecoder().decode(Record.self, from: metadata), saved.key == key,
@@ -198,13 +217,14 @@ actor OfflineArtworkStore {
         return write(image: image, key: key, audioPath: audioPath)
     }
     func copy(from sourcePath: String, to audioPath: String) -> Bool {
-        guard FileManager.default.fileExists(atPath: audioPath),
+        guard Self.isAudioFile(audioPath),
               let metadata = read(Self.recordURL(sourcePath), limit: 4096),
               let record = try? JSONDecoder().decode(Record.self, from: metadata),
               let image = data(audioPath: sourcePath) else { return false }
         return write(image: image, key: record.key, audioPath: audioPath) != nil
     }
     private func write(image: Data, key: String, audioPath: String) -> Data? {
+        guard Self.canWriteFile(Self.coverURL(audioPath: audioPath)), Self.canWriteFile(Self.recordURL(audioPath)) else { return nil }
         let record = Record(key: key, sha256: Self.digest(image), pixels: Self.pixels(image) ?? 0)
         if let previous = read(Self.recordURL(audioPath), limit: 4096),
            let saved = try? JSONDecoder().decode(Record.self, from: previous), saved.key == key,
@@ -213,7 +233,7 @@ actor OfflineArtworkStore {
             try image.write(to: Self.coverURL(audioPath: audioPath), options: .atomic)
             try JSONEncoder().encode(record).write(to: Self.recordURL(audioPath), options: .atomic)
             DiskCache.allowLockedPlayback(Self.coverURL(audioPath: audioPath)); DiskCache.allowLockedPlayback(Self.recordURL(audioPath))
-            guard FileManager.default.fileExists(atPath: audioPath) else { Self.remove(audioPath: audioPath); return nil }
+            guard Self.isAudioFile(audioPath) else { Self.remove(audioPath: audioPath); return nil }
             loadOwners(); owners?[key, default: []].insert(audioPath)
             NotificationCenter.default.post(name: Self.didSaveCover, object: audioPath)
             return image

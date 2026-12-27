@@ -80,13 +80,11 @@ extension PlaybackController {
             // loaded track was paused. Reactivate it off the main thread before
             // releasing the output callback; a cold restored track takes the
             // load path above, which already waits for activation before open.
-            resumeGeneration &+= 1
+            beginLoadedResume()
             let generation = resumeGeneration
             let selection = playGeneration
             let gate = loadSubmissionGate
             let usesDolby = dolbyRenderer != nil
-            // Reflect intent immediately so a second tap cancels this resume.
-            state = .playing
             let engine = self.engine
             let retainedActiveSession = AudioSessionManager.isActive
             let task = Task.detached(priority: .userInitiated) { [weak self] in
@@ -110,12 +108,17 @@ extension PlaybackController {
                     )
                 } catch {
                     await MainActor.run { [weak self] in
-                        guard let self, self.resumeGeneration == generation,
-                              self.playGeneration == selection else { return }
+                        guard let self, self.canCompleteLoadedResume(intent: generation, selection: selection) else { return }
                         self.audioActivationFailed(error)
                     }
                     return
                 }
+                // The load gate does not change when the listener pauses
+                // and resumes the same track during audio activation.
+                let stillCurrent = await MainActor.run { [weak self] in
+                    self?.canCompleteLoadedResume(intent: generation, selection: selection) == true
+                }
+                guard stillCurrent else { return }
                 do {
                     _ = try gate.performIfCurrent(generation: selection) {
                         if usesDolby { return }
@@ -152,13 +155,10 @@ extension PlaybackController {
                         )
                     }
                 } catch {
-                    NSLog("[BitChord] resume output preparation failed; continuing with current output: \(error)")
+                    NSLog("[BitChord] resume output preparation failed; continuing with current output")
                 }
                 await MainActor.run { [weak self] in
-                    guard let self,
-                          self.resumeGeneration == generation,
-                          self.playGeneration == selection, self.isPlaying,
-                          self.current?.id == self.engineLoadedId,
+                    guard let self, self.canCompleteLoadedResume(intent: generation, selection: selection),
                           let entry = self.current
                     else { return }
                     do {
@@ -168,7 +168,11 @@ extension PlaybackController {
                         self.positionSampledAt = Date()
                         self.nowPlaying.updateRate(self.playbackRate, position: self.position)
                         self.nowPlaying.playbackDidStart()
-                        self.publishPresence()
+                        self.reportPlaybackStartIfNeeded()
+                        self.widgetPublisher.publish(entry: entry, isPlaying: true,
+                            canNext: self.canPlayNext, canPrevious: self.canPlayPrevious)
+                        FriendsStore.shared.playbackChanged()
+                        self.resumeQualitySearchAfterRouteChange()
                         VideoPlayback.shared.transportClockChanged()
                     } catch {
                         self.nowPlaying.updateRate(0, position: self.position)
@@ -185,18 +189,6 @@ extension PlaybackController {
             _ = task
 #endif
         }
-    }
-
-    /// A load that finished after the listener paused it: loaded, not audible.
-    func settleHeldLoad() {
-        holdAfterLoad = false
-        try? engine.pause()
-        VideoPlayback.shared.transportClockChanged()
-        dolbyRenderer?.pause()
-        state = .paused
-        positionSampledAt = Date()
-        nowPlaying.updateRate(0, position: position)
-        persistSession()
     }
 
     func cancelPendingPartyLoad(from membership: PartyMembership) {
@@ -227,6 +219,12 @@ extension PlaybackController {
         #endif
         try? engine.pause()
         if loading {
+            // Interruption or remote Pause invalidates the load. Keep its
+            // target so Play does not restart a restored track from zero.
+            if !cancelPendingLoad, loadingGeneration == playGeneration, let current {
+                restoredStart = (current.id, position)
+                if recoveringEntryID == current.id { recoveryNeedsFreshResolution = true }
+            }
             holdAfterLoad = false
             loadingGeneration = nil
             playGeneration &+= 1
@@ -309,7 +307,8 @@ extension PlaybackController {
         // A paused/inactive output must take the load path, which awaits
         // activation. Instant promotion is reserved for an audible session.
         guard queue.indices.contains(target) else { return false }
-        guard isPlaying, !failedSources.needsRetry(queue[target].id) else { return false }
+        guard isPlaying, pendingStartGeneration != playGeneration,
+              !failedSources.needsRetry(queue[target].id) else { return false }
         // pendingTrack/skipToPending synchronously wait for the mixer. A
         // progressive reader can hold that same thread waiting for bytes.
         // The ordinary load path wakes the outgoing reader and submits the
@@ -456,6 +455,7 @@ extension PlaybackController {
         if routePartyCommand(.seek(requestedSeconds)) { return }
         var seconds = max(0, requestedSeconds)
         if duration > 0, duration.isFinite { seconds = min(seconds, duration) }
+        guard QueueEntry.supportedDuration.contains(seconds) else { return }
         if liveSearchQueue?.waitingAtNaturalEnd == true {
             let paused = state == .paused
             loadCurrent(playingIndex, startAt: seconds)

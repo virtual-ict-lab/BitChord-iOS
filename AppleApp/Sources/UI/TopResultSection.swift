@@ -10,6 +10,7 @@ import BitChordShared
 struct TopResultSection: View {
     @Environment(PlaybackController.self) private var controller
     @Environment(AppModel.self) private var appModel
+    @Environment(AuthController.self) private var auth
 
     let hit: SearchHitDTO
     let scope: SearchView.Scope
@@ -137,6 +138,7 @@ struct TopResultSection: View {
             }
             .buttonStyle(.bordered)
             Button {
+                guard auth.signedIn else { auth.loginPresented = true; return }
                 if let videoId = hit.videoId {
                     RecentSearchStore.record(RecentSearchEntity(
                         id: videoId, title: hit.title,

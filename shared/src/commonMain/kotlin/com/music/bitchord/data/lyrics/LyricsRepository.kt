@@ -8,6 +8,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -92,7 +93,7 @@ object LyricsRepository {
         /** A provider-wide refusal is not a per-track miss. */
         onSourceBlocked: (suspend (LyricsSource) -> Unit)? = null,
     ): Result? = coroutineScope {
-        val configuredSequence = order.filter { it in sources } +
+        val configuredSequence = order.filter { it in sources }.distinct() +
             LyricsSource.entries.filter { it in sources && it !in order }
         val sequence = identityAwareOrder(configuredSequence, videoId)
 
@@ -113,9 +114,6 @@ object LyricsRepository {
             null
         }
         val recording = known ?: hit?.isrc?.takeIf { it.isNotBlank() }
-        if (recording != null) {
-            DebugLog.d("lyrics: recording is $recording")
-        }
 
         val racing: List<Pair<LyricsSource, Deferred<Result?>>> = sequence.map { source ->
             source to async(Dispatchers.Default) {
@@ -126,13 +124,16 @@ object LyricsRepository {
                         recording, hit,
                     )?.let { rawLines ->
                         val lines = LyricsMatching.normalize(rawLines.withBackgroundVocals())
-                        lines.takeIf { LyricsMatching.hasPlausibleDuration(it, durationMs) }
+                        lines.takeIf { it.any { line -> line.text.isNotBlank() } && LyricsMatching.hasPlausibleDuration(it, durationMs) }
                             ?.let { Result(source, it) }
                             ?: run {
                                 DebugLog.d("${source.name} returned an implausible lyric timeline; ignoring it")
                                 null
                             }
                     }
+                    // Some providers turn a cancelled HTTP call into a miss.
+                    // Keep the picker in sync with the actual race outcome.
+                    ensureActive()
                     onSourceResult?.invoke(source, found)
                     found
                 } catch (cancelled: CancellationException) {
@@ -143,7 +144,7 @@ object LyricsRepository {
                     onSourceBlocked?.invoke(source)
                     null
                 } catch (e: Exception) {
-                    DebugLog.d("${source.name} failed: ${e.message}")
+                    DebugLog.d("${source.name} failed")
                     onSourceResult?.invoke(source, null)
                     null
                 }
@@ -259,6 +260,9 @@ object LyricsRepository {
         LyricsSource.YOUTUBE_TRANSCRIPT,
         LyricsSource.YOUTUBE_MUSIC,
     )
+
+    internal fun textSearchSources(sources: Set<LyricsSource>): Set<LyricsSource> =
+        sources - VIDEO_ID_SOURCES
 
     /**
      * Whichever source won, its lines get the same last pass: the answering

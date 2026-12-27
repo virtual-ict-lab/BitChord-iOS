@@ -64,7 +64,8 @@ object AuthBridge {
     }
 
     /** Same name-match as upstream `AuthStore.hasApiSid` — not a substring. */
-    fun hasApiSid(cookieHeader: String): Boolean = Innertube.hasApiSid(cookieHeader)
+    fun hasApiSid(cookieHeader: String): Boolean =
+        cookieHeader.none { it.isISOControl() } && Innertube.hasApiSid(cookieHeader)
 
     /**
      * Whether a bridge's failure message is the store's "session is gone"
@@ -90,7 +91,7 @@ object AuthBridge {
             StreamResolver.onSessionChanged()
             return true
         }
-        if (!Innertube.hasApiSid(cookieHeader)) {
+        if (!hasApiSid(cookieHeader)) {
             DebugLog.w("refusing a session cookie with no SAPISID signing secret")
             return false
         }

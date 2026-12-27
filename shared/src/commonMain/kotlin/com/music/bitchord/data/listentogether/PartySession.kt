@@ -58,6 +58,8 @@ class PartySession {
      * something an observing view can be told about.
      */
     fun recordPong(sentAtLocalMs: Long, serverMs: Long, receivedAtLocalMs: Long) {
+        // An impossible echo would otherwise win the minimum-RTT window as a zero-latency pong.
+        if (sentAtLocalMs !in 0..receivedAtLocalMs || serverMs < 0) return
         clock.record(sentAtLocalMs, serverMs, receivedAtLocalMs)
         _state.update {
             it.copy(clockSynced = clock.synced, roundTripMs = clock.roundTripMs)
@@ -65,9 +67,16 @@ class PartySession {
     }
 
     /** A pause fixes the position. Project a playing track only once the clock is synced. */
-    fun correctedPosition(playback: PartyPlayback, localNowMs: Long): Long =
-        if (playback.isPlaying) clock.positionFor(playback.positionMs, playback.anchorMs, localNowMs)
-        else playback.positionMs.coerceAtLeast(0)
+    fun correctedPosition(playback: PartyPlayback, localNowMs: Long): Long {
+        if (!playback.isPlaying) return playback.positionMs.coerceIn(0, PartyFrameCodec.MAX_POSITION_MS)
+        if (!clock.synced) return 0
+        if (playback.anchorMs <= 0) return playback.effectivePositionMs.coerceIn(0, PartyFrameCodec.MAX_POSITION_MS)
+        val projected = clock.positionFor(playback.positionMs, playback.anchorMs, localNowMs)
+        // A stale or missing anchor can turn a valid position into a Unix
+        // timestamp. Keep that out of the player's signed 32-bit seconds.
+        return if (projected <= PartyFrameCodec.MAX_POSITION_MS) projected
+        else playback.effectivePositionMs.coerceIn(0, PartyFrameCodec.MAX_POSITION_MS)
+    }
 
     // Keep one queue request in flight across consecutive state frames. Retry
     // if the server did not answer, for example after refusing a burst of frames.
@@ -76,6 +85,9 @@ class PartySession {
 
     @Volatile
     private var membersServerMs: Long = 0
+
+    @Volatile
+    private var playbackServerMs: Long = 0
 
     /**
      * The `seq` of the last state applied, or null when none has been.
@@ -109,11 +121,13 @@ class PartySession {
     }
 
     fun begin(serverBase: String, code: String) {
+        clock.reset()
         this.serverBase = serverBase
         this.code = code
         appliedSeq = null
         queueRefetchAtMs = null
         membersServerMs = 0
+        playbackServerMs = 0
         // Connecting, not live: [PartyConnection.LIVE] arrives with the first frame,
         // and until then there is no party to be in. A screen that showed a party
         // immediately would be showing a thing that has not been confirmed to exist.
@@ -131,14 +145,17 @@ class PartySession {
         }
     }
 
-    fun reset() {
+    fun reset() = finish(null)
+
+    private fun finish(error: PartyError?) {
         serverBase = ""
         code = ""
         appliedSeq = null
         queueRefetchAtMs = null
         membersServerMs = 0
+        playbackServerMs = 0
         clock.reset()
-        _state.value = PartyState()
+        _state.value = PartyState(error = error)
     }
 
     companion object {
@@ -167,13 +184,15 @@ class PartySession {
                     inParty = true,
                     connection = PartyConnection.LIVE,
                     you = frame.you,
-                    members = frame.party.members,
+                    // Older welcomes may omit the full roster, but always
+                    // carry our own membership. Later rosters are complete.
+                    members = frame.party.members.ifEmpty { listOf(frame.you) },
                     maxMembers = frame.party.maxMembers,
                     hostOnlyControl = frame.party.hostOnlyControl,
                     playback = frame.party.playback,
                     pauseHadQueuedSuccessor = false,
                     queue = frame.party.queue,
-                    lastServerMs = frame.serverMs,
+                    lastServerMs = maxOf(frame.serverMs, frame.party.serverMs),
                     // A newer playhead can overtake the initial queue on the socket.
                     needsQueueRefetch = frame.party.playback.queueSeq > frame.party.queue.seq,
                     error = null,
@@ -182,6 +201,7 @@ class PartySession {
             queueRefetchAtMs = null
             appliedSeq = frame.party.playback.seq
             membersServerMs = frame.serverMs
+            playbackServerMs = frame.party.serverMs.takeIf { it > 0 } ?: frame.serverMs
             Applied.Members
         }
 
@@ -199,7 +219,7 @@ class PartySession {
 
         is PartyFrame.Members -> {
             // Heartbeats and REST-triggered broadcasts can arrive out of order.
-            if (frame.serverMs > 0 && frame.serverMs < membersServerMs) {
+            if (frame.serverMs < membersServerMs) {
                 Applied.Nothing
             } else {
                 membersServerMs = maxOf(membersServerMs, frame.serverMs)
@@ -249,13 +269,7 @@ class PartySession {
             // A decision, not a disconnection, and the one thing that ends a session
             // rather than the socket. The reason is kept so the screen can say what
             // happened instead of showing a generic failure.
-            _state.update {
-                it.copy(
-                    inParty = false,
-                    connection = PartyConnection.OFFLINE,
-                    error = PartyError("left", frame.reason),
-                )
-            }
+            finish(PartyError("left", frame.reason))
             Applied.Left
         }
 
@@ -274,9 +288,14 @@ class PartySession {
         // control's broadcast. Its queue index belongs to the old shared track.
         if (applied != null && incoming.seq < applied) return Applied.Nothing
         if (incoming.seq == applied && incoming.queueSeq < held.playback.queueSeq) return Applied.Nothing
-        if (incoming.seq == applied && incoming.queueSeq == held.playback.queueSeq &&
-            incoming.updatedAtMs < held.playback.updatedAtMs
-        ) return Applied.Nothing
+        if (incoming.seq == applied && incoming.queueSeq == held.playback.queueSeq) {
+            if (incoming.updatedAtMs < held.playback.updatedAtMs) return Applied.Nothing
+            // AutoPlay can change without either revision advancing. A delayed
+            // heartbeat must not roll it back. Pongs have their own timestamps.
+            if (incoming.updatedAtMs == held.playback.updatedAtMs &&
+                frame.serverMs < playbackServerMs
+            ) return Applied.Nothing
+        }
 
         // An equal playhead revision can still carry a queue edit or an autoplay change.
         val isNewer = applied == null || incoming.seq > applied
@@ -305,6 +324,7 @@ class PartySession {
             )
         }
         if (isNewer) appliedSeq = incoming.seq
+        playbackServerMs = frame.serverMs
         return when {
             staleQueue -> Applied.Queue
             isNewer -> Applied.Playback
@@ -316,7 +336,9 @@ class PartySession {
     fun queueRefetchSent() {
         val held = _state.value
         if (!held.needsQueueRefetch) return
-        queueRefetchAtMs = held.lastServerMs
+        // A pong or membership change between the failed and successful send
+        // does not date the playback update which requested this queue.
+        queueRefetchAtMs = playbackServerMs
         _state.update { it.copy(needsQueueRefetch = false) }
     }
 }
@@ -374,7 +396,10 @@ data class PartyState(
 ) {
     val host: PartyMember? get() = members.firstOrNull { it.isHost }
 
-    val isHost: Boolean get() = you?.isHost == true
+    // A roster update may reach this device before its terminal bye.
+    private val listed: Boolean get() = members.any(::isMe) || (you == null && members.isEmpty())
+
+    val isHost: Boolean get() = you?.isHost == true && listed
 
     /**
      * This device's member id, or empty before the first frame.
@@ -395,7 +420,17 @@ data class PartyState(
      * disagrees with the server about this is a device whose controls appear to work
      * and do nothing.
      */
-    val canControl: Boolean get() = isHost || !hostOnlyControl
+    val canControl: Boolean get() = listed && (you?.isHost == true || !hostOnlyControl)
+
+    /** Check the current role again when sending, after any host handoff. */
+    internal fun canSend(frame: PartyOutgoing): Boolean {
+        if (!inParty || connection != PartyConnection.LIVE || you == null) return false
+        if (frame !is PartyOutgoing.Control) return true
+        return when (frame.action) {
+            PartyOutgoing.KICK, PartyOutgoing.SET_MAX_MEMBERS, PartyOutgoing.SET_HOST_ONLY_CONTROL -> isHost
+            else -> canControl
+        }
+    }
 
     /**
      * The negative of [canControl], which is the form a view actually wants.

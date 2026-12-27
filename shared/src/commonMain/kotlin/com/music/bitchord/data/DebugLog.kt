@@ -21,22 +21,20 @@ object DebugLog {
 
     const val TAG = "BitChord"
 
-    /**
-     * Off in a release build. Set from the host at startup; a default of true
-     * keeps the resolve path legible during development without a wiring step
-     * that is easy to forget.
-     */
+    /** The host may opt in for debugging. Release builds start silent. */
     @Volatile
-    var enabled: Boolean = true
+    var enabled: Boolean = false
 
-    internal fun sanitize(message: String): String = message
-        .replace(Regex("(?im)^.*(?:authorization\\s*[:=]|cookie\\s*[:=]|set-cookie\\s*[:=]).*$"), "<credential redacted>")
-        .replace(Regex("(?i)(?:SAPISID|__Secure-[13]PAPISID|SID|HSID|sp_dc)=[^;\\s]+"), "<credential redacted>")
-        .replace(Regex("https?://[^\\s\"<>]+")) { match ->
-            runCatching {
-                val url = io.ktor.http.Url(match.value)
-                "${url.protocol.name}://${url.host}/<path redacted>"
-            }.getOrDefault("<URL redacted>")
+    private val credentialField = Regex(
+        """(?i)(?:authorization|cookie|(?:access_|refresh_|id_)?token|SAPISID|SID|HSID|sp_dc|password|api[_-]?key|client_secret|x-[\w-]+-(?:token|key))["']?\s*[:=]|\bbearer\s+""",
+    )
+    private val webAddress = Regex("""(?i)(?:https?|wss?|file)://[^\s"<>]+""")
+    private val privatePath = Regex("""/(?:Users|private|var|home|Volumes)/.*""")
+
+    internal fun sanitize(message: String): String =
+        message.take(32_768).lineSequence().joinToString(" ") { line ->
+            if (credentialField.containsMatchIn(line)) "<credential redacted>"
+            else line.replace(webAddress, "<URL redacted>").replace(privatePath, "<path redacted>")
         }
 
     fun d(message: String) {

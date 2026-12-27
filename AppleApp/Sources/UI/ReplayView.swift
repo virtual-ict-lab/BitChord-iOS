@@ -238,6 +238,10 @@ struct ReplayView: View {
                 await model.loadReplayListingIfNeeded(limit: 10)
             }
             .onChange(of: period) { _, _ in reload() }
+            .task(id: model.period) {
+                guard !seasonalDetails, ArtistFacts.genresEnabled else { return }
+                await loadGenres()
+            }
             .modifier(ReplayStoriesPresentation(
                 storyPage: $storyPage,
                 shareItem: $shareItem,
@@ -489,18 +493,20 @@ struct ReplayView: View {
     private func reload() {
         let name = auth.accountName ?? ""
         model = ReplayModel.load(period: period, holder: name.isEmpty ? "You" : name)
+    }
+
+    private func loadGenres() async {
+        let requested = model.period
         let artists = model.summary.artists.map(\.name)
-        Task {
-            if model.period != .thisYear { await ArtistFacts.shared.warmup(artists: artists) }
-            var map: [String: [String]] = [:]
-            for name in artists {
-                map[name] = await ArtistFacts.shared.genresFor(name)
-            }
-            await MainActor.run {
-                ListeningStore.shared.knownGenres = map
-                model = ReplayModel.load(period: period, holder: model.holder)
-            }
+        if requested != .thisYear { await ArtistFacts.shared.warmup(artists: artists) }
+        var map: [String: [String]] = [:]
+        for name in artists {
+            guard !Task.isCancelled else { return }
+            map[name] = await ArtistFacts.shared.genresFor(name)
         }
+        guard !Task.isCancelled, period == requested, ArtistFacts.genresEnabled else { return }
+        ListeningStore.shared.knownGenres.merge(map) { _, fresh in fresh }
+        model = ReplayModel.load(period: requested, holder: model.holder)
     }
 }
 

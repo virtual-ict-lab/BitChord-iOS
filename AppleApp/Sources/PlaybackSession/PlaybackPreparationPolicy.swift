@@ -1,5 +1,18 @@
 import Foundation
 
+/// Route notifications can repeat, and the output can be absent between two
+/// devices. Only a real return from Bluetooth should restart a provider lookup.
+struct PlaybackQualityRoute {
+    private var wasBluetooth = false
+
+    mutating func observe(kind: String, carriesLossless: Bool) -> Bool {
+        guard !kind.isEmpty else { return false }
+        let bluetooth = kind.lowercased().contains("bluetooth")
+        defer { wasBluetooth = bluetooth }
+        return wasBluetooth && !bluetooth && carriesLossless
+    }
+}
+
 enum PlaybackPreparationPolicy {
     /// Fetch the selected source while the device opens. Even a cache hit
     /// must wait for a working output before the engine can load the track.

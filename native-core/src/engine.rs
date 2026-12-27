@@ -6,11 +6,11 @@ use crate::api::{
     plan_automix_impl_with_tier_and_phrase_bars,
     to_track_source,
 };
-use crate::callback::{CallbackHolder, EngineCallback, SharedEvents};
+use crate::callback::{EngineCallback, SharedEvents};
 use crate::mixer::{Command, TrackInfo};
 use crate::output::{
     acquire_output_exclusive, choose_format, is_lossless_pcm_codec, open_output_stream,
-    pick_output_device, release_output_exclusive, OutputControl, OutputHold,
+    pick_output_device, release_output_exclusive, OutputControl, OutputHold, RebuildRequests,
 };
 use crate::records::{
     AudioSourceFormatRec, AutomixTier, DecodedRegion, EngineError, LoadRequest,
@@ -51,7 +51,6 @@ pub struct PlayerEngine {
     pub(super) started: AtomicBool,
     pub(super) shutdown: Arc<AtomicBool>,
     pub(super) stream: Arc<Mutex<Option<cpal::Stream>>>,
-    pub(super) rebuilding: Arc<AtomicBool>,
     pub(super) output_rate: Arc<AtomicU32>,
     pub(super) output_channels: Arc<AtomicU32>,
     /// The format the host platform asked for, `0` meaning "no opinion". iOS
@@ -130,7 +129,6 @@ impl PlayerEngine {
             started: AtomicBool::new(false),
             shutdown: Arc::new(AtomicBool::new(false)),
             stream: Arc::new(Mutex::new(None)),
-            rebuilding: Arc::new(AtomicBool::new(false)),
             output_rate: Arc::new(AtomicU32::new(0)),
             output_channels: Arc::new(AtomicU32::new(2)),
             requested_rate: Arc::new(AtomicU32::new(0)),
@@ -153,7 +151,7 @@ impl PlayerEngine {
     }
 
     pub fn register_callback(&self, callback: Box<dyn EngineCallback>) {
-        *self.events.inner.lock().unwrap() = Some(CallbackHolder(Arc::from(callback)));
+        self.events.register(callback);
     }
 
     /// Enable the short beat-synced manual-Next transition, matching upstream
@@ -173,103 +171,65 @@ impl PlayerEngine {
         let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
             .format(|buf, record| {
                 use std::io::Write;
-                crate::diagnostics::technical_event(format!(
+                let line = crate::diagnostics::safe_log_line(format!(
                     "{} {}",
                     record.level(),
                     record.args()
                 ));
-                writeln!(buf, "{} {}", record.level(), record.args())
+                crate::diagnostics::technical_event(line.clone());
+                writeln!(buf, "{line}")
             })
             .try_init();
-        if self.started.swap(true, Ordering::SeqCst) {
+        self.start_once(|rx| self.open_initial_output(rate, channels, rx))
+    }
+}
+
+impl PlayerEngine {
+    /// Serialize first starts without publishing success prematurely. Retain the
+    /// original receiver on every failure, including failure to spawn the mixer.
+    fn start_once(
+        &self,
+        setup: impl FnOnce(crossbeam_channel::Receiver<Command>) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let mut receiver = self.command_rx.lock().unwrap();
+        if self.started.load(Ordering::Acquire) {
             return Ok(());
         }
+        setup(receiver.as_ref().ok_or(EngineError::NotStarted)?.clone())?;
+        receiver.take();
+        self.started.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn open_initial_output(
+        &self,
+        rate: Option<f64>,
+        channels: Option<u32>,
+        rx: crossbeam_channel::Receiver<Command>,
+    ) -> Result<(), EngineError> {
         let host = cpal::default_host();
-        let Some(device) = pick_output_device(&host, self.prefer_usb.load(Ordering::Relaxed))
-        else {
-            self.started.store(false, Ordering::Release);
-            return Err(EngineError::NoOutputDevice);
-        };
-        // Remember the platform's request before asking cpal, so a later
-        // rebuild (route change) resolves the same way the first start did.
-        if let Some(r) = rate.filter(|r| *r > 0.0) {
-            self.requested_rate.store(r as u32, Ordering::Relaxed);
-        }
-        if let Some(c) = channels.filter(|c| *c > 0) {
-            self.requested_channels.store(c, Ordering::Relaxed);
-        }
-        let selected = match choose_format(
+        let device = pick_output_device(&host, self.prefer_usb.load(Ordering::Relaxed))
+            .ok_or(EngineError::NoOutputDevice)?;
+        // Only publish the platform request after an initial stream succeeds.
+        let requested_rate = rate.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(0.0) as u32;
+        let requested_channels = channels.unwrap_or(0);
+        let selected = choose_format(
             &device,
-            self.requested_rate.load(Ordering::Relaxed),
-            self.requested_channels.load(Ordering::Relaxed),
+            requested_rate,
+            requested_channels,
             self.pcm_mode.load(Ordering::Relaxed) == 0,
-        ) {
-            Ok(selected) => selected,
-            Err(error) => {
-                self.started.store(false, Ordering::Release);
-                return Err(error);
-            }
-        };
+        )?;
         let sample_rate = selected.sample_rate;
         let channels = selected.channels;
-        self.output_rate.store(sample_rate, Ordering::Relaxed);
-        self.output_channels
-            .store(channels as u32, Ordering::Relaxed);
-        // The device's own name, because "no sound" is otherwise indistinguishable
-        // from "the wrong output". A machine with no real sink (a VM, a session
-        // with nothing plugged in) resolves to a null device that drains as fast
-        // as the callback fires, which looks exactly like a mixer running far too
-        // fast — so the name is what tells those two apart.
-        *self.device_name.lock().unwrap() = device.to_string();
-        log::info!("output {device} — {sample_rate} Hz, {channels} ch");
 
         // Capacity is a one-second recovery ceiling; the mixer fills only 250 ms.
         let ring_cap = sample_rate as usize * 2;
         let (producer, consumer) = rtrb::RingBuffer::<f32>::new(ring_cap);
-        let rx = self
-            .command_rx
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or(EngineError::NotStarted)?;
-        let buffered = self.buffered_frames.clone();
-        let position = self.position_ms.clone();
-        let duration = self.duration_ms.clone();
-        let events = self.events.clone();
-        let shutdown = self.shutdown.clone();
-        let mixer_flush = self.flush_ring.clone();
-        let mixer_bail = self.bail_flush.clone();
-        let nerd = self.nerd.clone();
-        let _ = self
-            .commands
-            .send(Command::ObserveUnderruns(self.callback_underruns.clone()));
-
-        std::thread::Builder::new()
-            .name("native-core-mixer".into())
-            .spawn(move || {
-                crate::qos::raise_current_thread();
-                crate::mixer::run_mixer(
-                    rx,
-                    producer,
-                    buffered,
-                    position,
-                    duration,
-                    sample_rate,
-                    events,
-                    shutdown,
-                    mixer_flush,
-                    mixer_bail,
-                    nerd,
-                )
-            })
-            .map_err(|e| EngineError::StreamInit(e.to_string()))?;
-
         let control = OutputControl {
             shutdown: self.shutdown.clone(),
             commands: self.commands.clone(),
             stream: self.stream.clone(),
-            rebuilding: self.rebuilding.clone(),
-            rebuild_forced: Arc::new(AtomicBool::new(false)),
+            rebuild_requests: Arc::new(RebuildRequests::starting()),
             output_rate: self.output_rate.clone(),
             output_channels: self.output_channels.clone(),
             requested_rate: self.requested_rate.clone(),
@@ -308,16 +268,61 @@ impl PlayerEngine {
         stream
             .play()
             .map_err(|e| EngineError::StreamInit(e.to_string()))?;
+
+        // Only start consuming commands once the device can actually play.
+        // Otherwise an open/play failure strands the mixer on a ring with no
+        // consumer and a subsequent start cannot restore playback.
+        let buffered = self.buffered_frames.clone();
+        let position = self.position_ms.clone();
+        let duration = self.duration_ms.clone();
+        let events = self.events.clone();
+        let shutdown = self.shutdown.clone();
+        let mixer_flush = self.flush_ring.clone();
+        let mixer_bail = self.bail_flush.clone();
+        let nerd = self.nerd.clone();
+        std::thread::Builder::new()
+            .name("native-core-mixer".into())
+            .spawn(move || {
+                crate::qos::raise_current_thread();
+                crate::mixer::run_mixer(
+                    rx,
+                    producer,
+                    buffered,
+                    position,
+                    duration,
+                    sample_rate,
+                    events,
+                    shutdown,
+                    mixer_flush,
+                    mixer_bail,
+                    nerd,
+                )
+            })
+            .map_err(|e| EngineError::StreamInit(e.to_string()))?;
+        let _ = self
+            .commands
+            .send(Command::ObserveUnderruns(self.callback_underruns.clone()));
+        self.requested_rate.store(requested_rate, Ordering::Relaxed);
+        self.requested_channels.store(requested_channels, Ordering::Relaxed);
+        self.output_rate.store(sample_rate, Ordering::Relaxed);
+        self.output_channels.store(channels as u32, Ordering::Relaxed);
+        *self.device_name.lock().unwrap() = device.to_string();
+        log::info!("output started — {sample_rate} Hz, {channels} ch");
         self.active_pcm_mode
             .store(if selected.pcm16 { 0 } else { 1 }, Ordering::Relaxed);
         self.active_bit_perfect_depth
             .store(selected.bit_perfect_depth, Ordering::Relaxed);
         *self.stream.lock().unwrap() = Some(stream);
-        *self.control.lock().unwrap() = Some(control);
+        *self.control.lock().unwrap() = Some(control.clone());
+        control.finish_startup();
         Ok(())
     }
+}
 
+#[uniffi::export]
+impl PlayerEngine {
     pub fn load_track(&self, request: LoadRequest) -> Result<TrackInfoRec, EngineError> {
+        self.require_mixer()?;
         self.output_paused.store(false, Ordering::Release);
         let info = self.load_track_paused(request)?;
         #[cfg(target_os = "ios")]
@@ -328,6 +333,7 @@ impl PlayerEngine {
     /// Loads without releasing the transport mute. The session owner commits
     /// playback with play() only after checking that this is still its selection.
     pub fn load_track_paused(&self, request: LoadRequest) -> Result<TrackInfoRec, EngineError> {
+        self.require_mixer()?;
         let (reply_tx, reply_rx) = crossbeam_channel::bounded::<Result<TrackInfo, String>>(1);
         self.send(Command::Load {
             request: to_track_source(request),
@@ -516,7 +522,7 @@ impl PlayerEngine {
             self.bit_perfect_depth.store(0, Ordering::Relaxed);
             release_output_exclusive();
             bit_perfect_reason = "The route rejected the source-depth integer format".into();
-            let _ = control.rebuild(true);
+            control.rebuild(true)?;
         } else if let Err(error) = result {
             return Err(error);
         }
@@ -547,6 +553,7 @@ impl PlayerEngine {
         request: LoadRequest,
         crossfade_seconds: f64,
     ) -> Result<TrackInfoRec, EngineError> {
+        self.require_mixer()?;
         let (reply_tx, reply_rx) = crossbeam_channel::bounded::<Result<TrackInfo, String>>(1);
         self.send(Command::SwapSource {
             request: to_track_source(request),
@@ -567,6 +574,7 @@ impl PlayerEngine {
         crossfade_seconds: f64,
         expected_source: String,
     ) -> Result<TrackInfoRec, EngineError> {
+        self.require_mixer()?;
         let (reply, result) = crossbeam_channel::bounded(1);
         self.send(Command::ForSource {
             source: expected_source,
@@ -601,6 +609,7 @@ impl PlayerEngine {
     /// the engine is not running) — the caller falls back to a full load.
     /// Read-only and fast: no decoding, no network.
     pub fn pending_track(&self) -> Option<QueuedTrackRec> {
+        self.require_mixer().ok()?;
         let (reply, result) = crossbeam_channel::bounded(1);
         if self.send(Command::PendingTrack { reply }).is_err() {
             return None;
@@ -619,6 +628,7 @@ impl PlayerEngine {
     /// and a trusted beat grid is available. Returns the target's info so the
     /// app can flip its queue index without waiting for the handoff event.
     pub fn skip_to_pending(&self) -> Result<TrackInfoRec, EngineError> {
+        self.require_mixer()?;
         let (reply, result) = crossbeam_channel::bounded(1);
         self.send(Command::SkipToPending {
             skip_mix_enabled: self.skip_mix_enabled.load(Ordering::Acquire),
@@ -678,6 +688,9 @@ impl PlayerEngine {
     /// error event; the position readout reconciles from the playhead on the
     /// next tick either way.
     pub fn seek(&self, seconds: f64) {
+        if !seconds.is_finite() {
+            return;
+        }
         if self
             .send(Command::Seek {
                 seconds: seconds.max(0.0),
@@ -705,7 +718,7 @@ impl PlayerEngine {
             name: self.device_name.lock().unwrap().clone(),
             sample_rate: self.output_rate.load(Ordering::Relaxed),
             channels: self.output_channels.load(Ordering::Relaxed),
-            started: self.started.load(Ordering::Relaxed)
+            started: self.started.load(Ordering::Acquire)
                 && self.output_rate.load(Ordering::Relaxed) > 0,
             sample_format: format.to_string(),
             bit_perfect_active: bit_perfect_depth > 0
@@ -912,6 +925,7 @@ impl PlayerEngine {
         self.send(Command::StartDiagnosticCapture { directory, seconds })
     }
     pub fn finish_diagnostic_capture(&self) -> Result<(), EngineError> {
+        self.require_mixer()?;
         let (reply, response) = crossbeam_channel::bounded(1);
         self.send(Command::FinishDiagnosticCapture { reply: Some(reply) })?;
         response
@@ -1112,6 +1126,37 @@ mod tests {
     use super::PlayerEngine;
 
     #[test]
+    fn reply_based_commands_do_not_queue_before_the_mixer_exists() {
+        let engine = PlayerEngine::new();
+        assert!(engine.pending_track().is_none());
+        assert!(matches!(engine.skip_to_pending(), Err(super::EngineError::NotStarted)));
+        assert_eq!(engine.finish_diagnostic_capture(), Err(super::EngineError::NotStarted));
+        assert!(engine.commands.is_empty());
+    }
+
+    #[test]
+    fn failed_start_preserves_the_receiver_and_a_retry_starts_only_once() {
+        use super::{Command, EngineError};
+        let engine = PlayerEngine::new();
+        engine.set_volume(0.25);
+        let failed = engine.start_once(|_| Err(EngineError::StreamInit("test".into())));
+        assert!(failed.is_err());
+        assert!(!engine.output_device().started);
+        assert!(!engine.started.load(std::sync::atomic::Ordering::Acquire));
+        let mut running = None;
+        engine.start_once(|rx| {
+            running = Some(rx);
+            Ok(())
+        }).unwrap();
+        let running = running.unwrap();
+        assert!(matches!(running.try_recv(), Ok(Command::SetVolume(v)) if v == 0.25));
+        assert!(engine.command_rx.lock().unwrap().is_none());
+        engine.start_once(|_| panic!("duplicate mixer")).unwrap();
+        engine.set_volume(0.75);
+        assert!(matches!(running.try_recv(), Ok(Command::SetVolume(v)) if v == 0.75));
+    }
+
+    #[test]
     fn releasing_engine_stops_idle_mixer_and_releases_its_events() {
         use std::sync::{Arc, atomic::Ordering};
         let engine = PlayerEngine::new();
@@ -1169,6 +1214,16 @@ impl PlayerEngine {
             if running { "started" } else { "paused" }
         );
         Ok(())
+    }
+
+    /// Settings may be staged before startup. Commands that wait for a reply
+    /// must instead fail immediately so they cannot execute after timing out.
+    fn require_mixer(&self) -> Result<(), EngineError> {
+        if self.started.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(EngineError::NotStarted)
+        }
     }
 
     pub(super) fn send(&self, cmd: Command) -> Result<(), EngineError> {

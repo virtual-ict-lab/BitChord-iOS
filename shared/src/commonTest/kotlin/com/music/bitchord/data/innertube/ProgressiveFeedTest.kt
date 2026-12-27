@@ -1,6 +1,7 @@
 package com.music.bitchord.data.innertube
 
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlin.test.*
@@ -43,6 +44,19 @@ class ProgressiveFeedTest {
             browse = { if (it == "FEmusic_charts") error("offline") else page("Primary") })
         assertEquals(listOf("Primary"), results.last().first)
         assertTrue(results.last().second)
+    }
+    @Test fun aSupplementTimeoutStillPublishesTheCompletedPrimaryFeed() = runTest {
+        Innertube.cookie = null
+        val results = mutableListOf<Pair<List<String>, Boolean>>()
+        withTimeout(1_000) {
+            HomeBridge.progressiveFeed(false, Innertube.sessionGeneration, publish = { feed, complete ->
+                results += feed.shelves.map { it.title } to complete
+            }, browse = {
+                if (it == "FEmusic_charts") withTimeout(50) { delay(500) }
+                page("Primary")
+            })
+        }
+        assertEquals(listOf("Primary") to true, results.last())
     }
     @Test fun accountSwitchDiscardsFeed() = runTest {
         Innertube.cookie = null

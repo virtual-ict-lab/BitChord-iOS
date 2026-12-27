@@ -3,6 +3,7 @@ package com.music.bitchord.data.webdav
 import com.music.bitchord.data.http.Http
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.remote.EmbeddedArt
+import com.music.bitchord.data.remote.RemoteArtReader
 import com.music.bitchord.data.remote.RemoteArtworkStore
 import com.music.bitchord.data.remote.WebDavConfig
 import com.music.bitchord.data.remote.WebDavException
@@ -56,10 +57,17 @@ object WebDavBridge {
      * recording and in a bug report. [save] takes a nil password to mean "leave it
      * alone" for the same reason.
      */
-    fun hasPassword(): Boolean = AppSettings.webDavPassword.value.isNotEmpty()
+    fun hasPassword(): Boolean = AppSettings.webDavConnection.password.isNotEmpty()
+
+    fun credentialsAvailable(): Boolean = AppSettings.webDavConnection.credentialAvailable
 
     /** Whether there is an address this feature can dial. */
     fun isConfigured(): Boolean = WebDavRepository.isConfigured()
+
+    fun isValidAddress(url: String): Boolean = WebDavConfig.isConfigured(url)
+
+    fun canSendCredentials(url: String): Boolean =
+        WebDavConfig.canSendCredentials(WebDavConfig.normalizeUrl(url))
 
     /**
      * Store the share.
@@ -68,24 +76,21 @@ object WebDavBridge {
      *   that shows "••••" and leaves the field alone should do — writing the empty
      *   string back would forget the credential because the form did not have it.
      *
-     * A changed address forgets the extracted covers, because that is a different
-     * share; a changed password does not, because the pictures are the same ones and
-     * re-extracting them would cost a ranged read per row for no difference.
+     * An old account's cached images and pending reads are retired together.
      */
     fun save(url: String, username: String, password: String?): Boolean {
-        val before = AppSettings.webDavUrl.value
-        val beforeUser = AppSettings.webDavUsername.value
+        if (url.isNotBlank() && !isValidAddress(url)) return false
+        val previous = AppSettings.webDavConnection.artworkScope
         if (!AppSettings.saveWebDav(url, username, password)) return false
-        if (AppSettings.webDavUrl.value != before || AppSettings.webDavUsername.value != beforeUser) {
-            scope.launch { RemoteArtworkStore.clear() }
-        }
+        scope.launch { RemoteArtworkStore.clearScope(previous) }
         return true
     }
 
     /** Forget the share and its credential together. */
     fun forget(): Boolean {
+        val previous = AppSettings.webDavConnection.artworkScope
         if (!AppSettings.clearWebDav()) return false
-        scope.launch { RemoteArtworkStore.clear() }
+        scope.launch { RemoteArtworkStore.clearScope(previous) }
         return true
     }
 
@@ -102,7 +107,7 @@ object WebDavBridge {
         val failure = WebDavRepository.testConnection(
             url = url,
             username = username,
-            password = resolvePassword(url, username, password),
+            password = WebDavAuth.passwordFor(AppSettings.webDavConnection, url, username, password),
         ) ?: return url
         throw WebDavException(failure.message())
     }
@@ -138,20 +143,25 @@ object WebDavBridge {
      */
     @Throws(WebDavException::class, CancellationException::class)
     suspend fun coverImage(fileUrl: String): CoverImage? {
-        val header = WebDavAuth.headerFor(fileUrl)
+        if (!WebDavConfig.isResourceUrl(fileUrl)) return null
+        val connection = AppSettings.webDavConnection
+        if (!connection.credentialAvailable) return null
+        val owner = connection.artworkScope
+        val header = WebDavAuth.headerFor(fileUrl, connection)
         val response = try {
             Http.getBytesRaw(
                 fileUrl,
                 if (header == null) emptyMap() else mapOf("Authorization" to header),
+                maxBytes = EmbeddedArt.MAX_PICTURE_BYTES + 1,
             )
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Throwable) {
-            throw WebDavException(e.message ?: "Could not fetch the cover")
+        } catch (_: Throwable) {
+            throw WebDavException("Could not fetch the cover")
         }
-        if (response.status !in 200..299) return null
+        if (response.status !in 200..299 || AppSettings.webDavConnection.artworkScope !== owner) return null
         val bytes = response.body ?: return null
-        if (bytes.isEmpty()) return null
+        if (bytes.isEmpty() || bytes.size > EmbeddedArt.MAX_PICTURE_BYTES) return null
         return CoverImage(bytes = bytes.asNSData(), mime = imageMime(fileUrl, bytes))
     }
 
@@ -164,7 +174,15 @@ object WebDavBridge {
      */
     @Throws(WebDavException::class, CancellationException::class)
     suspend fun embeddedCover(fileUrl: String): CoverImage? {
-        val picture = RemoteArtworkStore.resolveArt(fileUrl, WebDavAuth.headerFor(fileUrl)) ?: return null
+        if (!WebDavConfig.isResourceUrl(fileUrl)) return null
+        val connection = AppSettings.webDavConnection
+        if (!connection.credentialAvailable) return null
+        val owner = connection.artworkScope
+        val header = WebDavAuth.headerFor(fileUrl, connection)
+        val picture = RemoteArtworkStore.resolve(fileUrl, owner) {
+            RemoteArtReader.picture(fileUrl, header)
+        } ?: return null
+        if (AppSettings.webDavConnection.artworkScope !== owner) return null
         return CoverImage(bytes = picture.bytes.asNSData(), mime = picture.mime)
     }
 
@@ -214,11 +232,6 @@ object WebDavBridge {
     fun canReusePassword(url: String, username: String): Boolean {
         val connection = AppSettings.webDavConnection
         return WebDavCredentialScope.mayReuse(connection.url, connection.username, url, username)
-    }
-
-    private fun resolvePassword(url: String, username: String, password: String?): String {
-        val connection = AppSettings.webDavConnection
-        return WebDavCredentialScope.resolve(connection.url, connection.username, connection.password, url, username, password)
     }
 
     /**

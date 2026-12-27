@@ -170,7 +170,7 @@ enum MusicUnderstandingAnalyzer {
         } catch {
             guard !Task.isCancelled else { return false }
             if await isForeground() {
-                NSLog("[BitChord] Music Understanding failed for %@: %@", path, String(describing: error))
+                NSLog("[BitChord] Music Understanding failed (code %ld)", (error as NSError).code)
             } else {
                 // Expected, not news: the GPU submission raced a lock and lost.
                 // Suspend the rest of this background stretch so the failure —

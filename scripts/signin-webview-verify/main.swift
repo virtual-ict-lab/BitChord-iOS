@@ -1,7 +1,19 @@
 import AppKit
+import Observation
 import SwiftUI
 import WebKit
 import BitChordShared
+
+// YtMusicLoginView references the app environment. Its WebKit coordinator
+// tests must never install an actual Keychain bridge or restore a real account.
+@MainActor @Observable final class AuthController {
+    var sharedSessionOffer: SharedSessionCredential?
+    var sessionUnavailableReason: String?
+    func adoptSharedSessionOffer(onComplete: @escaping (Bool) -> Void) {
+        fatalError("The isolated browser fixture cannot adopt a shared session")
+    }
+    func dismissSharedSessionOffer() { sharedSessionOffer = nil }
+}
 
 /// Exercises the app's actual coordinator, WebKit cookie store, and page probe.
 /// HTML and credentials are synthetic; no saved account or Keychain is touched.
@@ -38,6 +50,7 @@ import BitChordShared
         for properties: [HTTPCookiePropertyKey: Any] in [
             [.domain: ".youtube.com", .path: "/", .name: "SAPISID", .value: "synthetic-fixture-only", .secure: "TRUE"],
             [.domain: ".google.com", .path: "/", .name: "SID", .value: "foreign-fixture-only"],
+            [.domain: "youtube.com", .path: "/", .name: "HOST_ONLY", .value: "parent-only"],
             [.domain: "music.youtube.com", .path: "/private", .name: "OTHER_PATH", .value: "other-path-only"]
         ] {
             await jar.setCookie(HTTPCookie(properties: properties)!)
@@ -161,9 +174,8 @@ import BitChordShared
         hosted.layoutSubtreeIfNeeded()
         if let bitmap = hosted.bitmapImageRepForCachingDisplay(in: hosted.bounds) {
             hosted.cacheDisplay(in: hosted.bounds, to: bitmap)
-            let png = bitmap.representation(using: .png, properties: [:])!
-            try? png.write(to: URL(fileURLWithPath: "/tmp/bitchord-auth-mac-preview.png"))
-            check("the polished review card renders at the Mac sheet size", true)
+            let png = bitmap.representation(using: .png, properties: [:])
+            check("the polished review card renders at the Mac sheet size", png?.isEmpty == false)
         } else { check("the polished review card renders at the Mac sheet size", false) }
         window.orderOut(nil)
 

@@ -7,30 +7,24 @@ import io.ktor.serialization.kotlinx.json.json
 import kotlinx.serialization.json.Json
 import io.ktor.client.plugins.HttpSend
 import io.ktor.client.plugins.plugin
-import io.ktor.client.request.HttpRequestBuilder
-import io.ktor.http.URLBuilder
-import io.ktor.http.takeFrom
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.timeout
 import io.ktor.client.request.forms.FormDataContent
-import io.ktor.client.request.get
 import io.ktor.client.request.prepareGet
 import io.ktor.client.request.header
 import io.ktor.client.request.parameter
-import io.ktor.client.request.post
-import io.ktor.client.request.request
+import io.ktor.client.request.preparePost
+import io.ktor.client.request.prepareRequest
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
-import io.ktor.client.statement.bodyAsBytes
+import io.ktor.client.statement.HttpStatement
 import io.ktor.client.statement.bodyAsChannel
-import io.ktor.client.statement.bodyAsText
 import com.music.bitchord.data.innertube.PlayerClient
 import io.ktor.http.ContentType
 import io.ktor.http.HttpMethod
 import io.ktor.http.Parameters
 import io.ktor.http.contentType
 import io.ktor.utils.io.cancel
-import io.ktor.utils.io.readRemaining
 import kotlinx.io.readByteArray
 import platform.Foundation.NSHTTPCookie
 import platform.Foundation.NSHTTPCookieDomain
@@ -107,6 +101,13 @@ actual object Http {
         followRedirects = false
     }.apply {
         plugin(HttpSend).intercept { initial ->
+            val sensitive = initial.headers.names().any(CredentialPolicy::credentialHeader) ||
+                initial.url.parameters.names().any(CredentialPolicy::credentialParameter)
+            if (sensitive) {
+                require(CredentialPolicy.canSendCredentials(initial.url.build().toString())) {
+                    "Credentials require HTTPS or a local server"
+                }
+            }
             if (initial.attributes.getOrNull(com.music.bitchord.data.sources.addon.AddonSessionTransport.noRedirects) == true) {
                 return@intercept execute(initial)
             }
@@ -116,25 +117,12 @@ actual object Http {
                 if (call.response.status.value !in setOf(301, 302, 303, 307, 308) ||
                     request.method !in setOf(HttpMethod.Get, HttpMethod.Head)) return@intercept call
                 val location = call.response.headers["Location"] ?: return@intercept call
-                val from = request.url.build().toString()
-                val destination = URLBuilder(request.url).apply { takeFrom(location) }.build().toString()
                 val hasProviderCookie = cookieJar.cookies?.filterIsInstance<NSHTTPCookie>()?.any { cookie ->
                     val host = request.url.host.lowercase()
                     val domain = cookie.domain.removePrefix(".").lowercase()
                     host == domain || host.endsWith(".$domain")
                 } == true
-                val credentials = hasProviderCookie || request.headers.names().any {
-                    it.equals("Authorization", true) || it.equals("Cookie", true) || it.startsWith("X-Goog-", true)
-                }
-                if (!CredentialPolicy.mayRedirect(from, destination, credentials)) return@intercept call
-                val next = HttpRequestBuilder().apply {
-                    takeFrom(request)
-                    url.takeFrom(destination)
-                    if (!CredentialPolicy.sameOrigin(from, destination)) {
-                        listOf("Authorization", "Cookie", "Origin", "X-Origin", "Referer", "X-Goog-Visitor-Id", "X-Goog-PageId", "X-Goog-AuthUser")
-                            .forEach { headers.remove(it) }
-                    }
-                }
+                val next = request.redirectRequest(location, hasProviderCookie) ?: return@intercept call
                 call.response.bodyAsChannel().cancel(null)
                 request = next
                 call = execute(request)
@@ -144,7 +132,7 @@ actual object Http {
     }
 
     /** Throws for a non-2xx, standing in for what `expectSuccess = true` would. */
-    private fun HttpResponse.requireSuccess(what: String) {
+    private fun HttpResponse.requireSuccess() {
         val code = status.value
         if (code !in 200..299) {
             throw HttpStatusException(code)
@@ -158,7 +146,7 @@ actual object Http {
         headers: Map<String, String>,
         query: Map<String, String>,
         timeoutMillis: Long,
-    ): String = client.post(url) {
+    ): String = client.preparePost(url) {
         contentType(ContentType.Application.Json)
         setBody(body)
         timeout {
@@ -167,7 +155,10 @@ actual object Http {
         }
         headers.forEach { (key, value) -> header(key, value) }
         query.forEach { (key, value) -> parameter(key, value) }
-    }.also { it.requireSuccess("POST $url") }.bodyAsText()
+    }.execute { response ->
+        response.requireSuccess()
+        response.boundedText()
+    }
 
     @Throws(Exception::class)
     actual suspend fun getText(
@@ -175,14 +166,17 @@ actual object Http {
         headers: Map<String, String>,
         query: Map<String, String>,
         timeoutMillis: Long,
-    ): String = client.get(url) {
+    ): String = client.prepareGet(url) {
         timeout {
             requestTimeoutMillis = timeoutMillis
             connectTimeoutMillis = 20_000
         }
         headers.forEach { (key, value) -> header(key, value) }
         query.forEach { (key, value) -> parameter(key, value) }
-    }.also { it.requireSuccess("GET $url") }.bodyAsText()
+    }.execute { response ->
+        response.requireSuccess()
+        response.boundedText()
+    }
 
     @Throws(Exception::class)
     actual suspend fun getStatus(
@@ -190,27 +184,30 @@ actual object Http {
         headers: Map<String, String>,
         query: Map<String, String>,
         timeoutMillis: Long,
-    ): Int = client.get(url) {
+    ): Int = client.prepareGet(url) {
         timeout {
             requestTimeoutMillis = timeoutMillis
             connectTimeoutMillis = 20_000
         }
         headers.forEach { (key, value) -> header(key, value) }
         query.forEach { (key, value) -> parameter(key, value) }
-    }.status.value
+    }.execute { it.status.value }
 
     @Throws(Exception::class)
     actual suspend fun getBytes(
         url: String,
         headers: Map<String, String>,
         timeoutMillis: Long,
-    ): ByteArray = client.get(url) {
+    ): ByteArray = client.prepareGet(url) {
         timeout {
             requestTimeoutMillis = timeoutMillis
             connectTimeoutMillis = 20_000
         }
         headers.forEach { (key, value) -> header(key, value) }
-    }.also { it.requireSuccess("GET $url") }.bodyAsBytes()
+    }.execute { response ->
+        response.requireSuccess()
+        response.boundedBody().readByteArray()
+    }
 
     @Throws(Exception::class)
     actual suspend fun postForm(
@@ -218,7 +215,7 @@ actual object Http {
         fields: Map<String, String>,
         headers: Map<String, String>,
         timeoutMillis: Long,
-    ): String = client.post(url) {
+    ): String = client.preparePost(url) {
         timeout {
             requestTimeoutMillis = timeoutMillis
             connectTimeoutMillis = 20_000
@@ -227,7 +224,7 @@ actual object Http {
         setBody(FormDataContent(Parameters.build {
             fields.forEach { (k, v) -> append(k, v) }
         }))
-    }.bodyAsText()
+    }.execute { it.boundedText() }
 
     @Throws(Exception::class)
     actual suspend fun getRaw(
@@ -236,16 +233,16 @@ actual object Http {
         query: Map<String, String>,
         timeoutMillis: Long,
     ): RawHttpText {
-        val response = client.get(url) {
+        return client.prepareGet(url) {
             timeout {
                 requestTimeoutMillis = timeoutMillis
                 connectTimeoutMillis = 8_000
             }
             headers.forEach { (key, value) -> header(key, value) }
             query.forEach { (key, value) -> parameter(key, value) }
+        }.execute { response ->
+            RawHttpText(status = response.status.value, body = response.boundedText())
         }
-        val body = runCatching { response.bodyAsText() }.getOrNull()
-        return RawHttpText(status = response.status.value, body = body)
     }
 
     @Throws(Exception::class)
@@ -256,7 +253,7 @@ actual object Http {
         headers: Map<String, String>,
         timeoutMillis: Long,
     ): RawHttpBytes {
-        val response = client.post(url) {
+        return client.preparePost(url) {
             timeout {
                 requestTimeoutMillis = timeoutMillis
                 connectTimeoutMillis = 8_000
@@ -266,16 +263,16 @@ actual object Http {
                 if (!key.equals("Content-Type", ignoreCase = true)) header(key, value)
             }
             setBody(body)
+        }.execute { response ->
+            RawHttpBytes(
+                retryAfter = response.headers["Retry-After"],
+                status = response.status.value,
+                body = response.boundedBody().readByteArray(),
+                contentType = response.headers[io.ktor.http.HttpHeaders.ContentType],
+                contentRange = response.headers[io.ktor.http.HttpHeaders.ContentRange],
+                contentLength = response.headers[io.ktor.http.HttpHeaders.ContentLength]?.toLongOrNull(),
+            )
         }
-        val bytes = runCatching { response.bodyAsBytes() }.getOrNull()
-        return RawHttpBytes(
-            retryAfter = response.headers["Retry-After"],
-            status = response.status.value,
-            body = bytes,
-            contentType = response.headers[io.ktor.http.HttpHeaders.ContentType],
-            contentRange = response.headers[io.ktor.http.HttpHeaders.ContentRange],
-            contentLength = response.headers[io.ktor.http.HttpHeaders.ContentLength]?.toLongOrNull(),
-        )
     }
 
     @Throws(Exception::class)
@@ -286,7 +283,7 @@ actual object Http {
         headers: Map<String, String>,
         timeoutMillis: Long,
     ): RawHttpText {
-        val response = client.request(url) {
+        return client.prepareRequest(url) {
             // Set on the builder rather than passed to `request`, because Ktor 3
             // has no `request(url, method)` overload — and a WebDAV method is a
             // perfectly ordinary token, so naming it is better than reaching for
@@ -303,9 +300,9 @@ actual object Http {
                 header("Content-Type", "application/xml; charset=utf-8")
                 setBody(body)
             }
+        }.execute { response ->
+            RawHttpText(status = response.status.value, body = response.boundedText())
         }
-        val text = runCatching { response.bodyAsText() }.getOrNull()
-        return RawHttpText(status = response.status.value, body = text)
     }
 
     @Throws(Exception::class)
@@ -317,7 +314,7 @@ actual object Http {
         headers: Map<String, String>,
         timeoutMillis: Long,
     ): RawHttpBytes {
-        val response = client.request(url) {
+        return client.prepareRequest(url) {
             this.method = HttpMethod(method)
             timeout {
                 // A hundred-megabyte FLAC on a slow connection is minutes, not
@@ -331,13 +328,13 @@ actual object Http {
             }
             header("Content-Type", contentType)
             setBody(body)
+        }.execute { response ->
+            RawHttpBytes(
+                status = response.status.value,
+                body = response.boundedBody().readByteArray(),
+                contentType = response.headers[io.ktor.http.HttpHeaders.ContentType],
+            )
         }
-        val bytes = runCatching { response.bodyAsBytes() }.getOrNull()
-        return RawHttpBytes(
-            status = response.status.value,
-            body = bytes,
-            contentType = response.headers[io.ktor.http.HttpHeaders.ContentType],
-        )
     }
 
     @Throws(Exception::class)
@@ -354,43 +351,40 @@ actual object Http {
             }
             headers.forEach { (key, value) -> header(key, value) }
         }.execute { response ->
-        val bytes = if (maxBytes >= Int.MAX_VALUE) {
-            runCatching { response.bodyAsBytes() }.getOrNull()
-        } else {
-            // Bounded, then the connection is dropped. The alternative — reading a
-            // hundred-megabyte body to keep its first eight kilobytes — is what makes
-            // "the server ignored my range" expensive exactly when it is already
-            // inconvenient. Same shape as `readProbeBytes`, for the same reason.
-            try {
-                val channel = response.bodyAsChannel()
-                val taken = channel.readRemaining(maxBytes.toLong()).readByteArray()
-                channel.cancel(null)
-                taken
+            val bytes = try {
+                response.rangeOrDocument(maxBytes)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 null
             }
-        }
-        RawHttpBytes(
-            status = response.status.value,
-            body = bytes,
-            contentType = response.headers[io.ktor.http.HttpHeaders.ContentType],
-            contentRange = response.headers[io.ktor.http.HttpHeaders.ContentRange],
-            contentLength = response.headers[io.ktor.http.HttpHeaders.ContentLength]?.toLongOrNull(),
-        )
+            RawHttpBytes(
+                status = response.status.value,
+                body = bytes,
+                contentType = response.headers[io.ktor.http.HttpHeaders.ContentType],
+                contentRange = response.headers[io.ktor.http.HttpHeaders.ContentRange],
+                contentLength = response.headers[io.ktor.http.HttpHeaders.ContentLength]?.toLongOrNull(),
+                retryAfter = response.headers["Retry-After"],
+            )
         }
     }
 
     actual fun setHostCookies(originUrl: String, cookies: Map<String, String>) {
-        val host = NSURL(string = originUrl)?.host ?: return
+        val host = NSURL(string = originUrl)?.host?.lowercase() ?: return
         val domain = when {
-            host.endsWith("spotify.com") -> ".spotify.com"
+            host.equals("spotify.com", true) || host.endsWith(".spotify.com", true) -> ".spotify.com"
             host.startsWith(".") -> host
             else -> ".$host"
         }
         cookies.forEach { (name, value) ->
-            if (name.isBlank() || value.isBlank()) return@forEach
+            if (name.isBlank()) return@forEach
+            if (value.isEmpty()) {
+                cookieJar.cookies?.filterIsInstance<NSHTTPCookie>()
+                    ?.filter { it.name == name && it.domain.equals(domain, true) && it.path == "/" }
+                    ?.forEach { cookieJar.deleteCookie(it) }
+                return@forEach
+            }
+            if (value.isBlank()) return@forEach
             val props: Map<Any?, Any> = mapOf(
                 NSHTTPCookieName to name,
                 NSHTTPCookieValue to value,
@@ -453,28 +447,19 @@ actual object Http {
             } else {
                 0L
             }
-            val response = rangedGet(
+            rangedGet(
                 url, headers,
                 from = start,
                 length = if (length != null) minOf(range, length - start) else range,
-            )
-            val ct = response.contentType()?.toString()
-            val status = response.status.value
-            if (status in REFUSAL_CODES || status !in 200..299 && status != 416) {
-                response.discardBody()
-                return ProbeResult(status = status, contentType = ct, bodyArrived = false)
+            ).execute { response ->
+                // Read inside the streaming statement. A plain client.get
+                // would buffer the entire file if a server ignored Range.
+                val status = response.status.value
+                val bodyArrived = (status in 200..299 || status == 416) && response.readProbeBytes()
+                ProbeResult(status = status, contentType = response.contentType()?.toString(), bodyArrived = bodyArrived)
             }
-            // Whether the bytes are the media the caller asked for is *not* decided
-            // here. It was, once, and the test was "does the content type begin
-            // `audio/`" — which refused every muxed `video/mp4`, i.e. exactly the
-            // format a guest session is left with when adaptive audio is SABR-only,
-            // and the one this engine can demux audio out of. The caller knows which
-            // format it minted a URL for; this only reports what the server said.
-            val bodyArrived = response.readProbeBytes()
-            if (!bodyArrived) {
-                return ProbeResult(status = status, contentType = ct, bodyArrived = false)
-            }
-            ProbeResult(status = status, contentType = ct, bodyArrived = true)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             ProbeResult(status = -1, contentType = null, bodyArrived = false)
         }
@@ -485,7 +470,7 @@ actual object Http {
         headers: Map<String, String>,
         from: Long,
         length: Long,
-    ): HttpResponse = client.get(url) {
+    ): HttpStatement = client.prepareGet(url) {
         header("Range", "bytes=$from-${from + length - 1}")
         timeout { requestTimeoutMillis = PROBE_TIMEOUT_MS }
         headers.forEach { (key, value) -> header(key, value) }
@@ -494,22 +479,15 @@ actual object Http {
     /** Read [PROBE_READ_BYTES] then cancel — do not drain the full ranged body. */
     private suspend fun HttpResponse.readProbeBytes(): Boolean = try {
         val channel = bodyAsChannel()
-        val bytes = channel.readRemaining(PROBE_READ_BYTES).readByteArray()
+        val bytes = channel.readBoundedPrefix(PROBE_READ_BYTES).readByteArray()
         channel.cancel(null)
         bytes.size >= PROBE_READ_BYTES
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
     } catch (_: Exception) {
         false
     }
 
-    private suspend fun HttpResponse.discardBody() {
-        try {
-            bodyAsChannel().cancel(null)
-        } catch (_: Exception) {
-            // already closed / never opened
-        }
-    }
-
-    private val REFUSAL_CODES = setOf(403, 404, 410)
     private const val PROBE_TIMEOUT_MS = 6_000L
 
     /**

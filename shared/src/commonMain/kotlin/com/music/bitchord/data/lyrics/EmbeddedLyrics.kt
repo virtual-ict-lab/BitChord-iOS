@@ -75,9 +75,11 @@ object EmbeddedLyrics {
                 size = (bytes.size - pos).toLong()
             }
             if (size < headerLen || size > Int.MAX_VALUE) return null
-            val end = (pos + size).toInt().coerceAtMost(bytes.size)
+            // A box may extend past the bounded file head. Clip before
+            // narrowing to Int and never advance outside the available bytes.
+            val end = (pos + size).coerceAtMost(bytes.size.toLong()).toInt()
             if (bytes.latin1(pos + 4, 4) == type) return pos until end
-            pos += size.toInt()
+            pos = end
         }
         return null
     }
@@ -97,7 +99,7 @@ object EmbeddedLyrics {
         val start = dataAt - 4
         if (start < 0 || dataAt + 12 > endExclusive) return null
         val size = readU32(bytes, start).toInt()
-        if (size <= 16 || start + size > endExclusive) return null
+        if (size <= 16 || size > endExclusive - start) return null
         if (readU32(bytes, dataAt + 4).toInt() != 1) return null
         return bytes.decodeUtf8(dataAt + 12, start + size)
     }
@@ -130,12 +132,14 @@ object EmbeddedLyrics {
             return v
         }
         val vendor = u32() ?: return null
+        if (vendor !in 0..(end - pos)) return null
         pos += vendor
         val count = u32() ?: return null
+        if (count < 0) return null
         var plain: String? = null
         repeat(count.coerceAtMost(4_096)) {
             val length = u32() ?: return plain
-            if (length < 0 || pos + length > end) return plain
+            if (length !in 0..(end - pos)) return plain
             val entry = bytes.decodeUtf8(pos, pos + length)
             pos += length
             val name = entry.substringBefore('=').uppercase()

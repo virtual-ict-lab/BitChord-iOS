@@ -235,12 +235,15 @@ extension PlaybackController {
                self.queue[self.playingIndex].id == entry.id {
                 self.queue[self.playingIndex].artworkData = data
             }
+            // A tap records intent before the first output activation finishes.
+            // Cover art can arrive within that gap, including on a failed resume.
+            let playing = self.isPlaying && self.pendingStartGeneration != selection
             self.nowPlaying.update(
                 id: entry.id, title: entry.title, artist: entry.artist,
                 duration: self.duration, artworkData: data,
-                thumbnailUrl: entry.thumbnailUrl, isPlaying: self.isPlaying, position: self.position
+                thumbnailUrl: entry.thumbnailUrl, isPlaying: playing, position: self.position
             )
-            self.widgetPublisher.publish(entry: self.current, isPlaying: self.isPlaying, canNext: self.canPlayNext, canPrevious: self.canPlayPrevious)
+            self.widgetPublisher.publish(entry: self.current, isPlaying: playing, canNext: self.canPlayNext, canPrevious: self.canPlayPrevious)
         }
     }
 }

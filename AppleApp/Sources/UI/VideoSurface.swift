@@ -52,8 +52,10 @@ final class VideoPlayback: NSObject, AVPictureInPictureControllerDelegate {
     private(set) var notice: String?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
     @ObservationIgnored private var pictureInPictureController: AVPictureInPictureController?
+    @ObservationIgnored private var pictureInPictureObservation: NSKeyValueObservation?
     @ObservationIgnored private weak var pictureInPictureLayer: AVPlayerLayer?
     private(set) var pictureInPictureActive = false
+    private(set) var canStartPictureInPicture = false
     @ObservationIgnored private var networkAllowed = true
 
     private func say(_ text: String?) {
@@ -133,10 +135,6 @@ final class VideoPlayback: NSObject, AVPictureInPictureControllerDelegate {
         AVPictureInPictureController.isPictureInPictureSupported()
     }
 
-    var canStartPictureInPicture: Bool {
-        pictureInPictureSupported && pictureInPictureController?.isPictureInPicturePossible == true
-    }
-
     func registerPictureInPictureLayer(_ layer: AVPlayerLayer) {
         guard pictureInPictureSupported else { return }
         // Keep PiP attached to the first stable player surface. Theater and
@@ -146,24 +144,40 @@ final class VideoPlayback: NSObject, AVPictureInPictureControllerDelegate {
         pip.delegate = self
         pictureInPictureLayer = layer
         pictureInPictureController = pip
+        // SwiftUI can lay out the disabled button before its layer mounts.
+        // Publish AVKit readiness changes even when the player stays ready.
+        pictureInPictureObservation = pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] observed, _ in
+            let id = ObjectIdentifier(observed)
+            Task { @MainActor [weak self] in
+                guard let self, let current = self.pictureInPictureController, ObjectIdentifier(current) == id else { return }
+                self.canStartPictureInPicture = current.isPictureInPicturePossible
+            }
+        }
     }
 
     func unregisterPictureInPictureLayer(_ layer: AVPlayerLayer) {
         guard pictureInPictureLayer === layer else { return }
+        pictureInPictureObservation = nil
+        canStartPictureInPicture = false
         pictureInPictureController?.stopPictureInPicture()
         pictureInPictureController?.delegate = nil
         pictureInPictureController = nil
         pictureInPictureLayer = nil
+        // No delegate remains to receive the asynchronous stop callback.
+        if pictureInPictureActive { didStopPictureInPicture() }
     }
 
     func startPictureInPicture() {
-        guard canStartPictureInPicture else { return }
-        pictureInPictureController?.startPictureInPicture()
+        guard canStartPictureInPicture, networkAllowed, gate.canRequest, showsVideo,
+              let pip = pictureInPictureController, pip.isPictureInPicturePossible else { return }
+        pip.startPictureInPicture()
     }
 
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        let id = ObjectIdentifier(pictureInPictureController)
         Task { @MainActor [weak self] in
-            self?.didStartPictureInPicture()
+            guard let self, let current = self.pictureInPictureController, ObjectIdentifier(current) == id else { return }
+            self.didStartPictureInPicture()
         }
     }
 
@@ -175,8 +189,10 @@ final class VideoPlayback: NSObject, AVPictureInPictureControllerDelegate {
     }
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        let id = ObjectIdentifier(pictureInPictureController)
         Task { @MainActor [weak self] in
-            self?.didStopPictureInPicture()
+            guard let self, let current = self.pictureInPictureController, ObjectIdentifier(current) == id else { return }
+            self.didStopPictureInPicture()
         }
     }
 
@@ -191,15 +207,15 @@ final class VideoPlayback: NSObject, AVPictureInPictureControllerDelegate {
         _ pictureInPictureController: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error
     ) {
-        let message = error.localizedDescription
+        let code = (error as NSError).code
         Task { @MainActor [weak self] in
-            self?.didFailToStartPictureInPicture(message: message)
+            self?.didFailToStartPictureInPicture(code: code)
         }
     }
 
     @MainActor
-    private func didFailToStartPictureInPicture(message: String) {
-        PlaybackDebugLog.shared.record("video: PiP failed to start: \(message)", about: gate.trackId)
+    private func didFailToStartPictureInPicture(code: Int) {
+        PlaybackDebugLog.shared.record("video: PiP failed to start, code=\(code)", about: gate.trackId)
     }
 
     /// A surface asked to show a track: resolve only the one it needs, and only
@@ -207,7 +223,7 @@ final class VideoPlayback: NSObject, AVPictureInPictureControllerDelegate {
     /// track, so a body pass cannot turn into a request loop.
     private func reconcile() {
         if gate.enabled {
-            let state = "surfaces=\(gate.surfaces) active=\(gate.active) track=\(gate.trackId ?? "none") mounted=\(mountedId ?? "none")"
+            let state = "surfaces=\(gate.surfaces) active=\(gate.active) track=\(gate.trackId != nil) mounted=\(mountedId != nil)"
             if state != lastGateLog {
                 lastGateLog = state
                 PlaybackDebugLog.shared.record("video gate: \(state)", about: gate.trackId)
@@ -226,6 +242,9 @@ final class VideoPlayback: NSObject, AVPictureInPictureControllerDelegate {
         if mountedId != id { retriedId = nil }
         resolveTask?.cancel()
         resolveTask = nil
+        aheadTask?.cancel()
+        aheadTask = nil
+        aheadId = nil
         mountedId = id
         resolvedId = nil
         side = nil
@@ -246,18 +265,21 @@ final class VideoPlayback: NSObject, AVPictureInPictureControllerDelegate {
         }
         preparedAhead = nil
 
-        let requestedTrack = hooks?.track()
         PlaybackDebugLog.shared.record(
-            "video: resolving song=\(requestedTrack?.title ?? id) artist=\(requestedTrack?.artist ?? "") (forceRefresh=\(forceRefresh))",
+            "video: resolving picture (forceRefresh=\(forceRefresh))",
             about: id
         )
         resolveTask = Task { [weak self] in
             guard let self else { return }
+            // Keep the handle through the counterpart search and alignment.
+            // A track change must cancel those stages as well as the first lookup.
+            defer {
+                if !Task.isCancelled, self.mountedId == id { self.resolveTask = nil }
+            }
             do {
                 let side = try await InnertubeStreamResolver.shared.resolveVideo(videoId: id, forceRefresh: forceRefresh)
                 guard !Task.isCancelled, self.mountedId == id, self.gate.canRequest else { return }
                 self.resolvedId = id
-                self.resolveTask = nil
                 // The upload is itself a music video (and not a still image
                 // posted as one): same file, same timeline.
                 let sameFileIsPlayable = side.isAuthoritativeMusicVideo
@@ -279,7 +301,10 @@ final class VideoPlayback: NSObject, AVPictureInPictureControllerDelegate {
                 guard !Task.isCancelled, self.mountedId == id, self.gate.canRequest else { return }
                 var fallback: VideoVersion?
                 for candidate in candidates.prefix(3) {
-                    let videoSide = try await InnertubeStreamResolver.shared.resolveVideo(videoId: candidate.videoId)
+                    guard !Task.isCancelled else { return }
+                    guard let videoSide = try? await InnertubeStreamResolver.shared.resolveVideo(
+                        videoId: candidate.videoId, forceRefresh: forceRefresh
+                    ) else { continue }
                     guard !Task.isCancelled, self.mountedId == id, self.gate.canRequest else { return }
                     let isCounterpart = candidate.source == "counterpart"
                     let qualifies = isCounterpart
@@ -290,18 +315,18 @@ final class VideoPlayback: NSObject, AVPictureInPictureControllerDelegate {
                     guard qualifies else {
                         if isCounterpart {
                             PlaybackDebugLog.shared.record(
-                                "video: counterpart \(candidate.videoId) rejected (AVC/MP4=\(videoSide.isAVCInMP4), bitrate=\(videoSide.bitrate.map { String($0) } ?? "?") kbps, \(videoSide.kbpsPerMegapixel.map { String(format: "%.0f", $0) } ?? "?") kbps/MP)",
+                                "video: counterpart rejected (AVC/MP4=\(videoSide.isAVCInMP4), bitrate=\(videoSide.bitrate.map { String($0) } ?? "?") kbps, \(videoSide.kbpsPerMegapixel.map { String(format: "%.0f", $0) } ?? "?") kbps/MP)",
                                 about: id
                             )
                         }
                         PlaybackDebugLog.shared.record(
-                            "video: \(candidate.videoId) (\(candidate.type ?? "untyped")) is not moving picture; next", about: id
+                            "video: candidate has no moving picture", about: id
                         )
                         continue
                     }
                     if fallback == nil { fallback = candidate }
                     PlaybackDebugLog.shared.record(
-                        "video: aligning \(requestedTrack?.title ?? id) by \(requestedTrack?.artist ?? "") with \(candidate.videoId) (\(candidate.type ?? "untyped"), \(candidate.durationText ?? "?"), source=\(candidate.source ?? "search"))",
+                        "video: aligning candidate (counterpart=\(isCounterpart))",
                         about: id
                     )
                     // The picture loads while the two recordings are lined up,
@@ -312,7 +337,7 @@ final class VideoPlayback: NSObject, AVPictureInPictureControllerDelegate {
                     guard !Task.isCancelled, self.mountedId == id, self.gate.canRequest else { return }
                     if let map, map.confident {
                         PlaybackDebugLog.shared.record(
-                            "video: picture of \(candidate.videoId) for \(requestedTrack?.title ?? id) by \(requestedTrack?.artist ?? "") aligned: \(map.summary) min-window=\(String(format: "%.3f", map.minimumWindowSimilarity))",
+                            "video: picture aligned: \(map.summary) min-window=\(String(format: "%.3f", map.minimumWindowSimilarity))",
                             about: id
                         )
                         self.preparing = false
@@ -323,6 +348,7 @@ final class VideoPlayback: NSObject, AVPictureInPictureControllerDelegate {
                     }
                     self.controller.detach()
                 }
+                guard !Task.isCancelled, self.mountedId == id, self.gate.canRequest else { return }
                 self.preparing = false
                 guard let fallback else {
                     PlaybackDebugLog.shared.record("video: no music video for this song", about: id)
@@ -337,15 +363,14 @@ final class VideoPlayback: NSObject, AVPictureInPictureControllerDelegate {
                 // Music's Song/Video switch plays the video's own audio, and
                 // so does this — picture and sound from one file.
                 PlaybackDebugLog.shared.record(
-                    "video: \(fallback.videoId) does not align with the song; playing the music video itself", about: id
+                    "video: playing the music video's own audio after alignment failed", about: id
                 )
                 self.hooks?.playVideoVersion(fallback.videoId, fallback.durationText)
             } catch {
-                PlaybackDebugLog.shared.record("video: resolve failed: \(error)", about: id)
+                PlaybackDebugLog.shared.record("video: resolve failed, code=\((error as NSError).code)", about: id)
                 guard !Task.isCancelled, self.mountedId == id else { return }
                 self.preparing = false
                 self.resolvedId = id
-                self.resolveTask = nil
                 self.side = nil
                 self.controller.detach()
                 self.say("The music video couldn’t be loaded")
@@ -372,6 +397,7 @@ final class VideoPlayback: NSObject, AVPictureInPictureControllerDelegate {
         aheadTask?.cancel()
         aheadTask = Task(priority: .utility) { [weak self] in
             let own = try? await InnertubeStreamResolver.shared.resolveVideo(videoId: next.videoId)
+            guard !Task.isCancelled else { return }
             if let own {
                 let qualifies = own.isAuthoritativeMusicVideo
                     ? own.qualifiesAsCounterpartVideo()
@@ -393,7 +419,7 @@ final class VideoPlayback: NSObject, AVPictureInPictureControllerDelegate {
                 guard qualifies else { continue }
                 let map = await VideoVersionAlignment.shared.map(songId: next.videoId, videoId: candidate.videoId)
                 PlaybackDebugLog.shared.record(
-                    "video: lined up \(next.title) by \(next.artist) ahead with \(candidate.videoId): \(map?.confident == true ? "aligned" : "not aligned") map=\(map?.summary ?? "none") min-window=\(map.map { String(format: "%.3f", $0.minimumWindowSimilarity) } ?? "?")",
+                    "video: upcoming picture \(map?.confident == true ? "aligned" : "not aligned") map=\(map?.summary ?? "none") min-window=\(map.map { String(format: "%.3f", $0.minimumWindowSimilarity) } ?? "?")",
                     about: next.videoId
                 )
                 if map?.confident == true {
@@ -445,8 +471,8 @@ final class VideoPlayback: NSObject, AVPictureInPictureControllerDelegate {
                 videoId: videoId, title: track.title, artist: track.artist,
                 durationText: track.durationText ?? (track.seconds > 0 ? QueueEntry.formatDuration(track.seconds) : nil),
                 callback: VideoVersionAdapter { json, message in
-                    if let message {
-                        PlaybackDebugLog.shared.record("video: music-video search failed: \(message)", about: videoId)
+                    if message != nil {
+                        PlaybackDebugLog.shared.record("video: music-video search failed", about: videoId)
                     }
                     let found = json.flatMap { try? JSONDecoder().decode([VideoVersion].self, from: Data($0.utf8)) } ?? []
                     continuation.resume(returning: found)

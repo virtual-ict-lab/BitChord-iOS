@@ -156,5 +156,18 @@ checkAction("a non-finite position is ignored",
                           engineRate: 1, videoRate: 1, secondsSinceSeek: 1),
             .none)
 
+checkAction("a negative alignment holds the first frame without a seek loop",
+            policy.decide(engineSeconds: -2, videoSeconds: 0, enginePlaying: true,
+                          engineRate: 1, videoRate: 0, secondsSinceSeek: 1),
+            .none)
+checkAction("a scrub before the picture starts returns to frame zero",
+            policy.decide(engineSeconds: -2, videoSeconds: 8, enginePlaying: true,
+                          engineRate: 1, videoRate: 0, secondsSinceSeek: 1),
+            .seek(seconds: 0))
+checkAction("an invalid seek estimate cannot produce an infinite target",
+            policy.decide(engineSeconds: 2, videoSeconds: 0, enginePlaying: true,
+                          engineRate: 1, videoRate: 0, secondsSinceSeek: 1, seekLead: .infinity),
+            .seek(seconds: 2))
+
 print(failures == 0 ? "\nall \(checks) checks passed" : "\n\(failures) of \(checks) checks FAILED")
 exit(failures == 0 ? 0 : 1)

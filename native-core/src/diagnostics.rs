@@ -152,7 +152,16 @@ fn save(
         })
         .collect();
     let start_fingerprint = c.fingerprint.and_then(|task| task.join().ok());
-    let metadata = serde_json::json!({"source":c.source,"source_sha256":final_fingerprint,"source_sha256_at_start":start_fingerprint,"encoded_bytes_at_finish":encoded_bytes,"source_complete_at_capture_finish":complete_at_finish,"codec":snapshot.codec,"decoder":snapshot.decoder_implementation,"decoded_layout":snapshot.decoded_layout,"source_complete_at_capture_start":c.complete,"settings_at_finish":settings,"settings_history":c.settings_history,"queue_target_ms":snapshot.queued_target_ms,"decoded_rate":c.decoder_rate,"decoded_channels":snapshot.channels,"output_rate":c.rate,"active_stages":snapshot.active_stages,"converter_delay_frames":snapshot.converter_delay_frames,"peaks":peaks,"protection_reduction_db":snapshot.protection_reduction_db,"protection_interventions":snapshot.protection_interventions,"build_revision":snapshot.build_revision,"capture_limit_seconds":c.limit as f64/2.0/c.rate as f64});
+    // The path is needed for the fingerprint, never for the exported report.
+    // In particular, a remote source may be a signed playback URL.
+    let source_kind = if c.source.is_empty() {
+        "unknown"
+    } else if c.source.contains("://") {
+        "url"
+    } else {
+        "file"
+    };
+    let metadata = serde_json::json!({"source":source_kind,"source_sha256":final_fingerprint,"source_sha256_at_start":start_fingerprint,"encoded_bytes_at_finish":encoded_bytes,"source_complete_at_capture_finish":complete_at_finish,"codec":snapshot.codec,"decoder":snapshot.decoder_implementation,"decoded_layout":snapshot.decoded_layout,"source_complete_at_capture_start":c.complete,"settings_at_finish":settings,"settings_history":c.settings_history,"queue_target_ms":snapshot.queued_target_ms,"decoded_rate":c.decoder_rate,"decoded_channels":snapshot.channels,"output_rate":c.rate,"active_stages":snapshot.active_stages,"converter_delay_frames":snapshot.converter_delay_frames,"peaks":peaks,"protection_reduction_db":snapshot.protection_reduction_db,"protection_interventions":snapshot.protection_interventions,"build_revision":snapshot.build_revision,"capture_limit_seconds":c.limit as f64/2.0/c.rate as f64});
     std::fs::write(
         c.dir.join("capture.json"),
         serde_json::to_vec_pretty(&metadata).unwrap(),
@@ -201,6 +210,35 @@ pub fn write_float_wav(path: &Path, rate: u32, pcm: &[f32]) -> std::io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exported_capture_omits_the_remote_source() {
+        let dir = std::env::temp_dir().join(format!("bitchord-private-capture-{}", std::process::id()));
+        start(dir.to_string_lossy().into_owned(), 0.1, 44100).unwrap();
+        source("https://example.invalid/private?signature=placeholder", 44100);
+        let capture = CAPTURE.with(|slot| slot.borrow_mut().take()).unwrap();
+        save(capture, Default::default(), serde_json::Value::Null).unwrap();
+        let report = std::fs::read_to_string(dir.join("capture.json")).unwrap();
+        assert!(!report.contains("example.invalid") && !report.contains("placeholder"));
+        for name in ["capture.json", "decoder.wav", "voice.wav", "protected.wav"] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn technical_logs_omit_urls_headers_and_multiline_fields() {
+        for line in [
+            "error fetching HTTPS://example.invalid/private?sig=placeholder",
+            "Authorization: Bearer placeholder",
+            "Cookie: session=placeholder",
+            "title\nplaceholder",
+        ] {
+            assert!(!safe_log_line(line.into()).contains("placeholder"));
+        }
+        assert_eq!(safe_log_line("output 44100 Hz".into()), "output 44100 Hz");
+    }
+
     #[test]
     fn capture_completeness_requires_present_finished_file() {
         assert!(!complete_file("https://example.invalid/audio"));
@@ -219,6 +257,20 @@ mod tests {
         std::fs::remove_file(format!("{source}.complete")).unwrap();
         assert!(!complete_file(&source));
     }
+}
+
+/// Foreign decoder and transport errors may bring their own URL or headers.
+/// Filter once before dispatching to either the console or the host event log.
+pub(crate) fn safe_log_line(line: String) -> String {
+    let lower = line.to_ascii_lowercase();
+    if line.chars().any(char::is_control)
+        || ["://", "authorization:", "cookie:", "bearer ", "x-api-key:", "access_token="]
+            .iter()
+            .any(|marker| lower.contains(*marker))
+    {
+        return "[private diagnostic omitted]".into();
+    }
+    line
 }
 
 // A bounded memory handoff. Never wait for the writer or disk on render threads.

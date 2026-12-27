@@ -163,9 +163,8 @@ impl Voice {
             decoder.seek_seconds(start).map_err(|e| e.to_string())?;
         }
         log::info!(
-            "voice opened: title={:?} requested_start={:.3}s clamped_start={:.3}s actual_start={:.3}s \
+            "voice opened: requested_start={:.3}s clamped_start={:.3}s actual_start={:.3}s \
              duration={:.1}s (container={:?} declared={:.1}s) source_rate={} device_rate={}",
-            request.title,
             request.start_seconds,
             start,
             decoder.position_seconds(),
@@ -403,7 +402,7 @@ impl Voice {
                 stretch.flush();
                 let tail = stretch.take();
                 self.stretch = None;
-                log::info!("handoff stretch retired: {}", self.info.title);
+                log::info!("handoff stretch retired");
                 tail
             }
             None => Vec::new(),
@@ -453,8 +452,7 @@ impl Voice {
         self.glide_total_frames = frames;
         self.glide_done_frames = 0;
         log::info!(
-            "handoff tempo glide: {} duration={:.2}s",
-            self.info.title,
+            "handoff tempo glide: duration={:.2}s",
             self.post_glide_seconds
         );
         self.set_plan_rate(self.base_plan_rate);
@@ -690,7 +688,9 @@ impl Voice {
     /// starts, the unit is `unit_frames` long, and it is replayed
     /// `repeats` times. Bit-perfect playback has no blend, so it never arms.
     pub(super) fn set_bridge(&mut self, delay_frames: u64, unit_frames: u64, repeats: u32) {
-        if unit_frames == 0 || self.bit_perfect {
+        // The planner caps an entire bridged fade at 16 seconds. Enforce
+        // that bound before allocating an interleaved stereo capture.
+        if unit_frames == 0 || unit_frames > self.device_rate as u64 * 16 || self.bit_perfect {
             return;
         }
         self.bridge = Some(VoiceBridge::new(delay_frames, unit_frames, repeats));
@@ -950,6 +950,7 @@ impl Voice {
             }
             Err(error) => {
                 log::warn!("bit-perfect source read failed: {error}");
+                self.decode_error = Some(error.to_string());
                 self.finished = true;
             }
         }

@@ -53,7 +53,7 @@ object LibraryActionsBridge {
         scope.launch {
             try {
                 Innertube.checkSession(generation)
-                Innertube.ratePlaylist(playlistId, saved)
+                Innertube.ratePlaylist(playlistId, saved, generation = generation)
                 Innertube.checkSession(generation)
                 callback.onResult(true, null)
             } catch (e: Throwable) {
@@ -67,7 +67,7 @@ object LibraryActionsBridge {
         scope.launch {
             try {
                 Innertube.checkSession(generation)
-                Innertube.setSubscribed(channelId, subscribed)
+                Innertube.setSubscribed(channelId, subscribed, generation = generation)
                 Innertube.checkSession(generation)
                 callback.onResult(true, null)
             } catch (e: Throwable) {
@@ -81,7 +81,7 @@ object LibraryActionsBridge {
         scope.launch {
             try {
                 Innertube.checkSession(generation)
-                Innertube.sendFeedback(token)
+                Innertube.sendFeedback(token, generation = generation)
                 Innertube.checkSession(generation)
                 callback.onResult(true, null)
             } catch (e: Throwable) {
@@ -98,7 +98,7 @@ object LibraryActionsBridge {
                 val p = PlaylistPrivacy.entries.firstOrNull { it.name.equals(privacy, true) }
                     ?: PlaylistPrivacy.PRIVATE
                 val ids = listOfNotNull(videoId?.takeIf { it.isNotBlank() })
-                val id = Innertube.createPlaylist(title, p, videoIds = ids)
+                val id = Innertube.createPlaylist(title, p, videoIds = ids, generation = generation)
                 Innertube.checkSession(generation)
                 callback.onResult("""{"playlistId":${json.encodeToString(id)}}""", null)
             } catch (e: Throwable) {
@@ -112,7 +112,7 @@ object LibraryActionsBridge {
         scope.launch {
             try {
                 Innertube.checkSession(generation)
-                Innertube.deletePlaylist(playlistId)
+                Innertube.deletePlaylist(playlistId, generation = generation)
                 Innertube.checkSession(generation)
                 callback.onResult(true, null)
             } catch (e: Throwable) {
@@ -130,7 +130,7 @@ object LibraryActionsBridge {
         scope.launch {
             try {
                 Innertube.checkSession(generation)
-                val added = Innertube.addToPlaylist(playlistId, listOf(videoId))
+                val added = Innertube.addToPlaylist(playlistId, listOf(videoId), generation = generation)
                 Innertube.checkSession(generation)
                 // Return the occurrence ID so the new row can be removed or reordered.
                 callback.onResult(true, added[videoId], false)
@@ -146,7 +146,7 @@ object LibraryActionsBridge {
         scope.launch {
             try {
                 Innertube.checkSession(generation)
-                Innertube.removeFromPlaylist(playlistId, listOf(setVideoId to videoId))
+                Innertube.removeFromPlaylist(playlistId, listOf(setVideoId to videoId), generation = generation)
                 Innertube.checkSession(generation)
                 callback.onResult(true, null)
             } catch (e: Throwable) {
@@ -160,7 +160,7 @@ object LibraryActionsBridge {
         scope.launch {
             try {
                 Innertube.checkSession(generation)
-                Innertube.renamePlaylist(playlistId, title)
+                Innertube.renamePlaylist(playlistId, title, generation = generation)
                 Innertube.checkSession(generation)
                 callback.onResult(true, null)
             } catch (e: Throwable) {
@@ -174,7 +174,7 @@ object LibraryActionsBridge {
         scope.launch {
             try {
                 Innertube.checkSession(generation)
-                Innertube.setPlaylistPrivacy(playlistId, privacy)
+                Innertube.setPlaylistPrivacy(playlistId, privacy, generation = generation)
                 Innertube.checkSession(generation)
                 callback.onResult(true, null)
             } catch (e: Throwable) {
@@ -193,7 +193,7 @@ object LibraryActionsBridge {
         scope.launch {
             try {
                 Innertube.checkSession(generation)
-                Innertube.movePlaylistItem(playlistId, setVideoId, successorSetVideoId)
+                Innertube.movePlaylistItem(playlistId, setVideoId, successorSetVideoId, generation = generation)
                 Innertube.checkSession(generation)
                 callback.onResult(true, null)
             } catch (e: Throwable) {

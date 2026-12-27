@@ -87,14 +87,15 @@ final class DownloadStore {
     var onChange: (() -> Void)?
     private var tasks: [String: Task<Void, Never>] = [:]
     private var taskVersions: [String: UUID] = [:]
+    @ObservationIgnored private var localImports: Set<UUID> = []
     private var transferring: Set<String> = []
     private var leasePaths: Set<String> = []
     private var timer: Timer?
-    private var syncs: Set<String> = []
+    private var syncs: [String: UUID] = [:]
     private var writable = true
     private let backend: any DownloadBackend
     private let workersEnabled: Bool
-    private var verified: [String: Date] = [:]
+    private var verified: [String: DiskCache.FileStamp] = [:]
     private var artworkBackfills: [String: Task<Void, Never>] = [:]
     var activeCount: Int { jobs.filter { $0.status == .queued || $0.status == .running }.count }
     var collections: [Owner] { index.owners.values.filter { $0.browseId != nil && $0.accountId == accountId }.sorted { $0.title < $1.title } }
@@ -141,68 +142,92 @@ final class DownloadStore {
                 let actions = self.restoreActions; self.restoreActions.removeAll()
                 actions.forEach { $0() }
                 self.refresh()
-                self.timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-                    Task { @MainActor in self?.pump(); self?.prune() }
-                }
+                self.startTimer()
                 self.pump()
             }
             return
         }
-        do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: indexURL.path) {
-                index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: indexURL))
-                guard index.version == 1 else { throw CocoaError(.fileReadCorruptFile) }
-            }
+        switch Self.readIndex(directory: self.directory, legacyFolder: legacyFolder, migrate: legacyDirectory != nil) {
+        case .success(let restoredIndex):
+            index = restoredIndex
             jobs = index.jobs.map { job in
                 var job = job
                 if job.status == .running { job.status = .queued }
                 return job
             }
-        } catch {
+        case .failure:
             // A corrupt/newer index must not authorize deletion or overwrite.
             writable = false
-            PlaybackDebugLog.shared.record("download index unavailable: \(error)")
+            PlaybackDebugLog.shared.record("download index unavailable; downloads kept unchanged")
         }
-        if startWorker || legacyDirectory != nil { migrateLegacy() }
         refreshDownloadedEntryKeys()
-        if startWorker {
-            refresh()
-            timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.pump(); self?.prune() }
-            }
-            pump()
-        }
     }
 
     func waitUntilReady() async { await restoreTask?.value }
+    private func startTimer() {
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            Task { @MainActor in self.pump(); self.prune() }
+        }
+    }
     private func afterRestore(_ action: @escaping @MainActor () -> Void) -> Bool {
         guard restoring else { return false }
         restoreActions.append(action)
         return true
     }
 
-    nonisolated private static func readIndex(directory: URL, legacyFolder: URL) -> Result<Index, Error> {
+    nonisolated private static let legacyExtensions = ["m4a", "mp3", "flac", "mp4", "aac", "opus", "ogg", "wav"]
+    nonisolated private static let managedExtensions = legacyExtensions + ["webm", "m4v", "aiff"]
+    nonisolated private static func isLegacyAudio(_ file: URL, in folder: URL) -> Bool {
+        file.deletingLastPathComponent().path == folder.path && legacyExtensions.contains(file.pathExtension.lowercased())
+            && DiskCache.isDirectory(folder) && DiskCache.isRegularFile(file)
+    }
+    nonisolated private static func readIndex(directory: URL, legacyFolder: URL, migrate: Bool = true) -> Result<Index, Error> {
         do {
-            try FileManager.default.createDirectory(at: directory.appendingPathComponent("audio"), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            guard DiskCache.isDirectory(directory) else { throw CocoaError(.fileReadCorruptFile) }
+            let audio = directory.appendingPathComponent("audio", isDirectory: true)
+            try FileManager.default.createDirectory(at: audio, withIntermediateDirectories: true)
+            guard DiskCache.isDirectory(audio) else { throw CocoaError(.fileReadCorruptFile) }
             DiskCache.allowLockedPlayback(directory)
-            DiskCache.allowLockedPlayback(directory.appendingPathComponent("audio"))
+            DiskCache.allowLockedPlayback(audio)
             let url = directory.appendingPathComponent("index.json")
-            var index = FileManager.default.fileExists(atPath: url.path)
-                ? try JSONDecoder().decode(Index.self, from: Data(contentsOf: url)) : Index()
-            guard index.version == 1 else { throw CocoaError(.fileReadCorruptFile) }
-            var rebased = false
-            for (id, asset) in index.assets where asset.managed {
-                let current = directory.appendingPathComponent("audio").appendingPathComponent(URL(fileURLWithPath: asset.path).lastPathComponent)
-                if asset.path != current.path, FileManager.default.fileExists(atPath: current.path), hashFile(current.path) == asset.sha256 {
-                    var moved = asset; moved.path = current.path; index.assets[id] = moved; rebased = true
-                }
+            var index = Index()
+            if FileManager.default.fileExists(atPath: url.path) {
+                guard DiskCache.isRegularFile(url) else { throw CocoaError(.fileReadCorruptFile) }
+                index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: url))
             }
-            if rebased { try JSONEncoder().encode(index).write(to: url, options: .atomic) }
-            for asset in index.assets.values { DiskCache.allowLockedPlayback(URL(fileURLWithPath: asset.path)) }
-            if !index.migrated {
+            guard index.version == 1, Set(index.jobs.map(\.id)).count == index.jobs.count,
+                  Set(index.jobs.map(\.runID)).count == index.jobs.count,
+                  index.jobs.allSatisfy({ $0.attempts >= 0 }) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            var changed = false
+            // Paths in a restored index are hints only. Never read, chmod or
+            // delete a former container's file, a link, or an unrelated path.
+            for (id, asset) in index.assets {
+                guard id == asset.id, asset.path.hasPrefix("/"), !asset.path.utf8.contains(0) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                let saved = URL(fileURLWithPath: asset.path, isDirectory: false)
+                if !asset.managed {
+                    guard asset.provider == "legacy", id == "legacy:" + digest(asset.path),
+                          isLegacyAudio(saved, in: legacyFolder) else { index.assets[id] = nil; continue }
+                    continue
+                }
+                guard saved.deletingPathExtension().lastPathComponent == id,
+                      managedExtensions.contains(saved.pathExtension.lowercased()) else { throw CocoaError(.fileReadCorruptFile) }
+                let current = audio.appendingPathComponent(saved.lastPathComponent, isDirectory: false)
+                guard DiskCache.isRegularFile(current) else { index.assets[id] = nil; continue }
+                if asset.path != current.path {
+                    guard hashFile(current.path) == asset.sha256 else { index.assets[id] = nil; continue }
+                    var moved = asset; moved.path = current.path; index.assets[id] = moved; changed = true
+                }
+                DiskCache.allowLockedPlayback(current)
+            }
+            if migrate && !index.migrated {
                 let files = (try? FileManager.default.contentsOfDirectory(at: legacyFolder, includingPropertiesForKeys: nil)) ?? []
-                for file in files where ["m4a", "mp3", "flac", "mp4", "aac", "opus", "ogg", "wav"].contains(file.pathExtension.lowercased()) {
+                for file in files where isLegacyAudio(file, in: legacyFolder) {
                     guard let hash = hashFile(file.path) else { continue }
                     let metadata = readTrackMetadata(path: file.path)
                     let id = "legacy:" + digest(file.path)
@@ -217,10 +242,21 @@ final class DownloadStore {
                     index.owners[id] = Owner(id: id, browseId: nil, accountId: "", title: entry.title, requests: [id])
                 }
                 index.migrated = true
+                changed = true
+            }
+            if changed {
                 try JSONEncoder().encode(index).write(to: url, options: .atomic)
             }
+            reclaimStaging(in: audio, index: index)
             return .success(index)
         } catch { return .failure(error) }
+    }
+
+    nonisolated private static func reclaimStaging(in audio: URL, index: Index) {
+        let names = Set(index.assets.values.filter(\.managed).map {
+            URL(fileURLWithPath: $0.path, isDirectory: false).lastPathComponent
+        })
+        DiskCache.reclaimStaging(in: audio, audioExtensions: managedExtensions, preserving: names)
     }
 
     nonisolated static func digest(_ text: String) -> String { SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined() }
@@ -289,7 +325,7 @@ final class DownloadStore {
         var keys: Set<String> = []
         var ratingIDs: [String: String] = [:]
         var ambiguousPaths: Set<String> = []
-        for asset in index.assets.values where FileManager.default.fileExists(atPath: asset.path) {
+        for asset in index.assets.values where DiskCache.isRegularFile(URL(fileURLWithPath: asset.path, isDirectory: false)) {
             keys.insert(entryKey(asset.entry))
             keys.formUnion(asset.entryKeys ?? [])
             let id = asset.entry.unambiguousRatingID(aliases: asset.entryKeys ?? [])
@@ -304,30 +340,10 @@ final class DownloadStore {
         if keys != downloadedEntryKeys { downloadedEntryKeys = keys }
     }
     private func valid(_ asset: Asset) -> Bool {
-        guard let bytes = (try? FileManager.default.attributesOfItem(atPath: asset.path)[.size]) as? NSNumber,
-              bytes.int64Value == asset.bytes else { return false }
-        let modified = ((try? FileManager.default.attributesOfItem(atPath: asset.path)[.modificationDate]) as? Date) ?? .distantPast
-        if verified[asset.id] == modified { return true }
+        guard let stamp = DiskCache.FileStamp(asset.path), stamp.bytes == asset.bytes else { return false }
+        if verified[asset.id] == stamp { return true }
         guard Self.hashFile(asset.path) == asset.sha256 else { return false }
-        verified[asset.id] = modified; return true
-    }
-    private func migrateLegacy() {
-        guard writable, !index.migrated else { return }
-        let files = (try? FileManager.default.contentsOfDirectory(at: legacyFolder, includingPropertiesForKeys: nil)) ?? []
-        for file in files where ["m4a", "mp3", "flac", "mp4", "aac", "opus", "ogg", "wav"].contains(file.pathExtension.lowercased()) {
-            guard let hash = Self.hashFile(file.path) else { continue }
-            let metadata = readTrackMetadata(path: file.path)
-            let id = "legacy:" + Self.digest(file.path)
-            let entry = QueueEntry(id: id, title: metadata?.title.downloadNonEmpty ?? file.deletingPathExtension().lastPathComponent,
-                                   artist: metadata?.artist.downloadNonEmpty ?? "Unknown artist", source: file.path,
-                                   albumName: metadata?.album, artworkData: nil, isLocal: true)
-            let bytes = ((try? FileManager.default.attributesOfItem(atPath: file.path)[.size]) as? NSNumber)?.int64Value ?? 0
-            index.assets[id] = Asset(id: id, path: file.path, provider: "legacy", recordingIdentity: id, codec: file.pathExtension,
-                                     kbps: 0, lossless: false, youtubeVideoId: nil, bytes: bytes, sha256: hash, entry: entry, managed: false)
-            index.bindings[id] = id
-            index.owners[id] = Owner(id: id, browseId: nil, accountId: "", title: entry.title, requests: [id])
-        }
-        index.migrated = true; refreshDownloadedEntryKeys(); persist()
+        verified[asset.id] = stamp; return true
     }
     func refresh() {
         guard !restoring else { return }
@@ -346,7 +362,7 @@ final class DownloadStore {
         coverChangesDuringScan = []
         refreshTask?.cancel()
         let work = Task.detached(priority: .utility) {
-            assets.filter { FileManager.default.fileExists(atPath: $0.path) }.map { asset in
+            assets.filter { DiskCache.isRegularFile(URL(fileURLWithPath: $0.path, isDirectory: false)) }.map { asset in
                 return DownloadedTrack(path: asset.path, title: asset.entry.title, artist: asset.entry.artist,
                     album: asset.entry.albumName ?? "", artwork: nil, artworkURL: LocalArtwork.reference(path: asset.path),
                     publicArtworkURL: asset.entry.presenceArtworkURL)
@@ -472,18 +488,21 @@ final class DownloadStore {
         await waitUntilReady()
         guard generation == PageSession.generation(), !Task.isCancelled else { return .ignoredLocalTrack }
         let ownerId = collectionId(browseId), scope = accountId
-        guard writable, syncs.insert(ownerId).inserted else { return .alreadyExists }
-        defer { syncs.remove(ownerId) }
+        guard writable, syncs[ownerId] == nil else { return .alreadyExists }
+        let sync = UUID()
+        syncs[ownerId] = sync
+        defer { if syncs[ownerId] == sync { syncs[ownerId] = nil } }
         do {
             var page = try await InnertubeDetail.shared.browse(browseId: browseId, force: true)
             var seen: Set<String> = []
             while let token = page.continuation, !token.isEmpty {
-                guard generation == PageSession.generation(), !Task.isCancelled else { return .ignoredLocalTrack }
+                guard syncs[ownerId] == sync, generation == PageSession.generation(), !Task.isCancelled else { return .ignoredLocalTrack }
                 guard seen.insert(token).inserted else { throw CocoaError(.fileReadCorruptFile) }
                 let extra = try await InnertubeDetail.shared.more(token: token)
                 page.songs += extra.songs; page.continuation = extra.continuation
             }
-            guard accountId == scope, generation == PageSession.generation() else { return .ignoredLocalTrack }
+            guard writable, syncs[ownerId] == sync, !Task.isCancelled,
+                  accountId == scope, generation == PageSession.generation() else { return .ignoredLocalTrack }
             let quality = PlatformSettings.shared.getString(key: "download_quality", default: "LOSSLESS")
             var requests: [String] = []
             for song in page.songs {
@@ -495,7 +514,12 @@ final class DownloadStore {
             return .started
         } catch { PlaybackDebugLog.shared.record("collection refresh failed; previous membership retained: \(error)"); return .ignoredLocalTrack }
     }
-    func removeOwner(_ id: String) { if afterRestore({ self.removeOwner(id) }) { return }; index.owners.removeValue(forKey: id); persist(); prune(); refresh() }
+    func removeOwner(_ id: String) {
+        if afterRestore({ self.removeOwner(id) }) { return }
+        syncs[id] = nil
+        index.owners.removeValue(forKey: id)
+        persist(); prune()
+    }
     func retryOwner(_ owner: Owner) { for id in owner.requests { _ = retry(id) } }
     @discardableResult func retry(_ id: String) -> RequestResult {
         guard let i = jobs.firstIndex(where: { $0.id == id && $0.status == .failed }) else { return .alreadyExists }
@@ -504,59 +528,116 @@ final class DownloadStore {
         persist(); pump(); return .started
     }
     func cancel(_ id: String, restartWorker: Bool = true) {
-        guard let i = jobs.firstIndex(where: { $0.id == id }) else { return }
-        backend.cancel(id: jobs[i].runID)
+        guard let i = jobs.firstIndex(where: { $0.id == id && ($0.status == .running || $0.status == .queued) }) else { return }
+        cancelJob(at: i)
+        persist(); if restartWorker { pump() }
+    }
+    private func cancelJob(at i: Int) {
+        let id = jobs[i].id
+        if jobs[i].status == .running || jobs[i].resolved != nil { backend.cancel(id: jobs[i].runID) }
         tasks[id]?.cancel(); tasks.removeValue(forKey: id)
         taskVersions[id] = nil
         jobs[i].runID = UUID().uuidString; jobs[i].status = .failed; jobs[i].cancelled = true; jobs[i].message = "Cancelled"
         jobs[i].resolved = nil
-        persist(); if restartWorker { pump() }
     }
-    func cancelAll() { if afterRestore({ self.cancelAll() }) { return }; for id in jobs.filter({ $0.status == .queued || $0.status == .running }).map(\.id) { cancel(id) } }
-    func clearFinishedJobs() { if afterRestore({ self.clearFinishedJobs() }) { return }; jobs.removeAll { $0.status == .done || $0.status == .failed }; persist() }
-    func delete(_ path: String) {
-        if afterRestore({ self.delete(path) }) { return }
-        guard let asset = index.assets.values.first(where: { canonicalPath($0.path) == canonicalPath(path) }) else { return }
-        let requests = Set(index.bindings.filter { $0.value == asset.id }.map(\.key))
-        for key in Array(index.owners.keys) { index.owners[key]?.requests.removeAll { requests.contains($0) } }
+    func cancelAll() {
+        if afterRestore({ self.cancelAll() }) { return }
+        syncs.removeAll()
+        var changed = false
+        for i in jobs.indices where jobs[i].status == .queued || jobs[i].status == .running {
+            cancelJob(at: i)
+            changed = true
+        }
+        if changed { persist() }
+    }
+    func clearFinishedJobs() {
+        if afterRestore({ self.clearFinishedJobs() }) { return }
+        for job in jobs where job.status == .failed && job.resolved != nil { backend.finish(id: job.runID) }
+        jobs.removeAll { $0.status == .done || $0.status == .failed }
+        persist()
+    }
+    func delete(_ path: String) { delete([path]) }
+    // Playback may follow aliases. Deletion must select the named directory
+    // entry, never the target of a symlink that replaced it after indexing.
+    private func deletionPath(_ path: String) -> String? {
+        guard path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
+        let file = URL(fileURLWithPath: path, isDirectory: false)
+        return file.deletingLastPathComponent().standardizedFileURL
+            .appendingPathComponent(file.lastPathComponent, isDirectory: false).path
+    }
+    func delete(_ paths: Set<String>) {
+        guard !paths.isEmpty, !afterRestore({ self.delete(paths) }), writable else { return }
+        let selected = Set(paths.compactMap(deletionPath))
+        let ids = Set(index.assets.values.compactMap { asset in
+            paths.contains(asset.path) || deletionPath(asset.path).map(selected.contains) == true ? asset.id : nil
+        })
+        guard !ids.isEmpty else { return }
+        let requests = Set(index.bindings.filter { ids.contains($0.value) }.map(\.key))
+        for key in Array(index.owners.keys) {
+            guard let owner = index.owners[key], !requests.isDisjoint(with: owner.requests) else { continue }
+            syncs[key] = nil
+            index.owners[key]?.requests.removeAll { requests.contains($0) }
+        }
         // Explicit deletion may remove a legacy/exported item, but not a file in use.
-        if index.pendingDeletes == nil { index.pendingDeletes = [] }; index.pendingDeletes?.insert(asset.id)
-        persist(); prune(); refresh()
+        index.pendingDeletes = (index.pendingDeletes ?? []).union(ids)
+        persist(); prune()
     }
-    func clearDownloads() { if afterRestore({ self.clearDownloads() }) { return }; cancelAll(); index.owners = [:]; persist(); prune(); refresh() }
+    func clearDownloads() {
+        if afterRestore({ self.clearDownloads() }) { return }
+        guard writable else { return }
+        cancelAll(); index.owners = [:]; persist(); prune()
+        if writable, DiskCache.isDirectory(directory) { Self.reclaimStaging(in: folder, index: index) }
+    }
     private func prune() {
         guard writable else { return }
         let requests = Set(index.owners.values.flatMap(\.requests))
         let previousJobs = jobs.count, previousBindings = index.bindings.count
-        for job in jobs where !requests.contains(job.id) && job.status == .running { cancel(job.id, restartWorker: false) }
+        for i in jobs.indices where !requests.contains(jobs[i].id) && jobs[i].status != .done {
+            cancelJob(at: i)
+        }
         jobs.removeAll { !requests.contains($0.id) }
         index.bindings = index.bindings.filter { requests.contains($0.key) }
         let assets = Set(index.bindings.values)
         var removedAsset = false
         for asset in Array(index.assets.values) where !assets.contains(asset.id) && !leasePaths.contains(canonicalPath(asset.path)) && !sourceHasPlaybackReaders(source: asset.path) {
-            if asset.managed || index.pendingDeletes?.contains(asset.id) == true {
+            let file = URL(fileURLWithPath: asset.path, isDirectory: false)
+            let privateFile = asset.managed && file.deletingLastPathComponent().path == folder.path
+                && DiskCache.isDirectory(directory) && DiskCache.isDirectory(folder)
+            let explicitLegacyDelete = !asset.managed && index.pendingDeletes?.contains(asset.id) == true
+                && Self.isLegacyAudio(file, in: legacyFolder) && valid(asset)
+            if privateFile || explicitLegacyDelete {
                 do {
-                    if FileManager.default.fileExists(atPath: asset.path) { try FileManager.default.removeItem(atPath: asset.path) }
-                    OfflineArtworkStore.remove(audioPath: asset.path)
-                    artworkBackfills.removeValue(forKey: asset.id)?.cancel()
+                    if DiskCache.isRegularFile(file) { try FileManager.default.removeItem(at: file) }
+                    if privateFile {
+                        artworkBackfills.removeValue(forKey: asset.id)?.cancel()
+                        OfflineArtworkStore.remove(audioPath: asset.path)
+                        DiskCache.removeFile(file.deletingPathExtension().appendingPathExtension("lrc"))
+                    }
                 } catch { PlaybackDebugLog.shared.record("private download deletion deferred: \(error)"); continue }
-                try? FileManager.default.removeItem(atPath: URL(fileURLWithPath: asset.path).deletingPathExtension().appendingPathExtension("lrc").path)
             }
             index.assets.removeValue(forKey: asset.id)
+            verified[asset.id] = nil
             removedAsset = true
             index.pendingDeletes?.remove(asset.id)
         }
-        if removedAsset { refreshDownloadedEntryKeys() }
+        if removedAsset { refresh() }
         if removedAsset || jobs.count != previousJobs || index.bindings.count != previousBindings { persist() }
     }
     func networkPolicyChanged() { pump() }
+    static var networkAllowed: Bool {
+        NetworkQuality.shared.connected && !(NetworkQuality.shared.metered
+            && PlatformSettings.shared.getBoolean(key: "wifi_only_downloads", default: true))
+    }
     private func pump() {
         guard writable, workersEnabled else { return }
         guard jobs.contains(where: { $0.status == .queued || $0.status == .running }) else { return }
-        let networkAllowed = NetworkQuality.shared.connected && !(NetworkQuality.shared.metered && PlatformSettings.shared.getBoolean(key: "wifi_only_downloads", default: true))
+        let networkAllowed = Self.networkAllowed
         if NetworkQuality.shared.connected && !networkAllowed {
             var changed = false
             for i in jobs.indices where jobs[i].status == .running {
+                // An already completed transfer can be verified and tagged
+                // entirely offline. Don't restart it on each metered timer tick.
+                if let version = taskVersions[jobs[i].id], localImports.contains(version) { continue }
                 backend.pause(id: jobs[i].runID)
                 tasks.removeValue(forKey: jobs[i].id)?.cancel()
                 taskVersions[jobs[i].id] = nil
@@ -569,23 +650,26 @@ final class DownloadStore {
         refreshActivities()
         for id in jobs.filter({ $0.status == .queued && !$0.cancelled && ($0.retryAt ?? .distantPast) <= Date() }).map(\.id) {
             guard tasks.count < 2, let i = jobs.firstIndex(where: { $0.id == id }) else { break }
-            guard networkAllowed || (jobs[i].requiresNetwork != true && backend.hasCompletedTransfer(id: jobs[i].runID)) else { continue }
-            jobs[i].status = .running; jobs[i].attempts += 1
+            guard networkAllowed || (jobs[i].resolved != nil && jobs[i].requiresNetwork != true
+                && backend.hasCompletedTransfer(id: jobs[i].runID)) else { continue }
+            jobs[i].status = .running; jobs[i].attempts = min(jobs[i].attempts, 2) + 1
             jobs[i].requiresNetwork = nil
             let job = jobs[i]; persist()
+            guard writable else { return }
             let version = UUID(); taskVersions[id] = version
+            if !networkAllowed { localImports.insert(version) }
             tasks[id] = Task { [weak self] in
                 guard let self else { return }
                 do { try await self.transfer(job, version: version) }
                 catch {
                     if let i = self.jobs.firstIndex(where: { $0.id == id && $0.runID == job.runID && $0.status == .running }), !Task.isCancelled {
                         let failure = error as NSError
-                        if NetworkQuality.shared.connected, job.entry.source.hasPrefix("yt:"), self.jobs[i].resolved?.provider.hasPrefix("source:") == true,
+                        if Self.networkAllowed, job.entry.source.hasPrefix("yt:"), self.jobs[i].resolved?.provider.hasPrefix("source:") == true,
                            (failure.domain == "Download" || (failure.domain == NSURLErrorDomain && failure.code == URLError.cannotDecodeContentData.rawValue)) {
                             self.jobs[i].youtubeFallback = true
                         }
                         self.jobs[i].message = PlaybackDebugLog.sanitize(error.localizedDescription)
-                        if !NetworkQuality.shared.connected {
+                        if !Self.networkAllowed {
                             self.jobs[i].requiresNetwork = true
                             self.jobs[i].status = .queued
                             self.jobs[i].attempts = max(0, self.jobs[i].attempts - 1)
@@ -597,6 +681,7 @@ final class DownloadStore {
                         PlaybackDebugLog.shared.record("download failed: \(error)", about: id)
                     }
                 }
+                self.localImports.remove(version)
                 if self.taskVersions[id] == version { self.tasks.removeValue(forKey: id); self.taskVersions[id] = nil }
                 self.persist(); self.refresh(); self.pump()
             }
@@ -611,18 +696,25 @@ final class DownloadStore {
             }
         }
         let restored = job.resolved != nil ? try await backend.restoreTransfer(id: job.runID, progress: progress) : nil
-        let payload = restored == nil ? try await backend.resolve(job.entry, quality: job.quality, youtubeFallback: job.youtubeFallback == true) : nil
         try Task.checkCancellation()
-        var hit = try payload.map { try JSONDecoder().decode(ResolvedDownload.self, from: Data($0.utf8)) } ?? job.resolved!
-        if hit.provider.hasPrefix("custom:") { hit.provider = "custom:" + Self.digest(hit.provider) }
-        var cached: String?
+        var hit: ResolvedDownload
+        if restored != nil, let resolved = job.resolved {
+            hit = resolved
+        } else {
+            guard Self.networkAllowed else { throw URLError(.notConnectedToInternet) }
+            let payload = try await backend.resolve(job.entry, quality: job.quality, youtubeFallback: job.youtubeFallback == true)
+            try Task.checkCancellation()
+            hit = try JSONDecoder().decode(ResolvedDownload.self, from: Data(payload.utf8))
+            if hit.provider.hasPrefix("custom:") { hit.provider = "custom:" + Self.digest(hit.provider) }
+        }
+        var cached: StreamFileCache.CompletedDownload?
         if restored == nil, hit.provider == "youtube" {
-            cached = await StreamFileCache.shared.completedDownloadPath(videoId: hit.recordingIdentity ?? job.entry.id, requireLossless: hit.lossless == true,
+            cached = await StreamFileCache.shared.completedDownload(videoId: hit.recordingIdentity ?? job.entry.id, requireLossless: hit.lossless == true,
                 minimumKbps: max(hit.kbps ?? 0, job.quality == "HIGH" ? 128 : 0), maximumKbps: job.quality == "STANDARD" ? 128 : Int.max)
         }
-        if let cached, let metadata = await StreamFileCache.shared.metadata(at: cached) {
-            hit.codec = metadata.codec; hit.kbps = metadata.kbps
-            hit.lossless = ["FLAC", "ALAC", "PCM", "WAV"].contains(metadata.codec.uppercased())
+        if let cached {
+            hit.codec = cached.codec; hit.kbps = cached.kbps
+            hit.lossless = ["FLAC", "ALAC", "PCM", "WAV", "AIFF"].contains(cached.codec.uppercased())
         }
         let identity = hit.recordingIdentity ?? job.id
         let codec = hit.codec ?? hit.mimeType ?? "unknown"
@@ -633,7 +725,10 @@ final class DownloadStore {
             if existing.recordingVerified != true {
                 try await backend.verify(path: existing.path, entry: job.entry, provider: hit.provider)
                 try Task.checkCancellation()
-                existing.recordingVerified = true; index.assets[assetId] = existing
+                guard var current = index.assets[assetId], current.sha256 == existing.sha256,
+                      current.path == existing.path, valid(current) else { throw CocoaError(.fileReadNoSuchFile) }
+                current.recordingVerified = true; index.assets[assetId] = current
+                existing = current
             }
             finishJob(job, asset: existing); persist(); backend.finish(id: job.runID); return
         }
@@ -641,60 +736,81 @@ final class DownloadStore {
         if let i = jobs.firstIndex(where: { $0.id == job.id && $0.runID == job.runID }) {
             var metadata = hit; metadata.url = ""; metadata.headers = nil
             jobs[i].resolved = metadata; persist()
+            guard writable else { throw CocoaError(.fileWriteUnknown) }
         }
+        var stagingLease: FileHandle?
+        defer { try? stagingLease?.close() }
         let path: String
         if let restored { path = restored }
         else if let cached {
-            let temporary = folder.appendingPathComponent(UUID().uuidString).appendingPathExtension(URL(fileURLWithPath: cached).pathExtension)
-            try FileManager.default.copyItem(atPath: cached, toPath: temporary.path); path = temporary.path
+            guard DiskCache.isDirectory(directory) else { throw CocoaError(.fileWriteUnknown) }
+            stagingLease = try DiskCache.stagingLease(in: folder)
+            let temporary = folder.appendingPathComponent(".incoming-" + UUID().uuidString)
+                .appendingPathExtension(URL(fileURLWithPath: cached.path).pathExtension)
+            try await StreamFileCache.shared.copyCompletedDownload(cached, to: temporary)
+            path = temporary.path
         } else {
+            guard Self.networkAllowed else { throw URLError(.notConnectedToInternet) }
             path = try await backend.transfer(id: job.runID, url: hit.url, headers: hit.headers ?? [:], progress: progress)
         }
         var retainDownloadedFile = false
         defer {
-            if path != index.assets[assetId]?.path && !retainDownloadedFile && !(Task.isCancelled && backend.hasCompletedTransfer(id: job.runID)) { discardTemporary(path) }
+            if path != index.assets[assetId]?.path && !retainDownloadedFile && !(Task.isCancelled && backend.hasCompletedTransfer(id: job.runID)) { Self.discardTemporary(path) }
         }
         try Task.checkCancellation()
         guard jobs.contains(where: { $0.id == job.id && $0.runID == job.runID && $0.status == .running }) else { return }
         activity(for: job.entry)?.phase = .verifying
         do { try await backend.verify(path: path, entry: job.entry, provider: hit.provider) }
         catch {
-            if !NetworkQuality.shared.connected { retainDownloadedFile = backend.hasCompletedTransfer(id: job.runID) }
+            if !Self.networkAllowed { retainDownloadedFile = backend.hasCompletedTransfer(id: job.runID) }
             throw error
         }
         try Task.checkCancellation()
         let artwork = await backend.artwork(for: job.entry)
         try Task.checkCancellation()
-        guard jobs.contains(where: { $0.id == job.id && $0.runID == job.runID && $0.status == .running }) else { return }
+        // Once the transport's file moves into staging there is no background
+        // transfer to restore. A Wi-Fi change must not cancel local tagging.
+        localImports.insert(version)
+        guard writable, taskVersions[job.id] == version, DiskCache.isDirectory(directory),
+              DiskCache.isDirectory(folder), DiskCache.isRegularFile(URL(fileURLWithPath: path, isDirectory: false))
+        else { throw CocoaError(.fileWriteUnknown) }
         let ext = AudioDownloadContainer.fileExtension(at: path) ?? URL(fileURLWithPath: path).pathExtension.downloadNonEmpty ?? "m4a"
+        guard Self.managedExtensions.contains(ext.lowercased()) else { throw URLError(.cannotDecodeContentData) }
         let destination = folder.appendingPathComponent(assetId).appendingPathExtension(ext)
-        defer { if index.assets[assetId] == nil { try? FileManager.default.removeItem(at: destination); OfflineArtworkStore.remove(audioPath: destination.path) } }
-        if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }
-        try FileManager.default.moveItem(atPath: path, toPath: destination.path)
-        DiskCache.allowLockedPlayback(destination)
+        let staged = folder.appendingPathComponent(".incoming-" + UUID().uuidString).appendingPathExtension(ext)
+        if stagingLease == nil { stagingLease = try DiskCache.stagingLease(in: folder) }
+        try FileManager.default.moveItem(atPath: path, toPath: staged.path)
+        defer { DiskCache.removeFile(staged) }
+        DiskCache.allowLockedPlayback(staged)
         let hash = await Task.detached(priority: .utility) {
-            _ = writeTrackTags(path: destination.path, title: job.entry.title, artist: job.entry.artist, album: job.entry.albumName ?? "", artwork: artwork.flatMap(OfflineArtworkStore.normalized) ?? Data())
-            return Self.hashFile(destination.path)
+            _ = writeTrackTags(path: staged.path, title: job.entry.title, artist: job.entry.artist, album: job.entry.albumName ?? "", artwork: artwork.flatMap(OfflineArtworkStore.normalized) ?? Data())
+            return Self.hashFile(staged.path)
         }.value
         try Task.checkCancellation()
-        guard jobs.contains(where: { $0.id == job.id && $0.runID == job.runID && $0.status == .running }) else { return }
-        guard let hash, let bytes = (try FileManager.default.attributesOfItem(atPath: destination.path)[.size]) as? NSNumber else { throw DownloadError("Incomplete asset") }
-        if let artwork {
-            let url = job.entry.publicArtworkURL ?? job.entry.thumbnailUrl ?? "embedded:\(job.entry.source)|\(job.entry.id)"
-            let headers = LocalArtwork.isReference(url) ? [:] : WebDavBridge.shared.playbackHeaders(fileUrl: url)
-            await OfflineArtworkStore.shared.retain(data: artwork, url: url, headers: headers, audioPath: destination.path)
-        }
-        try Task.checkCancellation()
-        guard jobs.contains(where: { $0.id == job.id && $0.runID == job.runID && $0.status == .running }) else { return }
+        guard writable, taskVersions[job.id] == version,
+              let hash, let bytes = (try FileManager.default.attributesOfItem(atPath: staged.path)[.size]) as? NSNumber,
+              bytes.int64Value > 0 else { throw DownloadError("Incomplete asset") }
+        try DiskCache.publishFile(staged, to: destination)
+        try? stagingLease?.close()
+        stagingLease = nil
+        verified[assetId] = nil
         var savedEntry = job.entry; savedEntry.artworkData = nil
         let asset = Asset(id: assetId, path: destination.path, provider: hit.provider, recordingIdentity: identity, codec: codec,
                           kbps: hit.kbps ?? 0, lossless: hit.lossless ?? false, youtubeVideoId: hit.youtubeVideoId,
                           bytes: bytes.int64Value, sha256: hash, entry: savedEntry, managed: true, sampleRate: hit.sampleRate, bitDepth: hit.bitDepth, quality: job.quality, recordingVerified: true)
         index.assets[assetId] = asset; finishJob(job, asset: asset); persist()
         backend.finish(id: job.runID)
-        LyricsTagBridge.shared.embedSidecar(audioPath: destination.path, videoId: hit.youtubeVideoId ?? job.entry.id,
-            title: job.entry.title, artist: job.entry.artist, durationMs: job.entry.durationMilliseconds ?? 0, album: job.entry.albumName,
-            callback: EmbedSidecarAdapter { _, _ in })
+        if let artwork {
+            let url = job.entry.publicArtworkURL ?? job.entry.thumbnailUrl ?? "embedded:\(job.entry.source)|\(job.entry.id)"
+            let headers = LocalArtwork.isReference(url) ? [:] : WebDavBridge.shared.playbackHeaders(fileUrl: url)
+            await OfflineArtworkStore.shared.retain(data: artwork, url: url, headers: headers, audioPath: destination.path)
+            guard !Task.isCancelled, index.assets[assetId]?.sha256 == hash else { return }
+        }
+        if Self.networkAllowed {
+            LyricsTagBridge.shared.embedSidecar(audioPath: destination.path, videoId: hit.youtubeVideoId ?? job.entry.id,
+                title: job.entry.title, artist: job.entry.artist, durationMs: job.entry.durationMilliseconds ?? 0, album: job.entry.albumName,
+                callback: EmbedSidecarAdapter { _, _ in })
+        }
         if PlatformSettings.shared.getBoolean(key: "export_downloads", default: false) {
             try FileManager.default.createDirectory(at: legacyFolder, withIntermediateDirectories: true)
             let name = job.entry.title.replacingOccurrences(of: "/", with: "-")
@@ -708,7 +824,11 @@ final class DownloadStore {
         index.bindings[job.id] = asset.id; jobs[i].status = .done; jobs[i].message = nil
         refreshDownloadedEntryKeys()
     }
-    private func discardTemporary(_ path: String) { for path in [path, path + ".len", path + ".grow", path + ".complete"] { try? FileManager.default.removeItem(atPath: path) } }
+    nonisolated static func discardTemporary(_ path: String) {
+        for suffix in ["", ".len", ".grow", ".complete", ".failed", ".playback-cancelled"] {
+            DiskCache.removeFile(URL(fileURLWithPath: path + suffix, isDirectory: false))
+        }
+    }
     struct ResolvedDownload: Codable {
         var url: String; var provider: String; var recordingIdentity: String?; var codec: String?; var mimeType: String?
         var kbps: Int?; var sampleRate: Int?; var bitDepth: Int?; var lossless: Bool?; var youtubeVideoId: String?; var headers: [String: String]?

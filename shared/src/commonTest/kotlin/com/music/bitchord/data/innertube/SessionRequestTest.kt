@@ -146,6 +146,57 @@ class SessionRequestTest {
             assertEquals(1, requests)
         }
     }
+
+    @Test fun delayedLibraryChangesCannotBeSubmittedToAnotherChannel() = runTest {
+        fixture {
+            signedIn()
+            val old = Innertube.sessionGeneration
+            Innertube.adoptPageScope("new-page", "new-sync", "4")
+            var requests = 0
+            Innertube.musicTransport = { requests++; "{}" }
+            val changes = listOf<suspend () -> Unit>(
+                { Innertube.ratePlaylist("list", true, old) },
+                { Innertube.setSubscribed("artist", true, old) },
+                { Innertube.sendFeedback("fixture", old) },
+                { Innertube.createPlaylist("list", com.music.bitchord.data.model.PlaylistPrivacy.PRIVATE, generation = old) },
+                { Innertube.deletePlaylist("list", old) },
+                { Innertube.addToPlaylist("list", listOf("song"), old) },
+                { Innertube.removeFromPlaylist("list", listOf("row" to "song"), old) },
+                { Innertube.renamePlaylist("list", "title", old) },
+                { Innertube.setPlaylistPrivacy("list", "PRIVATE", old) },
+                { Innertube.movePlaylistItem("list", "row", null, old) },
+            )
+            for (change in changes) assertFailsWith<Innertube.SessionChangedException> { change() }
+            assertEquals(0, requests)
+        }
+    }
+
+    @Test fun successfulHttpStatusDoesNotTurnAnErrorIntoALibraryEdit() = runTest {
+        fixture {
+            signedIn()
+            Innertube.musicTransport = { """{"responseContext":{"mainAppWebResponseContext":{"loggedOut":true}}}""" }
+            assertFailsWith<Innertube.AuthenticationException> { Innertube.deletePlaylist("list") }
+            assertFailsWith<Innertube.AuthenticationException> { Innertube.sendFeedback("fixture") }
+            Innertube.musicTransport = { """{"error":{"code":400}}""" }
+            assertFailsWith<Innertube.PlaylistEditRejectedException> { Innertube.addToPlaylist("list", listOf("song")) }
+            assertFailsWith<IllegalStateException> { Innertube.deletePlaylist("list") }
+            Innertube.musicTransport = { """{"status":"STATUS_FAILED"}""" }
+            assertFailsWith<IllegalStateException> { Innertube.deletePlaylist("list") }
+            Innertube.musicTransport = { """{"status":"STATUS_SUCCEEDED","error":null}""" }
+            Innertube.renamePlaylist("list", "name")
+        }
+    }
+
+    @Test fun anOldChannelsRejectedWriteDoesNotExpireTheNewAccount() = runTest {
+        fixture {
+            signedIn()
+            Innertube.musicTransport = {
+                Innertube.adoptPageScope("new-page", "new-sync", "4")
+                throw HttpStatusException(401)
+            }
+            assertFailsWith<Innertube.SessionChangedException> { Innertube.deletePlaylist("list") }
+        }
+    }
     @Test fun readingSongMenuReturnsServerRatingWithoutOverwritingSessionEdits() = runTest {
         fixture {
             signedIn()
@@ -314,5 +365,18 @@ class SessionRequestTest {
     @Test fun diagnosticsDoNotExposeCredentialsOrSignedURLs() {
         val text = DebugLog.sanitize("Authorization: Bearer synthetic\nhttps://user:password@example.invalid/private?token=synthetic\nSAPISID=synthetic")
         assertFalse(text.contains("synthetic")); assertFalse(text.contains("password"))
+    }
+
+    @Test fun diagnosticsMaskProviderHeadersAndDetachedFields() {
+        for (line in listOf(
+            "X-Tidal-Token: privateValue", "x-goog-api-key: privateValue", "API_KEY=privateValue",
+            "wss://privateValue.invalid/", "source=/Users/privateValue/Music",
+            """{"access_token": "user privateValue"}""", "Bearer privateValue",
+        )) {
+            val result = DebugLog.sanitize("status ok\n$line")
+            assertTrue(result.contains("status ok"))
+            assertFalse(result.contains("privateValue"))
+            assertFalse(result.contains('\n'))
+        }
     }
 }

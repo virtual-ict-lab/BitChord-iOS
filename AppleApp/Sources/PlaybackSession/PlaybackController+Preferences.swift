@@ -147,7 +147,7 @@ extension PlaybackController {
                 // The native command discards this result if the source changed.
                 try engine.setLoudnessMeasurement(source: path, measurement: measurement)
             } catch is CancellationError { }
-            catch { NSLog("[BitChord] loudness measurement unavailable: \(error)") }
+            catch { NSLog("[BitChord] loudness measurement unavailable") }
         }
     }
 
@@ -354,7 +354,7 @@ extension PlaybackController {
         let toneX = Int(PlatformSettings.shared.getInt(key: "equalizer_tone_x", default: 0))
         let toneY = Int(PlatformSettings.shared.getInt(key: "equalizer_tone_y", default: 0))
         let focused = PlatformSettings.shared.getBoolean(key: "equalizer_focused", default: false)
-        let balance = PlatformSettings.shared.getFloat(key: "equalizer_balance", default: 0)
+        let balance = EqualizerTuning.loadBalance()
         let curve = dynamic
             ? EqualizerTuning.toneCurve(x: toneX, y: toneY, focused: focused)
             : EqualizerTuning.manualCurve(bands)

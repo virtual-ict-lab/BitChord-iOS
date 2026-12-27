@@ -64,7 +64,7 @@ final class PartySocketActivity: @unchecked Sendable {
 /// The shape here is the one that cannot have that bug: `await readLoop` is a
 /// suspension that only returns when the socket really has ended, and the backoff
 /// happens after it, before the next attempt, and is cancellable.
-final class PartySocket: NSObject, PartySocketBridgeImpl, @unchecked Sendable {
+final class PartySocket: NSObject, PartySocketBridgeImpl, URLSessionTaskDelegate, @unchecked Sendable {
 
     /// How often to measure the clock. Five seconds is a third of a sync tolerance.
     private static let pingIntervalSeconds: Double = 5
@@ -75,6 +75,23 @@ final class PartySocket: NSObject, PartySocketBridgeImpl, @unchecked Sendable {
     private static let maxBackoffSeconds: Double = 30
 
     private static let shared = PartySocket()
+
+    // Party credentials belong to a single membership on the selected server.
+    // Keep both the upgrade and the fallback membership check out of shared storage.
+    private static func makeSession(resourceTimeout: TimeInterval? = nil) -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        if let resourceTimeout { configuration.timeoutIntervalForResource = resourceTimeout }
+        return URLSession(configuration: configuration, delegate: shared, delegateQueue: nil)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
 
     /// Guards the fields below.
     ///
@@ -237,7 +254,7 @@ final class PartySocket: NSObject, PartySocketBridgeImpl, @unchecked Sendable {
             var request = URLRequest(url: url)
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
-            let session = URLSession(configuration: .default)
+            let session = Self.makeSession()
             let task = session.webSocketTask(with: request)
             let connection = UUID()
             let activity = PartySocketActivity(nowMs: Self.localNowMs())
@@ -274,11 +291,10 @@ final class PartySocket: NSObject, PartySocketBridgeImpl, @unchecked Sendable {
             if activity.hasWelcomed {
                 terminalFrame = nil
                 nextMembershipCheckMs = 0
-            } else if let rejection = Self.terminalHandshakeFrame(status: handshakeStatus) {
-                terminalFrame = rejection
-            } else if handshakeStatus == nil, attempt >= 2, now >= nextMembershipCheckMs, !Task.isCancelled {
-                // URLSession can hide the upgrade response. Ask the same server
-                // to validate the membership before giving up on the socket.
+            } else if Self.shouldConfirmMembership(status: handshakeStatus, attempt: attempt),
+                      now >= nextMembershipCheckMs, !Task.isCancelled {
+                // A reverse proxy can reject the upgrade while the room and
+                // membership remain valid. Confirm with the authenticated API.
                 nextMembershipCheckMs = now + 60_000
                 terminalFrame = await Self.confirmMembership(base: base, code: code, token: token)
             } else {
@@ -350,24 +366,39 @@ final class PartySocket: NSObject, PartySocketBridgeImpl, @unchecked Sendable {
         guard let url = URL(string: base + "/api/parties/" + code) else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 4)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let client = URLSession(configuration: .ephemeral)
+        let client = makeSession(resourceTimeout: 8)
         defer { client.invalidateAndCancel() }
-        guard let (data, response) = try? await client.data(for: request),
+        guard let (bytes, response) = try? await client.bytes(for: request),
               let http = response as? HTTPURLResponse, let responseURL = http.url,
               responseURL.scheme?.lowercased() == url.scheme?.lowercased(),
               responseURL.host?.lowercased() == url.host?.lowercased(),
               responseURL.port == url.port, responseURL.path == url.path,
-              let rejection = terminalHandshakeFrame(status: http.statusCode),
-              let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let errorCode = body["error"] as? String, !errorCode.isEmpty else { return nil }
-        return rejection
+              [401, 404, 410].contains(http.statusCode) else { return nil }
+        // A successful membership lookup can include the entire queue. Only
+        // a small, well-formed error response can end the reconnect loop.
+        var data = Data()
+        do {
+            for try await byte in bytes {
+                guard data.count < 16_384 else { return nil }
+                data.append(byte)
+            }
+        } catch { return nil }
+        return terminalMembershipFrame(status: http.statusCode, data: data)
     }
 
-    private static func terminalHandshakeFrame(status: Int?) -> String? {
-        switch status {
-        case 401:
+    private static func shouldConfirmMembership(status: Int?, attempt: Int) -> Bool {
+        // URLSession sometimes omits the upgrade response entirely.
+        if let status { return [401, 404, 410].contains(status) }
+        return attempt >= 2
+    }
+
+    private static func terminalMembershipFrame(status: Int, data: Data) -> String? {
+        guard let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let code = body["error"] as? String else { return nil }
+        switch (status, code) {
+        case (401, "bad_token"):
             return #"{"type":"bye","reason":"This party membership has expired. Join the party again."}"#
-        case 404, 410:
+        case (404, "no_such_party"), (410, "no_such_party"):
             return #"{"type":"bye","reason":"This party is no longer available."}"#
         default:
             return nil
@@ -439,7 +470,11 @@ final class PartySocket: NSObject, PartySocketBridgeImpl, @unchecked Sendable {
         guard let data = text.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
-        return object["type"] as? String
+        guard let type = object["type"] as? String else { return nil }
+        // Stopping on a malformed bye would leave the coordinator holding
+        // a live membership with no socket and no reconnect task.
+        if type == "bye", PartyFrameCodec.shared.decode(text: text) == nil { return nil }
+        return type
     }
 
     private static let localClockStart = ContinuousClock.now

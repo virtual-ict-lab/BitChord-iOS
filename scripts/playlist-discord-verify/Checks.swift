@@ -32,6 +32,68 @@ final class NotificationCount: @unchecked Sendable {
             return (object["op"] as? Int) == 3 && activities.isEmpty
         }
         let gateway = DiscordGateway()
+        var rejectedRedirect = false
+        gateway.urlSession(URLSession(configuration: .ephemeral, delegate: gateway, delegateQueue: .main),
+                           task: URLSessionTask(), willPerformHTTPRedirection: HTTPURLResponse(),
+                           newRequest: URLRequest()) { rejectedRedirect = $0 == nil }
+        check("session handshake rejects redirection", rejectedRedirect)
+        gateway.connect(token: "inactive-fixture")
+        check("old settings cannot grant permission at launch", URLSession.sockets.isEmpty)
+        let defaultsName = "app.bitchord.consent-test." + UUID().uuidString
+        let prefs = UserDefaults(suiteName: defaultsName)!
+        let consent = DiscordSession(defaults: prefs)
+        defer { prefs.removePersistentDomain(forName: defaultsName) }
+        let savedKeys = ["discord_token", "discord_username", "discord_name", "discord_avatar"]
+        for key in savedKeys { prefs.set("fixture", forKey: key) }
+        prefs.set(true, forKey: "discord_rpc_enabled")
+        prefs.set(42, forKey: "unrelated")
+        var credentialWrites = 0
+        let cancelled = consent.begin()!
+        check("second window cannot replace an active sign-in", consent.begin() == nil)
+        consent.cancel(cancelled)
+        check("cancelled approval cannot save credentials",
+              !consent.finish(cancelled) { credentialWrites += 1; return true } && credentialWrites == 0)
+        let lateConsent = consent.begin()!
+        var attempts = [String]()
+        check("Keychain deletion failure is reported",
+              !consent.remove { attempts.append($0); return false })
+        check("removal failure prevents reuse across a relaunch",
+              consent.removalPending && consent.begin() == nil && DiscordSession(defaults: prefs).begin() == nil)
+        check("removal invalidates the pending session",
+              !consent.finish(lateConsent) { credentialWrites += 1; return true } && credentialWrites == 0 && !DiscordBridge.shared.isAllowed())
+        check("cleanup removes old account data only",
+              savedKeys.allSatisfy { prefs.object(forKey: $0) == nil } &&
+              !prefs.bool(forKey: "discord_rpc_enabled") && prefs.integer(forKey: "unrelated") == 42)
+        check("removal may be retried", consent.remove { attempts.append($0); return true }
+              && attempts == ["discord_token", "discord_token"] && !consent.removalPending &&
+              !DiscordSession(defaults: prefs).removalPending)
+        let refused = consent.begin()!
+        check("a refused write does not leave the gateway enabled",
+              !consent.finish(refused) { false } && !consent.enabled && !DiscordBridge.shared.isAllowed())
+        let enabledID = consent.begin()!
+        check("explicit consent permits one activation", consent.finish(enabledID) { true } && consent.enabled)
+        check("second callback cannot commit again", !consent.finish(enabledID) { credentialWrites += 1; return true } && credentialWrites == 0)
+        DiscordGateway.shared.connect(token: "consent-then-disconnect")
+        let consentSocket = URLSession.sockets.last!
+        consent.disable()
+        let afterStop = URLSession.sockets.count
+        consentSocket.deliver("{\"op\":0,\"t\":\"READY\"}")
+        DiscordGateway.shared.connect(token: "inactive-fixture")
+        check("off closes the socket and rejects reconnection and callbacks",
+              consentSocket.closeCode == .goingAway && !consent.enabled && !DiscordBridge.shared.isAllowed() &&
+              afterStop == URLSession.sockets.count && DiscordGateway.shared.connectionStatus == "Disconnected")
+        let rejectedID = consent.begin()!
+        check("a new approval can activate after disconnect", consent.finish(rejectedID) { true })
+        DiscordGateway.shared.connect(token: "rejection-fixture")
+        let rejectedSocket = URLSession.sockets.last!
+        rejectedSocket.closeCode = .authenticationFailed
+        rejectedSocket.receiver?(.failure(NSError(domain: NSURLErrorDomain, code: -1011)))
+        check("fatal rejection ends consent and requires another user action",
+              !consent.enabled && consent.rejected && !DiscordBridge.shared.isAllowed() &&
+              DiscordGateway.shared.onRejection == nil && rejectedSocket.closeCode == .goingAway)
+        consent.disable()
+        check("manual removal also clears a stale rejection", !consent.rejected)
+        DiscordBridge.shared.beginSession()
         var legacyTime: TimeInterval = 0
         gateway.presenceClock = { legacyTime += 21; return legacyTime }
         let largeReady = "{\"op\":0,\"t\":\"READY\",\"d\":{\"padding\":\"" +
@@ -53,20 +115,24 @@ final class NotificationCount: @unchecked Sendable {
             gateway.disconnect()
         }
         gateway.connect(token: "offline-test-token")
-        let socket = URLSession.sockets.last!
+        var socket = URLSession.sockets.last!
         socket.deliver("{\"op\":0,\"t\":\"READY\"}")
         gateway.updatePresence(title: "song", artist: "artist", album: nil,
                                positionMs: 0, durationMs: 1000, speed: 1, videoId: "video")
+        let beforeOff = socket.sent.count
         PlatformSettings.shared.enabled = false
         socket.deliver("{\"op\":0,\"t\":\"READY\"}")
-        check("READY while sharing is disabled cannot replay the last song", emptyActivities(socket.sent.last))
+        check("READY while sharing is disabled cannot replay the last song", socket.sent.count == beforeOff)
         gateway.updatePresence(title: "song", artist: "artist", album: nil,
                                positionMs: 0, durationMs: 1000, speed: 1, videoId: "video")
-        check("disabled sharing rejects an update from a late caller", emptyActivities(socket.sent.last))
+        check("disabled sharing rejects an update from a late caller", socket.sent.count == beforeOff)
         PlatformSettings.shared.enabled = true
+        gateway.connect(token: "new-consent-test")
+        socket = URLSession.sockets.last!
+        socket.deliver("{\"op\":0,\"t\":\"READY\"}")
         gateway.updatePresence(title: "song", artist: "artist", album: nil,
                                positionMs: 0, durationMs: 1000, speed: 1, videoId: "video")
-        check("reenabling sharing can publish the current song", !emptyActivities(socket.sent.last))
+        check("reenabling sharing can publish the current song", socket.sent.last?.contains("song") == true)
         gateway.clearPresence()
         check("pause or disable sends an empty activity list immediately", emptyActivities(socket.sent.last))
         socket.deliver("{\"op\":0,\"t\":\"READY\"}")
@@ -149,15 +215,25 @@ final class NotificationCount: @unchecked Sendable {
               controllerSocket.sent.last?.contains("large_image") == false)
         presence.state = .paused
         check("controller pause clears the shared gateway", emptyActivities(controllerSocket.sent.last))
+        presence.pendingStartGeneration = presence.playGeneration
+        let beforeResume = controllerSocket.sent.count
         presence.state = .playing
+        presence.publishPresence()
+        check("a held load cannot publish through a tentative resume or artwork callback",
+              controllerSocket.sent.count == beforeResume)
+        presence.pendingStartGeneration = nil
+        presence.publishPresence()
         check("resuming playback republishes activity", !emptyActivities(controllerSocket.sent.last))
         presence.state = .buffering
         presence.state = .playing
         check("stream recovery republishes after clearing during buffering", !emptyActivities(controllerSocket.sent.last))
-        PlatformSettings.shared.enabled = false
+        let approved = consent.begin()!
+        check("activate settings fixture", consent.finish(approved) { true })
+        consent.disable()
         presence.publishPresence()
-        check("settings publish hook clears activity immediately when disabled", emptyActivities(controllerSocket.sent.last))
-        DiscordGateway.shared.disconnect()
+        check("settings turn-off clears activity and closes the session",
+              emptyActivities(controllerSocket.sent.last) && controllerSocket.closeCode == .goingAway)
+        DiscordBridge.shared.beginSession()
 
         PlatformSettings.shared.enabled = true
         DiscordGateway.shared.connect(token: "party-presence-test")
@@ -297,11 +373,13 @@ final class NotificationCount: @unchecked Sendable {
         check("rate limit suppresses new lookups while music still updates",
               bridge.artworkRequests.count == before429 + 1 && reconnectSocket.sent.last?.contains("limited") == true)
         update("must-not-leak")
+        let sentAtShutdown = reconnectSocket.sent.count
         PlatformSettings.shared.enabled = false
         update("must-not-leak")
         clock += 21
         paced.flushPendingPresence()
-        check("sharing off discards queued music", emptyActivities(reconnectSocket.sent.last))
+        check("sharing off discards queued music", reconnectSocket.sent.count == sentAtShutdown &&
+              reconnectSocket.closeCode == .goingAway)
         paced.disconnect()
         PlatformSettings.shared.enabled = true
 
@@ -512,6 +590,29 @@ final class NotificationCount: @unchecked Sendable {
         detail.page = firstPage
         detail.continuation = "NEXT"
         InnertubeDetail.shared.nextPage = extraPage
+        let paging = DetailHarness()
+        paging.page = firstPage
+        paging.continuation = "NEXT"
+        paging.controller.owns = true
+        paging.trigger()
+        check("the page does not schedule a second request after handoff",
+              paging.loadMoreTask == nil && InnertubeDetail.shared.pageRequests.isEmpty)
+        paging.controller.owns = false
+        InnertubeDetail.shared.beforePageReply = { paging.controller.owns = true }
+        paging.trigger()
+        paging.trigger()
+        await paging.loadMoreTask?.value
+        InnertubeDetail.shared.beforePageReply = nil
+        check("only one request starts and its late result cannot overwrite playback's page",
+              InnertubeDetail.shared.pageRequests == ["NEXT"] && paging.loadMoreTask == nil &&
+              paging.page?.songs.count == 1 && paging.continuation == "NEXT")
+        paging.page = try! JSONDecoder().decode(DetailPageModel.self, from: Data(
+            #"{"playlistOwned":true,"songs":[{"videoId":"same","setVideoId":"one"}],"continuation":"NEXT"}"#.utf8))
+        paging.trigger()
+        await paging.loadMoreTask?.value
+        check("an editable playlist can still page independently of its earlier playback snapshot",
+              InnertubeDetail.shared.pageRequests == ["NEXT", "NEXT"] &&
+              paging.page?.songs.count == 2 && paging.continuation == "LAST")
         await detail.more()
         check("view pagination retains a different occurrence of the same video",
               detail.page?.songs.compactMap(\.setVideoId) == ["one", "two"] && detail.continuation == "LAST")

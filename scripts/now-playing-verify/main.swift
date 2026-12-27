@@ -107,6 +107,12 @@ struct Verify {
         precondition(resumedSnapshot.timestamp == anchor.addingTimeInterval(10))
         precondition(resumedSnapshot.updating(rate: .nan, position: .infinity).position == 13)
 
+        let diagnostics = Harness()
+        diagnostics.play("private-fixture-track")
+        await until("session publishes without logging the track ID") { diagnostics.saw("publication ready") }
+        precondition(diagnostics.saw("hasContent=true") && !diagnostics.saw("private-fixture-track"))
+        precondition(diagnostics.lifecycle.contentID == "private-fixture-track")
+
         // A native Play cannot report success before activation/load finishes,
         // or after a newer pause/stop/selection invalidates the command.
         for interruption in ["none", "pause", "stop", "selection", "activation failure", "cancellation"] {

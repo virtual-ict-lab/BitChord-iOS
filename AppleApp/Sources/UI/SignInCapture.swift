@@ -24,6 +24,17 @@ struct SignInCapture: Equatable {
     /// Whether the page reported itself signed in at all.
     var loggedIn: Bool
 
+    // Both WebKit and iCloud can supply these strings. Refuse a malformed
+    // identity as a whole instead of silently dropping one of its headers.
+    static func safeHeader(_ value: String?) -> Bool {
+        guard let value else { return true }
+        return value.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
+    }
+
+    var hasSafeHeaders: Bool {
+        [cookie, pageId, dataSyncId, authUser, visitorData, clientVersion].allSatisfy(Self.safeHeader)
+    }
+
     /// The probe's result, or nil for anything that isn't the object it promises.
     ///
     /// `WKWebView.evaluateJavaScript` hands back a natively-decoded object for a
@@ -46,8 +57,12 @@ struct SignInCapture: Equatable {
         return nil
     }
 
-    private static func fields(from dict: [String: Any]) -> SignInCaptureFields {
-        SignInCaptureFields(
+    private static func fields(from dict: [String: Any]) -> SignInCaptureFields? {
+        for name in ["pageId", "dataSyncId", "authUser", "visitorData", "clientVersion"] {
+            guard let raw = dict[name], !(raw is NSNull) else { continue }
+            guard let value = string(raw), safeHeader(value) else { return nil }
+        }
+        return SignInCaptureFields(
             loggedIn: string(dict["loggedIn"]) == "true",
             pageId: nonBlank(string(dict["pageId"])),
             dataSyncId: nonBlank(string(dict["dataSyncId"])),

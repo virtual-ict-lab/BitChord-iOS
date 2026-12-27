@@ -38,6 +38,9 @@ struct BitChordApp: App {
     #endif
 
     init() {
+        #if DEBUG
+        DebugLog.shared.enabled = true
+        #endif
         #if os(iOS)
         // Foundation requires an initial read before registering for thermal changes.
         _ = ProcessInfo.processInfo.thermalState
@@ -193,8 +196,6 @@ struct BitChordApp: App {
                                 if let entry { await cache.remember(entry, allowNetwork: false) }
                             }
                         }
-                        let token = PlatformSettings.shared.getSecret(key: "discord_token") ?? ""
-                        if !token.isEmpty { DiscordGateway.shared.connect(token: token) }
                     }
                 }
                 #if os(iOS)
@@ -284,13 +285,16 @@ struct BitChordApp: App {
                     // link reached the player only by accident of ordering. On the
                     // scene it runs before the view hierarchy exists, which is what
                     // a cold launch from a link actually needs.
-                    if url.absoluteString.contains("open-player") {
+                    if url.scheme?.lowercased() == "bitchord", url.host?.lowercased() == "open-player",
+                       url.user == nil, url.password == nil, url.port == nil,
+                       url.path.isEmpty || url.path == "/" {
                         let requestedScreen = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                             .queryItems?.first(where: { $0.name == "screen" })?.value
                         if requestedScreen?.caseInsensitiveCompare("lyrics") == .orderedSame {
                             PlatformSettings.shared.putString(key: "last_player_screen", value: "LYRICS")
                         }
                         appModel.nowPlayingPresented = true
+                        return
                     }
                     _ = MusicLink.shared.submitUrl(url: url.absoluteString)
                     consumeMusicLink(appModel: appModel, controller: controller)

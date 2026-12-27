@@ -132,13 +132,24 @@ func verifyLocalUpload(_ sourcePath: String) async {
 
 func mark(_ data: Data, _ text: [UInt8]) -> String {
     let bytes = [UInt8](data)
-    guard bytes.count >= text.count else { return "short (\(bytes.count))" }
+    guard bytes.count >= 4 + text.count else { return "short (\(bytes.count))" }
     let window = Array(bytes[4..<(4 + text.count)])
     return window == text ? "ok" : "wrong bytes"
 }
 
 // ---- The run ----------------------------------------------------------------
 
+// A successful save requires a writable secret store. Install it before the
+// first settings read, keeping this command-line fixture independent of Keychain.
+final class WebDavFixtureSecrets: SecretStoreBridgeImpl {
+    private let lock = NSLock()
+    private var values: [String: String] = [:]
+    func get(key: String) -> String? { lock.withLock { values[key] } }
+    func put(key: String, value: String?) { lock.withLock { values[key] = value } }
+    func read(key: String) -> SecretRead { SecretRead(value: get(key: key), available: true) }
+    func write(key: String, value: String?) -> Bool { put(key: key, value: value); return true }
+}
+SecretStoreBridge.shared.setImpl(value: WebDavFixtureSecrets())
 let storedUrl = WebDavBridge.shared.url()
 let storedUser = WebDavBridge.shared.username()
 // Never overwrite a personal secret: the bridge intentionally cannot read it back.
@@ -325,8 +336,6 @@ do {
 }
 
 // ---- Where the credential may and may not go -------------------------------
-
-// ---- Where the credential may and may not go -------------------------------
 //
 // The one that matters, and the reason the fixture serves two names for itself:
 // the share is reached as `localhost` and one entry in its own listing points at
@@ -335,6 +344,8 @@ do {
 // fetch that arrives without one is *observably* a fetch with no credential —
 // not a claim about a dictionary that nobody checked.
 
+let logPath = ProcessInfo.processInfo.environment["WEBDAV_REQUEST_LOG"] ?? ""
+let previousLog = try? String(contentsOfFile: logPath, encoding: .utf8)
 let foreignCover = base.replacingOccurrences(of: "localhost", with: "127.0.0.1") + "/foreign.jpg"
 let foreignTrack = base.replacingOccurrences(of: "localhost", with: "127.0.0.1")
     + "/Bj%C3%B6rk%20-%20J%C3%B3ga.flac"
@@ -348,10 +359,10 @@ check(
     WebDavAuth.shared.authorizes(requestUrl: base + "/x.flac")
         && !WebDavAuth.shared.authorizes(requestUrl: foreignTrack)
 )
-check(
-    "a credential does not cross port boundaries",
-    WebDavAuth.shared.headerFor(requestUrl: base.replacingOccurrences(of: ":8081", with: ":8082")) == nil
-)
+var otherPort = URLComponents(string: base)!
+otherPort.port = otherPort.port == 8082 ? 8081 : 8082
+check("a credential does not cross port boundaries",
+      WebDavAuth.shared.headerFor(requestUrl: otherPort.string!) == nil)
 
 do {
     let image = try await coverImage(foreignCover)
@@ -373,16 +384,14 @@ do {
     check("a track on another host has no cover rather than the password handed over", false, describe(error))
 }
 
-let logPath = ProcessInfo.processInfo.environment["WEBDAV_REQUEST_LOG"] ?? "/tmp/bitchord-webdav-requests.log"
-if let log = try? String(contentsOfFile: logPath, encoding: .utf8) {
-    let refused = log.split(separator: "\n").filter { $0.contains("401") }
-    check(
-        "and the server saw the refusals, which is the proof",
-        refused.count >= 2,
-        "\(refused.count) refused requests in the log"
-    )
+if let previousLog, let log = try? String(contentsOfFile: logPath, encoding: .utf8), log.hasPrefix(previousLog) {
+    let observed = String(log.dropFirst(previousLog.count))
+    check("the alternate host received no credentials for the image",
+          WebDavRequestEvidence.sawAnonymousRefusal(of: foreignCover, in: observed))
+    check("the alternate host received no credentials for the track",
+          WebDavRequestEvidence.sawAnonymousRefusal(of: foreignTrack, in: observed))
 } else {
-    check("and the server saw the refusals, which is the proof", false, "no request log at \(logPath)")
+    check("the fixture recorded the alternate-host requests", false)
 }
 
 // ---- A share that refuses ---------------------------------------------------

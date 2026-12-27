@@ -20,14 +20,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-CHECK_DIR="${TMPDIR:-/tmp}/bitchord-handoff-check"
-
-rm -rf "$CHECK_DIR"
-mkdir -p "$CHECK_DIR"
-
-xcrun swiftc \
-  -sdk "$(xcrun --show-sdk-path --sdk macosx)" \
-  -target arm64-apple-macos15.0 \
+CHECK_DIR="$(mktemp -d)"
+trap 'rm -rf "$CHECK_DIR"' EXIT
+compiler=(swiftc)
+if command -v xcrun >/dev/null 2>&1; then
+  compiler=(xcrun swiftc -sdk "$(xcrun --show-sdk-path --sdk macosx)" -target arm64-apple-macos15.0)
+fi
+"${compiler[@]}" \
   -swift-version 5 \
   -o "$CHECK_DIR/check" \
   "$ROOT/AppleApp/Sources/App/HandoffActivity.swift" \

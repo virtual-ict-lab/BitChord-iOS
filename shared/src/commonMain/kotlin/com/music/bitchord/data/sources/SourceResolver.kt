@@ -534,7 +534,7 @@ object SourceResolver {
      * mid-play by a different cut of it.
      */
     fun sameRecordingAs(candidateSec: Int?, playingSec: Int?): Boolean {
-        if (candidateSec == null || playingSec == null) return false
+        if (candidateSec == null || playingSec == null || candidateSec <= 0 || playingSec <= 0) return false
         return abs(candidateSec - playingSec) <= upgradeLengthSlackSeconds()
     }
 
@@ -889,7 +889,7 @@ object SourceResolver {
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        DebugLog.w("${source.displayName} failed: ${e::class.simpleName}: ${e.message}")
+        DebugLog.w("${source.kind.label} failed", e)
         null
     }
 

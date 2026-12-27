@@ -1,5 +1,7 @@
 package com.music.bitchord.data.canvas
 
+import io.ktor.http.Url
+
 /**
  * A looping video that stands in for a track's cover art — Spotify Canvas or
  * Apple Music motion artwork. [fallbackUrl] is a second rendition of the same
@@ -13,6 +15,18 @@ data class CanvasArtworkDto(
     val source: String,
     val fallbackUrl: String? = null,
 ) {
+    /** Provider metadata describes public network clips. A local URL is
+     * meaningful only after our own cache has written a verified file. */
+    internal fun publicClip(): CanvasArtworkDto? {
+        val primary = url.takeIf { it.isCanvasUrl() }
+        val alternate = fallbackUrl?.takeIf { it != primary && it.isCanvasUrl() }
+        return when {
+            primary != null -> copy(fallbackUrl = alternate)
+            alternate != null -> copy(url = alternate, fallbackUrl = null)
+            else -> null
+        }
+    }
+
     fun matches(wantTitle: String, wantArtist: String, wantAlbum: String?): Boolean {
         val titleOk = title == null || wantTitle.isBlank() || when (source) {
             // Community entries include featured artists in the song title,
@@ -34,6 +48,14 @@ data class CanvasArtworkDto(
             album.normalizeForMatch() == wantAlbum.normalizeForMatch()
         return titleOk && artistOk && albumOk
     }
+}
+
+private fun String.isCanvasUrl(): Boolean {
+    if (!startsWith("https://", ignoreCase = true) || any { it <= ' ' || it == '\\' || it.isWhitespace() }) return false
+    val authority = substring(8).takeWhile { it != '/' && it != '?' && it != '#' }
+    if (authority.isBlank() || '@' in authority || '%' in authority) return false
+    val parsed = runCatching { Url(this) }.getOrNull() ?: return false
+    return parsed.protocol.name == "https" && parsed.host.isNotBlank() && parsed.user == null && parsed.password == null
 }
 
 /** Community song names sometimes append featured performers to the title. */
@@ -59,7 +81,7 @@ internal fun String.normalizeForMatch(): String =
         .replace("æ", "ae")
         .replace("œ", "oe")
         .replace("ß", "ss")
-        .replace(Regex("[^a-z0-9\\s]"), " ")
+        .replace(Regex("""[^\p{L}\p{N}\p{M}\s]"""), " ")
         .replace(Regex("\\s+"), " ")
         .trim()
 

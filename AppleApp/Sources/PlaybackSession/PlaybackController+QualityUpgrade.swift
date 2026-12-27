@@ -104,53 +104,48 @@ extension PlaybackController {
             startUpgradeJob(entry: entry, prefs: prefs, shelved: shelved)
             return
         }
+        let playing = sourceFormat(codec: codec, kbps: kbps)
         if !QualityUpgrade.isPending(mediaId) {
-            if resolvedOrigin[mediaId] == .cache {
-                let playing = cachedFloor(kbps: kbps)
-                let adopted = QualityUpgrade.adoptUnresolved(
-                    mediaId: mediaId,
-                    target: QualityUpgrade.Target(
-                        title: entry.title, artist: entry.artist,
-                        durationSec: duration > 0 ? Int(duration.rounded()) : nil
-                    ),
-                    playingCodec: codec,
-                    playing: playing,
-                    canSubstitute: prefs.canSubstitute
-                )
-                racingLossless = adopted
-                if adopted {
-                    debugLog.record(
-                        "playing \(playing?.summary ?? "an unmeasured stream") from cache; looking for a better copy",
-                        about: mediaId
-                    )
-                }
-                guard adopted else { return }
-            } else if !QualityUpgrade.couldStillUpgrade(
-                mediaId: mediaId, canSubstitute: prefs.canSubstitute
-            ) {
-                racingLossless = QualityUpgrade.isRacing(mediaId)
-                return
-            }
+            // A completed search consumes its pending target. Returning to a
+            // lossless route must recreate it for an eligible live stream too.
+            let origin = resolvedOrigin[mediaId]
+            guard origin == .cache || origin == .youtube || (origin == .substitute && prefs.wantLossless) else { return }
+            let seconds = current?.id == mediaId ? QueueEntry.playbackSeconds(duration) : entry.durationSeconds
+            let adopted = QualityUpgrade.adoptUnresolved(
+                mediaId: mediaId,
+                target: QualityUpgrade.Target(
+                    title: entry.title, artist: entry.artist,
+                    durationSec: seconds > 0 ? Int(seconds.rounded()) : nil
+                ),
+                playingCodec: codec,
+                playing: playing,
+                canSubstitute: prefs.canSubstitute
+            )
+            if current?.id == mediaId { racingLossless = adopted }
+            guard adopted else { return }
         }
-        if QualityUpgrade.isPending(mediaId) {
-            debugLog.record("looking again for a better copy", about: mediaId)
-        }
-        startUpgradeJob(entry: entry, prefs: prefs, shelved: nil)
+        debugLog.record("looking again for a better copy", about: mediaId)
+        startUpgradeJob(entry: entry, prefs: prefs, shelved: nil, playing: playing)
     }
 
-    private func cachedFloor(kbps: UInt32) -> QualityUpgrade.Format? {
-        let codec = nerd?.codec
-        guard kbps > 0 || codec != nil else { return nil }
-        return QualityUpgrade.Format(codec: codec, kbps: kbps > 0 ? Int(kbps) : nil,
+    private func sourceFormat(codec: String, kbps: UInt32) -> QualityUpgrade.Format? {
+        guard kbps > 0 || !codec.isEmpty else { return nil }
+        return QualityUpgrade.Format(codec: codec.isEmpty ? nil : codec, kbps: kbps > 0 ? Int(kbps) : nil,
             lossless: QualityUpgrade.Format.isLosslessCodec(codec))
     }
 
     private func startUpgradeJob(
-        entry: QueueEntry, prefs: ResolvePrefs, shelved: QualityUpgrade.Candidate?
+        entry: QueueEntry, prefs: ResolvePrefs, shelved: QualityUpgrade.Candidate?, playing: QualityUpgrade.Format? = nil
     ) {
         let mediaId = entry.id
+        let jobID = UUID()
+        qualityUpgradeJobID = jobID
         upgradeFor = mediaId
         let generation = playGeneration
+        // Read-ahead jobs belong to the incoming recording. The currently
+        // audible track can have a completely different runtime and codec.
+        let seconds = current?.id == mediaId ? QueueEntry.playbackSeconds(duration) : entry.durationSeconds
+        let dur = seconds > 0 ? Int(seconds.rounded()) : nil
         racingLossless = true
         let eng = engine
         let log = debugLog
@@ -162,22 +157,8 @@ extension PlaybackController {
             } else {
                 better = await QualityUpgrade.lookAgain(
                     mediaId: mediaId,
-                    playingDurationSec: await MainActor.run { [weak self] () -> Int? in
-                        guard let self, self.duration > 0 else { return nil }
-                        return Int(self.duration.rounded())
-                    },
+                    playingDurationSec: dur,
                     search: {
-                        let playing = await MainActor.run { [weak self] () -> QualityUpgrade.Format? in
-                            guard let self else { return nil }
-                            let kbps = self.nerd?.kbps ?? 0
-                            let codec = self.nerd?.codec
-                            return QualityUpgrade.Format(codec: codec, kbps: kbps > 0 ? Int(kbps) : nil,
-                                lossless: QualityUpgrade.Format.isLosslessCodec(codec))
-                        }
-                        let dur = await MainActor.run { [weak self] () -> Int? in
-                            guard let self, self.duration > 0 else { return nil }
-                            return Int(self.duration.rounded())
-                        }
                         guard let hit = await Self.resolveSubstitute(
                             entry, prefs: prefs, waitForAll: true, playingDurationSec: dur, playing: playing
                         ) else { return nil }
@@ -200,6 +181,9 @@ extension PlaybackController {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     if self.upgradeFor == mediaId {
+                        // A quick reselection can already be searching for the
+                        // same id. The old task does not own the new handle.
+                        guard self.qualityUpgradeJobID == jobID else { return }
                         self.upgradeFor = nil
                         self.qualityUpgradeTask = nil
                     }
@@ -288,7 +272,7 @@ extension PlaybackController {
         }
         guard await RecordingIdentityVerifier.matches(videoId: mediaId, candidate: path, allowTimingEdits: entry.isVideo) else {
             guard !Task.isCancelled else { return }
-            QualityUpgrade.refuseUpgrades(mediaId); QualityUpgrade.forget(mediaId)
+            QualityUpgrade.refuseUpgrades(mediaId)
             await StreamFileCache.shared.forget(videoId: "\(mediaId)#\(QualityUpgrade.upgraded)")
             log.record("queued replacement rejected: decoded audio does not verify against the selected YouTube recording", about: mediaId)
             return
@@ -458,7 +442,7 @@ extension PlaybackController {
         }
         guard await RecordingIdentityVerifier.matches(videoId: mediaId, candidate: path, allowTimingEdits: entry.isVideo) else {
             guard !Task.isCancelled else { return }
-            QualityUpgrade.refuseUpgrades(mediaId); QualityUpgrade.forget(mediaId)
+            QualityUpgrade.refuseUpgrades(mediaId)
             await StreamFileCache.shared.forget(videoId: "\(mediaId)#\(QualityUpgrade.upgraded)")
             log.record("replacement rejected: decoded audio does not verify against the selected YouTube recording", about: mediaId)
             await MainActor.run { [weak self] in
@@ -560,7 +544,6 @@ extension PlaybackController {
             guard let accepted else { return }
             guard accepted == true else {
                 QualityUpgrade.refuseUpgrades(mediaId)
-                QualityUpgrade.forget(mediaId)
                 await MainActor.run {
                     guard self.playGeneration == generation, self.current?.id == mediaId else { return }
                     self.nerd = engine.nerdStats()
@@ -613,10 +596,9 @@ extension PlaybackController {
             // race, not a verdict — keep the candidate and try again instead of
             // writing the track off.
             QualityUpgrade.shelve(mediaId, stream: stream)
-            log.record("upgrade deferred: \(message)", about: mediaId)
+            log.record("upgrade deferred during transition", about: mediaId)
         } catch {
             QualityUpgrade.refuseUpgrades(mediaId)
-            QualityUpgrade.forget(mediaId)
             var explanation = "The alternative stream could not be opened; the original source remains active."
             if case EngineError.LoadFailed(let detail) = error, detail.contains("PCM alignment") {
                 explanation = "The alternative recording could not be safely aligned; the original source remains active."

@@ -2,8 +2,10 @@ package com.music.bitchord.data.remote
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * Embedded covers for remote tracks, extracted lazily and cached.
@@ -47,13 +49,16 @@ object RemoteArtworkStore {
 
     private val mutex = Mutex()
 
-    private val memory = HashMap<String, EmbeddedArt.Picture>()
+    // Scope is an opaque connection identity. No password or Authorization header
+    // is retained in a cache key, and two accounts may use the very same file URL.
+    private data class Key(val fileUrl: String, val scope: Any)
+    private val memory = HashMap<Key, EmbeddedArt.Picture>()
 
     /** Insertion-ordered by recency: the first key is the one to be forgotten next. */
-    private val order = ArrayDeque<String>()
+    private val order = ArrayDeque<Key>()
     private var totalBytes = 0L
 
-    private val inFlight = HashMap<String, CompletableDeferred<EmbeddedArt.Picture?>>()
+    private val inFlight = HashMap<Key, CompletableDeferred<EmbeddedArt.Picture?>>()
 
     /**
      * The picture inside [fileUrl]'s file, or null when it has none.
@@ -64,66 +69,75 @@ object RemoteArtworkStore {
      * @param authHeader the share's `Authorization` header, or null for an open share
      */
     suspend fun resolveArt(fileUrl: String, authHeader: String? = null): EmbeddedArt.Picture? {
-        mutex.withLock { hitLocked(fileUrl) }?.let { return it }
+        // A standalone authenticated call has no stable account identity.
+        if (authHeader != null) return RemoteArtReader.picture(fileUrl, authHeader)
+        return resolve(fileUrl, this) { RemoteArtReader.picture(fileUrl) }
+    }
 
-        // Create-or-find, and *who* did it, decided in one critical section. Two rows
-        // that ask in the same instant must not both start an extraction, and the only
-        // way to guarantee that is for the flag and the map entry to be written
-        // together — a caller that found a deferred is a waiter, by definition.
+    internal suspend fun resolve(
+        fileUrl: String,
+        scope: Any,
+        read: suspend () -> EmbeddedArt.Picture?,
+    ): EmbeddedArt.Picture? {
+        val key = Key(fileUrl, scope)
         val (waiting, mine) = mutex.withLock {
-            val existing = inFlight[fileUrl]
+            hitLocked(key)?.let { return it }
+            val existing = inFlight[key]
             if (existing != null) {
                 existing to false
             } else {
-                CompletableDeferred<EmbeddedArt.Picture?>().also { inFlight[fileUrl] = it } to true
+                CompletableDeferred<EmbeddedArt.Picture?>().also { inFlight[key] = it } to true
             }
         }
-        if (!mine) return runCatching { waiting.await() }.getOrNull()
+        if (!mine) return waiting.await()
 
         var result: EmbeddedArt.Picture? = null
         try {
-            result = RemoteArtReader.picture(fileUrl, authHeader)
+            result = read()
         } catch (e: CancellationException) {
-            // The asker went away — the row it was drawing is gone from the list. The
-            // waiters are told "no picture" rather than left waiting on a deferred
-            // nobody is left to complete.
-            mutex.withLock { inFlight.remove(fileUrl) }
-            waiting.complete(null)
             throw e
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             result = null
+        } finally {
+            // A cancelled row still has to wake its waiters, even if it has to
+            // suspend to obtain the lock. A cleared request must never replace a
+            // new request for the same key or put an old image back in memory.
+            withContext(NonCancellable) {
+                mutex.withLock {
+                    if (inFlight[key] === waiting) {
+                        inFlight.remove(key)
+                        storeLocked(key, result)
+                    } else {
+                        result = null
+                    }
+                }
+                waiting.complete(result)
+            }
         }
-        // Stored before the waiters are released, so a caller arriving in between finds
-        // it in memory rather than starting a second extraction.
-        mutex.withLock {
-            inFlight.remove(fileUrl)
-            storeLocked(fileUrl, result)
-        }
-        waiting.complete(result)
         return result
     }
 
-    /**
-     * Forgets everything, for a share whose address just changed.
-     *
-     * Not for a changed *password*: the picture bytes do not depend on the credential,
-     * only the ability to fetch them does, and a wrong password re-extracts to exactly
-     * the same pictures. A changed address is a different share.
-     */
-    suspend fun clear() = mutex.withLock {
-        memory.clear()
-        order.clear()
-        totalBytes = 0
+    suspend fun clear() = clearScope(null)
+
+    /** An asynchronous settings reset must leave the new account's requests alone. */
+    internal suspend fun clearScope(scope: Any?) {
+        val removed = mutex.withLock {
+            val matching = order.filter { scope == null || it.scope === scope }.toSet()
+            order.removeAll(matching)
+            matching.forEach { key -> memory.remove(key)?.let { totalBytes -= it.bytes.size } }
+            inFlight.keys.filter { scope == null || it.scope === scope }.mapNotNull { inFlight.remove(it) }
+        }
+        removed.forEach { it.complete(null) }
     }
 
     /** The cached picture for [key], counting as a use. The lock is held. */
-    private fun hitLocked(key: String): EmbeddedArt.Picture? {
+    private fun hitLocked(key: Key): EmbeddedArt.Picture? {
         val picture = memory[key] ?: return null
         touchLocked(key)
         return picture
     }
 
-    private fun touchLocked(key: String) {
+    private fun touchLocked(key: Key) {
         // Re-insert so the key moves to the young end. A `LinkedHashMap` in access
         // order would do this itself, and `java.util.LinkedHashMap` is JVM-only — so
         // the order is kept here and the map is the plain one.
@@ -131,13 +145,13 @@ object RemoteArtworkStore {
     }
 
     /** The lock is held. */
-    private fun storeLocked(key: String, picture: EmbeddedArt.Picture?) {
+    private fun storeLocked(key: Key, picture: EmbeddedArt.Picture?) {
         if (picture == null || picture.bytes.size > MAX_PICTURE_BYTES) return
         if (key in memory) return
         memory[key] = picture
         order.addLast(key)
         totalBytes += picture.bytes.size
-        while (totalBytes > MAX_TOTAL_BYTES && order.isNotEmpty()) {
+        while (totalBytes > MAX_TOTAL_BYTES || order.size > 1024) {
             val oldest = order.removeFirst()
             memory.remove(oldest)?.let { totalBytes -= it.bytes.size }
         }

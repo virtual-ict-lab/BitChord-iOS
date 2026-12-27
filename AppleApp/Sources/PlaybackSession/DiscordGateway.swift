@@ -67,9 +67,8 @@ struct DiscordPresencePacer {
 /// Discord drops gateway connections as a matter of course: it asks clients to
 /// reconnect (op 7), invalidates sessions (op 9), and a Mac that sleeps or changes
 /// network loses the socket without either. The connection is therefore treated as
-/// something to keep alive rather than open once — every way it can end leads back
-/// to a fresh connect, and the track playing is sent again once the new session is
-/// READY, so presence does not quietly stop until the next relaunch.
+/// something to keep alive during an approved session. Fatal errors terminate
+/// that session, while temporary interruptions may reconnect until disabled.
 @Observable final class DiscordGateway: NSObject, URLSessionWebSocketDelegate {
     static let shared = DiscordGateway()
     /// Transport state, not proof that another user can see the activity.
@@ -108,6 +107,8 @@ struct DiscordPresencePacer {
     private var presenceClearAt: TimeInterval?
     private var presencePacer = DiscordPresencePacer()
     @ObservationIgnored var presenceClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    // As with the rest of the gateway, this runs on the main delegate queue.
+    @ObservationIgnored var onRejection: (() -> Void)?
     private var failures = 0
     /// Bumped on every connect, so callbacks from a socket already replaced are ignored.
     private var generation = 0
@@ -117,8 +118,8 @@ struct DiscordPresencePacer {
     private static let fatalCloseCodes: Set<Int> = [4004, 4010, 4011, 4012, 4013, 4014]
 
     func connect(token: String) {
-        // Both app startup and the playback controller connect. Keep a live
-        // session (and its pending presence) when the account has not changed.
+        guard DiscordBridge.shared.isAllowed(), !token.isEmpty else { disconnect(); return }
+        // Calling twice in one consented session must not reset pending status.
         guard self.token != token || (task == nil && reconnectTimer == nil) else { return }
         disconnect()
         self.token = token
@@ -142,7 +143,7 @@ struct DiscordPresencePacer {
     func updatePresence(title: String, artist: String, album: String?, positionMs: Int64, durationMs: Int64, speed: Float, videoId: String?, artworkUrl: String? = nil, thumbnailUrl: String? = nil,
                         artworkVideoId: String? = nil) {
         guard token != nil else { return }
-        guard PlatformSettings.shared.getBoolean(key: "discord_rpc_enabled", default: true) else {
+        guard DiscordBridge.shared.isAllowed() else {
             clearPresence()
             return
         }
@@ -221,7 +222,7 @@ struct DiscordPresencePacer {
         artworkRequest = request
         nextArtworkRequest = now + 4.1
         DiscordBridge.shared.resolveArtwork(token: token, url: url, callback: ArtworkResult { [weak self] asset, retry in
-            guard let self, self.artworkRequest == request else { return }
+            guard let self, self.artworkRequest == request, DiscordBridge.shared.isAllowed() else { return }
             self.artworkRequest = nil
             let finished = self.presenceClock()
             if retry > 0 {
@@ -260,6 +261,7 @@ struct DiscordPresencePacer {
     func flushPendingPresence() {
         presenceTimer?.invalidate()
         presenceTimer = nil
+        guard DiscordBridge.shared.isAllowed() else { disconnect(); return }
         guard ready, let token, let payload = lastPresence else { return }
         let now = presenceClock()
         if let presenceClearAt, now >= presenceClearAt {
@@ -304,11 +306,15 @@ struct DiscordPresencePacer {
 
     private func open() {
         tearDown()
-        guard token != nil else { return }
-        generation += 1
+        guard token != nil, DiscordBridge.shared.isAllowed() else { return }
+        generation &+= 1
         connectionStatus = "Connecting to Discord"
         PlaybackDebugLog.shared.record("Discord connecting")
-        let session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
         let url = URL(string: "wss://gateway.discord.gg/?v=9&encoding=json")!
         let t = session.webSocketTask(with: url)
         // An uncompressed user READY can exceed Foundation's default receive
@@ -318,6 +324,12 @@ struct DiscordPresencePacer {
         task = t
         t.resume()
         listen(generation)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 
     private func tearDown() {
@@ -348,18 +360,21 @@ struct DiscordPresencePacer {
             lastFailure = "gateway_close_\(closeCode)"
             connectionStatus = closeCode == 4004 ? "Discord login expired - sign in again" : "Discord rejected connection (\(closeCode))"
             PlaybackDebugLog.shared.record("Discord fatal close=\(closeCode)")
+            onRejection?()
             return
         }
-        guard token != nil, reconnectTimer == nil else { return }
+        guard token != nil, DiscordBridge.shared.isAllowed(), reconnectTimer == nil else { return }
         tearDown()
         failures += 1
         connectionStatus = "Reconnecting to Discord"
         if let closeCode, closeCode != 0 { lastFailure = "gateway_close_\(closeCode)" }
         PlaybackDebugLog.shared.record("Discord reconnect attempt=\(failures) close=\(closeCode ?? 0)")
         let delay = min(60, pow(2, Double(min(failures, 6))))
+        let scheduled = generation
         reconnectTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-            self?.reconnectTimer = nil
-            self?.open()
+            guard let self, self.generation == scheduled, DiscordBridge.shared.isAllowed() else { return }
+            self.reconnectTimer = nil
+            self.open()
         }
     }
 
@@ -397,13 +412,14 @@ struct DiscordPresencePacer {
         case 10:
             guard let d = obj["d"] as? [String: Any], let interval = d["heartbeat_interval"] as? Double,
                   let token else { return }
+            guard interval.isFinite, interval > 0, interval <= 3_600_000 else { scheduleReconnect(); return }
             startHeartbeat(interval / 1000)
             connectionStatus = "Authenticating with Discord"
             PlaybackDebugLog.shared.record("Discord HELLO received")
             send(DiscordBridge.shared.identifyPayload(token: token))
         case 0 where obj["t"] as? String == "READY":
             // Check the setting again: it may have changed while connecting.
-            if !PlatformSettings.shared.getBoolean(key: "discord_rpc_enabled", default: true) {
+            if !DiscordBridge.shared.isAllowed() {
                 clearPresence()
             }
             ready = true
@@ -427,8 +443,9 @@ struct DiscordPresencePacer {
     private func startHeartbeat(_ seconds: Double) {
         heartbeat?.invalidate()
         awaitingAck = false
+        let scheduled = generation
         heartbeat = Timer.scheduledTimer(withTimeInterval: max(5, seconds), repeats: true) { [weak self] _ in
-            guard let self else { return }
+            guard let self, self.generation == scheduled, DiscordBridge.shared.isAllowed() else { return }
             if self.awaitingAck {
                 self.scheduleReconnect()
                 return
@@ -443,6 +460,7 @@ struct DiscordPresencePacer {
     }
 
     private func send(_ text: String) {
+        guard DiscordBridge.shared.isAllowed() else { return }
         let currentGeneration = generation
         // Never record the payload: IDENTIFY contains the account credential.
         let isPresence = text.data(using: .utf8).flatMap {

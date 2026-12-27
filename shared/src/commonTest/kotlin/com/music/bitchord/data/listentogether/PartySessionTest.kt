@@ -248,6 +248,41 @@ class PartySessionTest {
         assertTrue(s.current.isHost)
         assertTrue(s.current.hostOnlyControl)
         assertEquals("local", s.current.host?.memberId)
+        // A missing timestamp on an older broadcast must not restore old roles.
+        assertEquals(PartySession.Applied.Nothing, s.apply(PartyFrame.Members(listOf(formerHost, local))))
+        assertTrue(s.current.isHost)
+        assertTrue(s.current.hostOnlyControl)
+    }
+
+    @Test
+    fun controlPermissionsFollowTheLiveRosterEvenInAnUnlockedRoom() {
+        val s = session()
+        val me = member("me", host = true)
+        val other = member("other")
+        val admin = listOf(PartyOutgoingCodec.kick("other"), PartyOutgoingCodec.setMaxMembers(4),
+            PartyOutgoingCodec.setHostOnlyControl(true))
+        s.apply(PartyFrame.Welcome(me, PartySnapshot(members = listOf(me, other)), serverMs = 10))
+        assertTrue(admin.all(s.current::canSend))
+        s.socketDisconnected()
+        assertFalse(s.current.canSend(PartyOutgoingCodec.play()))
+        assertTrue(admin.none(s.current::canSend))
+        val guest = me.copy(isHost = false)
+        val host = other.copy(isHost = true)
+        s.apply(PartyFrame.Welcome(guest, PartySnapshot(members = listOf(guest, host)), serverMs = 20))
+        assertTrue(s.current.canSend(PartyOutgoingCodec.play()))
+        assertTrue(s.current.canSend(PartyOutgoingCodec.setAutoplay(false)))
+        assertTrue(admin.none(s.current::canSend))
+        s.apply(PartyFrame.Members(listOf(host), serverMs = 30))
+        assertFalse(s.current.canControl)
+        assertFalse(s.current.canSend(PartyOutgoingCodec.play()))
+        s.apply(PartyFrame.Members(listOf(me, other), serverMs = 40))
+        assertTrue(admin.all(s.current::canSend))
+        s.apply(PartyFrame.Members(emptyList(), serverMs = 45))
+        assertFalse(s.current.canControl)
+        assertTrue(admin.none(s.current::canSend))
+        s.apply(PartyFrame.Members(listOf(host), serverMs = 50))
+        assertFalse(s.current.isHost)
+        assertTrue(admin.none(s.current::canSend))
     }
 
     @Test
@@ -306,6 +341,67 @@ class PartySessionTest {
         assertFalse(s.current.inParty)
         assertEquals("left", s.current.error?.code)
         assertEquals("kicked", s.current.error?.message)
+    }
+
+    @Test
+    fun aTerminalByeDiscardsRoomDataAndTheNextRoomMeasuresItsOwnClock() {
+        val s = session()
+        s.apply(PartyFrame.Welcome(member("a", host = true), PartySnapshot(members = listOf(member("a")))))
+        s.apply(PartyFrame.Activity(action = "next", by = "a"))
+        s.recordPong(100, 5_000, 110)
+        s.apply(PartyFrame.Bye(reason = "ended"))
+        assertEquals(PartyState(error = PartyError("left", "ended")), s.current)
+        assertEquals("", s.code)
+        assertEquals("", s.serverBase)
+        assertFalse(s.serverClock().synced)
+        s.begin("https://new.example", "XYZ123")
+        s.recordPong(200, 10_000, 250)
+        assertEquals(9_775L, s.serverClock().offsetMs)
+    }
+
+    @Test
+    fun aFutureEchoCannotWinTheClockWindow() {
+        val s = session()
+        s.recordPong(50, 9_000, 30)
+        assertFalse(s.current.clockSynced)
+        s.recordPong(100, 5_000, 110)
+        s.recordPong(200, 12_000, 160)
+        assertEquals(4_895L, s.serverClock().offsetMs)
+    }
+
+    @Test
+    fun aBadAnchorFallsBackToTheAdvertisedPositionWithinPlayerBounds() {
+        val s = session()
+        val playing = PartyPlayback(isPlaying = true, effectivePositionMs = 5_000)
+        s.recordPong(0, 1_800_000_000_000L, 0)
+        assertEquals(5_000L, s.correctedPosition(playing, localNowMs = 100))
+        s.begin("https://new.example", "XYZ123")
+        s.recordPong(0, 3_000_000_000_000L, 0)
+        assertEquals(5_000L, s.correctedPosition(playing.copy(anchorMs = 100), localNowMs = 100))
+    }
+
+    @Test
+    fun delayedHeartbeatCannotUndoAutoplayAndPongsCannotBlockFreshState() {
+        val s = session()
+        val current = PartyPlayback(seq = 4, queueSeq = 3, autoplayEnabled = true)
+        s.apply(PartyFrame.State(current, serverMs = 2_000))
+        s.apply(PartyFrame.Pong(clientMs = 50, serverMs = 3_000))
+        s.apply(PartyFrame.State(current.copy(autoplayEnabled = false)))
+        assertTrue(s.current.playback.autoplayEnabled)
+        s.apply(PartyFrame.State(current.copy(autoplayEnabled = false), serverMs = 1_000))
+        assertTrue(s.current.playback.autoplayEnabled)
+        s.apply(PartyFrame.State(current.copy(autoplayEnabled = false), serverMs = 2_500))
+        assertFalse(s.current.playback.autoplayEnabled)
+    }
+
+    @Test
+    fun retryingAQueueAfterAnUnrelatedPongUsesThePlaybackTimestamp() {
+        val s = session()
+        val current = PartyPlayback(seq = 4, queueSeq = 3)
+        s.apply(PartyFrame.State(current, serverMs = 1_000))
+        s.apply(PartyFrame.Pong(clientMs = 50, serverMs = 3_000))
+        s.queueRefetchSent()
+        assertEquals(PartySession.Applied.Queue, s.apply(PartyFrame.State(current, serverMs = 6_000)))
     }
 
     @Test

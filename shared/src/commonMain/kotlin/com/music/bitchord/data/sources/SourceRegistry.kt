@@ -1,12 +1,15 @@
 package com.music.bitchord.data.sources
 
 import com.music.bitchord.data.DebugLog
+import com.music.bitchord.data.crypto.Sha256
 import com.music.bitchord.data.settings.AppSettings
 import com.music.bitchord.data.settings.PlatformSettings
 import com.music.bitchord.data.sources.addon.AddonClient
+import com.music.bitchord.data.sources.addon.AddonRefresh
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
 import kotlinx.serialization.builtins.ListSerializer
@@ -43,7 +46,8 @@ object SourceRegistry {
 
     private const val TAG = "BitChord"
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-    private val refreshStorage = SourceRefreshStorage(PlatformSettings::readSecret, PlatformSettings::writeSecret)
+    private val secretStorage = SourceRefreshStorage(PlatformSettings::readSecret, PlatformSettings::writeSecret)
+    private val edits = Mutex()
     private val listStorage = SourceListStorage(
         readPrimary = { PlatformSettings.getString(KEY_SOURCES, "") },
         writePrimary = { PlatformSettings.putString(KEY_SOURCES, it) },
@@ -58,7 +62,7 @@ object SourceRegistry {
     val configs: StateFlow<List<SourceConfig>>
         get() {
             init()
-            restoreUnavailableRefreshUrls()
+            restoreUnavailableUrls()
             return configFlow
         }
 
@@ -78,19 +82,23 @@ object SourceRegistry {
     fun init() { restored }
 
     private fun restore() {
-        val stored = readStored()
+        var fromBackup = false
+        val document = readStored { fromBackup = true }
+        val stored = document.map { secretStorage.restore(it, fromBackup = fromBackup) }
+        val hasInlineSecrets = document.any { it.baseUrl.isNotEmpty() || it.refreshUrl.isNotEmpty() }
+        val legacyModuleIndexUrl = AppSettings.moduleIndexUrl.value
         val jioOptInDone = PlatformSettings.getBoolean(KEY_JIOSAAVN_OPT_IN_V1, false)
         val after = sourcesForInit(
             stored,
             forceJioSaavnOff = !jioOptInDone,
-            legacyModuleIndexUrl = AppSettings.moduleIndexUrl.value,
+            legacyModuleIndexUrl = legacyModuleIndexUrl,
         )
         // Publish and record the migration marker together. A process that died
         // after recording the marker but before the disabled source would
         // otherwise believe the forced opt-out had happened and silently restore
         // the old on state.
-        if (after != stored || !jioOptInDone) {
-            writeStored(after)
+        if (after != stored || !jioOptInDone || hasInlineSecrets) {
+            writeStored(after, migratingFrom = stored)
             PlatformSettings.putBoolean(KEY_JIOSAAVN_OPT_IN_V1, true)
         }
         publish(after, persist = false)
@@ -128,10 +136,13 @@ object SourceRegistry {
             legacyModuleIndexUrl.isNotBlank() && seeded.none { it.kind == SourceKind.CUSTOM_MODULE }
         ) {
             seeded + SourceConfig(
-                id = "migrated-module-index",
+                id = "migrated-module-index".takeUnless { id -> seeded.any { it.id == id } } ?: newSourceId(),
                 kind = SourceKind.CUSTOM_MODULE,
                 label = "",
-                baseUrl = legacyModuleIndexUrl.trim().trimEnd('/'),
+                // A directory URL and a file URL have different relative script paths.
+                // Only the duplicate check may normalize their trailing slash.
+                baseUrl = legacyModuleIndexUrl.trim(),
+                enabled = false,
             )
         } else {
             seeded
@@ -146,6 +157,7 @@ object SourceRegistry {
                 when {
                     config.kind == SourceKind.YOUTUBE && !config.enabled -> config.copy(enabled = true)
                     config.kind == SourceKind.JIOSAAVN && forceJioSaavnOff -> config.copy(enabled = false)
+                    config.isModule && !config.baseUrlUnavailable && !config.canExecuteModule -> config.withoutApproval()
                     else -> config
                 }
             }
@@ -158,16 +170,14 @@ object SourceRegistry {
      * strict `List<SourceConfig>` decode fails whole: one bad enum value and the
      * user's real, working config is silently gone along with it.
      */
-    private fun readStored(): List<SourceConfig> {
-        val raw = listStorage.read()
+    private fun readStored(onBackup: () -> Unit): List<SourceConfig> {
+        val raw = listStorage.read(onBackup)
         if (raw.isBlank()) return emptyList()
         val elements = json.parseToJsonElement(raw).jsonArray
         return elements.mapNotNull { element ->
             runCatching { json.decodeFromJsonElement(SourceConfig.serializer(), element) }
                 .onFailure { DebugLog.w("Skipping an unreadable stored source entry") }
-                .getOrNull()?.let { config ->
-                    refreshStorage.restore(config)
-                }
+                .getOrNull()
         }
     }
 
@@ -187,19 +197,33 @@ object SourceRegistry {
             configs.all { it.id.isNotBlank() } && configs.map { it.id }.distinct().size == configs.size
     }.getOrDefault(false)
 
-    private fun writeStored(configs: List<SourceConfig>) {
-        refreshStorage.commit(configs, _configs.value) {
+    private fun writeStored(configs: List<SourceConfig>, migratingFrom: List<SourceConfig>? = null) {
+        // On first publication _configs is empty. Include the restored list
+        // so dropped legacy sources also retire their stored credentials.
+        secretStorage.commit(configs, migratingFrom ?: _configs.value, migrating = migratingFrom != null) {
             listStorage.write(
-                json.encodeToString(ListSerializer(SourceConfig.serializer()), configs.map { it.copy(refreshUrl = "") }),
+                json.encodeToString(ListSerializer(SourceConfig.serializer()), configs.map { it.copy(baseUrl = "", refreshUrl = "") }),
             )
         }
     }
 
-    private fun restoreUnavailableRefreshUrls() {
-        val before = _configs.value
-        if (before.none { it.refreshUrlUnavailable }) return
-        val after = before.map { if (it.refreshUrlUnavailable) refreshStorage.restore(it) else it }
-        if (before != after) publish(after, persist = false)
+    private fun restoreUnavailableUrls() {
+        if (_configs.value.none { it.baseUrlUnavailable || it.refreshUrlUnavailable } || !edits.tryLock()) return
+        try {
+            val before = _configs.value
+            val after = before.map { secretStorage.restore(it, retry = true) }
+            if (before != after) publish(after, persist = false)
+        } finally {
+            edits.unlock()
+        }
+    }
+
+    // Synchronous Swift actions and background saves can arrive concurrently.
+    // A second writer must never publish an older list over a completed edit.
+    private inline fun edit(action: () -> Unit) {
+        init()
+        check(edits.tryLock()) { "A source update is already in progress" }
+        try { action() } finally { edits.unlock() }
     }
 
     /**
@@ -216,15 +240,22 @@ object SourceRegistry {
      */
     fun active(): List<MusicSource> {
         init()
-        restoreUnavailableRefreshUrls()
+        restoreUnavailableUrls()
         return enabledConfigs(_configs.value)
             .sortedBy { it.kind.rank }
-            .mapNotNull { instances[it.id] }
+            .mapNotNull { config -> instances[config.id]?.takeIf { it.configuredBy(config) } }
     }
 
     /** The common eligibility gate used by the playback and download source walks. */
     internal fun enabledConfigs(configs: List<SourceConfig>): List<SourceConfig> =
-        configs.filter { it.enabled && it.isComplete }
+        configs.filter { it.effectivelyEnabled && it.isComplete }
+
+    // Identity also rejects a stale operation after the same address is re-approved.
+    internal fun isCurrentModule(source: ModuleSource): Boolean =
+        instances[source.configId] === source && source.config.canExecuteModule
+
+    internal fun isCurrentJioSaavn(source: JioSaavnSource): Boolean =
+        instances[source.configId] === source && source.config.enabled
 
     /**
      * [active], minus the sources the ceiling on the connection in hand does not
@@ -245,31 +276,54 @@ object SourceRegistry {
 
     fun instance(configId: String): MusicSource? {
         init()
-        restoreUnavailableRefreshUrls()
+        restoreUnavailableUrls()
         return instances[configId]
     }
 
     fun config(configId: String): SourceConfig? {
         init()
-        restoreUnavailableRefreshUrls()
+        restoreUnavailableUrls()
         return _configs.value.firstOrNull { it.id == configId }
     }
 
     // ── Editing ─────────────────────────────────────────────────────────
 
-    fun add(config: SourceConfig) {
-        init()
-        publish(_configs.value + config.tidied())
+    fun add(config: SourceConfig) = edit {
+        require(_configs.value.none { it.id == config.id })
+        publish(_configs.value + if (config.isModule) config.withoutApproval() else config.tidied())
     }
 
-    fun update(config: SourceConfig) {
-        init()
-        val previous = this.config(config.id)
-        val tidied = config.tidied().let {
-            if (previous?.refreshUrlUnavailable == true && it.refreshUrl.isBlank()) it.copy(refreshUrlUnavailable = true) else it
-        }
+    fun update(config: SourceConfig, expectedBaseUrl: String? = null) = edit {
+        val previous = _configs.value.firstOrNull { it.id == config.id }
+        val tidied = edited(requireNotNull(previous), config, expectedBaseUrl)
         publish(_configs.value.map { if (it.id == tidied.id) tidied else it })
     }
+
+    internal fun edited(previous: SourceConfig, replacement: SourceConfig, expectedBaseUrl: String? = null): SourceConfig {
+        require(previous.id == replacement.id && previous.kind == replacement.kind)
+        // A second window may have replaced this provider while the editor was open.
+        require(expectedBaseUrl == null || expectedBaseUrl == previous.baseUrl)
+        val next = replacement.tidied()
+        if (next.isModule) {
+            // A settings save cannot grant consent, even when an old editor still says ON.
+            return if (previous.canExecuteModule && next.enabled && previous.baseUrl == next.baseUrl) {
+                next.copy(moduleApproval = previous.moduleApproval)
+            } else next.withoutApproval()
+        }
+        if (next.kind != SourceKind.ADDON) return next
+        if (!sameAddonAddress(previous.baseUrl, next.baseUrl)) {
+            // A renewal link can completely replace the server used on the next request.
+            // Never inherit the previous account's link, including when it is locked.
+            if (next.refreshUrl.isEmpty() || next.refreshUrlUnavailable || next.refreshUrl == previous.refreshUrl.trim()) {
+                return next.copy(refreshEnabled = false, refreshUrl = "", refreshUrlUnavailable = false)
+            }
+            return next
+        }
+        return if (previous.refreshUrlUnavailable && next.refreshUrl.isBlank()) next.copy(refreshUrlUnavailable = true) else next
+    }
+
+    internal fun sameAddonAddress(first: String, second: String): Boolean =
+        canonicalUrl(normalizeAddonBase(first)) == canonicalUrl(normalizeAddonBase(second))
 
     /**
      * The config as it should be stored, rather than as it was typed.
@@ -284,15 +338,13 @@ object SourceRegistry {
     private fun SourceConfig.tidied(): SourceConfig =
         if (kind == SourceKind.ADDON) copy(baseUrl = normalizeAddonBase(baseUrl), refreshUrl = refreshUrl.trim()) else this
 
-    fun remove(configId: String) {
-        val target = config(configId) ?: return
+    fun remove(configId: String) = edit {
+        val target = _configs.value.firstOrNull { it.id == configId } ?: return@edit
         // A built-in cannot be removed, only switched off. A "remove" on a source
         // that needs no configuration would delete something the user could not
         // then re-create by typing anything in.
-        if (target.kind in BUILT_IN_KINDS) return
-        // The secret outlives the config that named it, so drop it with them.
+        if (target.kind in BUILT_IN_KINDS) return@edit
         publish(_configs.value.filterNot { it.id == configId })
-        PlatformSettings.putSecret(secretAccount(target.id), null)
     }
 
     /**
@@ -305,10 +357,15 @@ object SourceRegistry {
      * miss still falls back to it. A switch that cannot honour its own off
      * position is worse than no switch, so it is not offered one.
      */
-    fun setEnabled(configId: String, enabled: Boolean) {
-        init()
-        if (!enabled && config(configId)?.kind == SourceKind.YOUTUBE) return
-        publish(_configs.value.map { if (it.id == configId) it.copy(enabled = enabled) else it })
+    fun setEnabled(configId: String, enabled: Boolean) = edit {
+        if (!enabled && _configs.value.any { it.id == configId && it.kind == SourceKind.YOUTUBE }) return@edit
+        publish(_configs.value.map { if (it.id == configId) it.toggled(enabled) else it })
+    }
+
+    internal fun approveModule(configId: String, expectedUrl: String) = edit {
+        val current = requireNotNull(_configs.value.singleOrNull { it.id == configId })
+        val approved = current.approvedFor(expectedUrl)
+        publish(_configs.value.map { if (it.id == configId) approved else it })
     }
 
     /**
@@ -326,29 +383,47 @@ object SourceRegistry {
      * its place, since its rank is decided by its kind and is not the user's to
      * set.
      */
-    fun reorderAddons(orderedIds: List<String>) {
-        init()
+    fun reorderAddons(orderedIds: List<String>) = edit {
         val addons = _configs.value.filter { it.kind.isUserAdded }
-        if (addons.size < 2) return
+        if (addons.size < 2) return@edit
         val byId = addons.associateBy { it.id }
-        val moved = orderedIds.mapNotNull(byId::get)
+        val moved = orderedIds.distinct().mapNotNull(byId::get)
         val missed = addons.filterNot { config -> moved.any { it.id == config.id } }
         val reordered = moved + missed
-        if (reordered.map { it.id } == addons.map { it.id }) return
+        if (reordered.map { it.id } == addons.map { it.id }) return@edit
         publish(reordered + _configs.value.filterNot { it.kind.isUserAdded })
     }
 
     private fun publish(next: List<SourceConfig>, persist: Boolean = true) {
         if (persist) writeStored(next)
-        _configs.value = next
+        val clearLegacy = AppSettings.moduleIndexUrl.value.isNotBlank() && canClearLegacyModule(_configs.value, next)
         // Rebuilt against the previous map so an untouched source keeps the
         // instance it already had, rather than being replaced by an
         // identical-but-cold one every time an unrelated row is toggled.
         val previous = instances
-        instances = next.associate { config ->
+        val updated = next.associate { config ->
             val existing = previous[config.id]?.takeIf { it.configuredBy(config) }
             config.id to (existing ?: build(config))
         }
+        instances = updated
+        _configs.value = next
+        for ((id, source) in previous) {
+            if (updated[id] === source) continue
+            when (source) {
+                is AddonSource -> source.release()
+                is ModuleSource -> source.release()
+                else -> Unit
+            }
+        }
+        if (clearLegacy) AppSettings.setModuleIndexUrl("")
+    }
+
+    // A locked launch can leave the old key pending until a later unlock.
+    // After explicit removal it must never seed the deleted module again.
+    internal fun canClearLegacyModule(previous: List<SourceConfig>, next: List<SourceConfig>): Boolean {
+        val modules = next.filter { it.kind == SourceKind.CUSTOM_MODULE }
+        return modules.any { !it.baseUrlUnavailable && it.baseUrl.isNotBlank() } ||
+            (modules.isEmpty() && previous.any { it.kind == SourceKind.CUSTOM_MODULE })
     }
 
     /**
@@ -360,10 +435,15 @@ object SourceRegistry {
      * address, which is precisely the state the user is in the middle of
      * correcting.
      */
-    suspend fun probeCandidate(config: SourceConfig): SourceHealth = build(config.tidied()).health()
+    suspend fun probeCandidate(config: SourceConfig): SourceHealth {
+        // A probe may be cancelled or never saved. Its lease must neither
+        // replace a configured lease nor outlive this candidate.
+        val candidate = if (config.kind == SourceKind.ADDON) AddonSource(config.tidied()) else build(config)
+        return candidate.health()
+    }
 
     private fun build(config: SourceConfig): MusicSource = when (config.kind) {
-        SourceKind.ADDON -> AddonSource(config)
+        SourceKind.ADDON -> AddonSource(config, secretStorage.sessions)
         // Same protocol, same implementation — the kinds differ only in rank.
         SourceKind.CUSTOM_MODULE -> ModuleSource(config)
         SourceKind.MODULE -> ModuleSource(config)
@@ -403,29 +483,12 @@ object SourceRegistry {
 
     // ── Secrets ─────────────────────────────────────────────────────────
 
-    /**
-     * The addon's address, read from the secret tier rather than from the stored
-     * list.
-     *
-     * An addon's `baseUrl` can carry the user's token in its path, so the stored
-     * [SourceConfig] holds a marker instead of the value and the real address
-     * lives in the Keychain. A source whose secret has gone missing — a restore
-     * that did not carry it, a user who cleared the Keychain — is not complete,
-     * and [isComplete] then keeps it out of every walk rather than having the app
-     * try a request to a URL it no longer has.
-     */
     internal fun secretAccount(configId: String): String = "source.$configId"
     internal fun refreshSecretAccount(configId: String): String = "source-refresh.$configId"
+    internal fun moduleApprovalAccount(configId: String): String = "source-module-approval.$configId"
 
-    internal fun baseUrlOf(config: SourceConfig): String {
-        if (!config.kind.needsServer) return config.baseUrl
-        return PlatformSettings.getSecret(secretAccount(config.id)) ?: config.baseUrl
-    }
-
-    internal fun storeBaseUrl(config: SourceConfig, url: String) {
-        if (!config.kind.needsServer) return
-        PlatformSettings.putSecret(secretAccount(config.id), url.ifBlank { null })
-    }
+    /** Restored on load. Probes and in-flight edits must use their own address. */
+    internal fun baseUrlOf(config: SourceConfig): String = config.baseUrl
 
     /**
      * The already-configured source pointing at [url], if there is one.
@@ -441,10 +504,16 @@ object SourceRegistry {
      */
     fun duplicateOf(url: String, exceptId: String? = null): SourceConfig? {
         init()
+        restoreUnavailableUrls()
         val wanted = canonicalUrl(url)
         if (wanted.isEmpty()) return null
+        val addon = canonicalUrl(normalizeAddonBase(url))
         return _configs.value.firstOrNull {
-            it.id != exceptId && canonicalUrl(baseUrlOf(it)) == wanted
+            it.id != exceptId && if (it.kind == SourceKind.ADDON) {
+                canonicalUrl(normalizeAddonBase(it.baseUrl)) == addon
+            } else {
+                canonicalUrl(it.baseUrl) == wanted
+            }
         }
     }
 
@@ -460,19 +529,13 @@ object SourceRegistry {
     internal fun canonicalUrl(raw: String): String {
         val trimmed = raw.trim().trimEnd('/')
         if (trimmed.isEmpty()) return ""
-        val scheme = trimmed.substringBefore("://", missingDelimiterValue = "").lowercase()
-        if (scheme.isEmpty()) return trimmed
+        val url = sourceUrl(trimmed) ?: return trimmed
+        val scheme = url.protocol.name
         val afterScheme = trimmed.substringAfter("://")
-        val authority = afterScheme.substringBefore('/').substringBefore('?')
-        val host = authority.substringAfterLast(':').lowercase()
-        val port = authority.substringAfterLast(':', "").toIntOrNull()
-        val path = afterScheme.substringAfter('/', "").trimEnd('/')
-        val query = afterScheme.substringAfter('?', "").takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
-        val defaultPort = if (scheme == "https") 443 else 80
-        val portPart = if (port != null && port != defaultPort) ":$port" else ""
-        return "$scheme://$host$portPart/$path$query".trimEnd('/').let {
-            if (path.isEmpty() && query.isEmpty()) "$scheme://$host$portPart" else it
-        }
+        val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+        val suffix = afterScheme.removePrefix(authority)
+        val port = if (url.port == url.protocol.defaultPort) "" else ":${url.port}"
+        return "$scheme://${url.host.lowercase()}$port$suffix"
     }
 
     /**
@@ -509,12 +572,47 @@ data class SourceConfig(
     /** What the user called it. Blank falls back to the server's host, or the kind's own label. */
     val label: String = "",
     val baseUrl: String = "",
-    /** JioSaavn is opt-in because catalogue matches can select the wrong recording. */
-    val enabled: Boolean = kind != SourceKind.JIOSAAVN,
+    /** JioSaavn and executable modules require explicit opt-in. */
+    val enabled: Boolean = kind != SourceKind.JIOSAAVN && kind != SourceKind.CUSTOM_MODULE && kind != SourceKind.MODULE,
     val refreshEnabled: Boolean = false,
     val refreshUrl: String = "",
     @Transient val refreshUrlUnavailable: Boolean = false,
+    @Transient val baseUrlUnavailable: Boolean = false,
+    @Transient internal val moduleApproval: String? = null,
 ) {
+    internal val isModule: Boolean get() = kind == SourceKind.MODULE || kind == SourceKind.CUSTOM_MODULE
+
+    /** Omit paths and query strings, which may contain private index credentials. */
+    internal val moduleOrigin: String?
+        get() {
+            if (!isModule || baseUrlUnavailable) return null
+            val url = sourceUrl(baseUrl, httpsOnly = true) ?: return null
+            if (url.host.any { it.category == CharCategory.FORMAT }) return null
+            return "https://${url.host}" + if (url.port == 443) "" else ":${url.port}"
+        }
+
+    // The approval lives only in the protected store. A label, an enabled flag, and
+    // even a restored module URL are insufficient authority to run downloaded code.
+    private val approvalBinding: String
+        get() = Sha256.digest("${kind.name}:${id.length}:$id$baseUrl".encodeToByteArray())
+            .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+    internal val canExecuteModule: Boolean
+        get() = isModule && enabled && moduleApproval != null && moduleApproval == approvalBinding && moduleOrigin != null && isComplete
+    internal val effectivelyEnabled: Boolean get() = if (isModule) canExecuteModule else enabled
+
+    internal fun approvedFor(expectedUrl: String): SourceConfig {
+        require(baseUrl == expectedUrl && moduleOrigin != null && isComplete)
+        return copy(enabled = true, moduleApproval = approvalBinding)
+    }
+
+    internal fun withoutApproval(): SourceConfig = copy(enabled = false, moduleApproval = null)
+
+    internal fun toggled(on: Boolean): SourceConfig {
+        if (!isModule) return copy(enabled = on)
+        require(!on) { "Confirm the module publisher before enabling scripts" }
+        return withoutApproval()
+    }
+
     /** What the sources screen and the player show. Never blank. */
     val displayName: String
         get() = label.ifBlank {
@@ -531,14 +629,11 @@ data class SourceConfig(
      * every walk, rather than the app trying a request to a URL it no longer has.
      */
     val isComplete: Boolean
-        get() = !kind.needsServer || (SourceRegistry.baseUrlOf(this).isNotBlank() &&
-            (!refreshEnabled || refreshUrl.isNotBlank()))
+        get() = !kind.needsServer || (validSourceAddress(kind, baseUrl) &&
+            (!refreshEnabled || (kind == SourceKind.ADDON && AddonRefresh.validAddress(refreshUrl.trim()))))
 }
 
-private fun hostOf(url: String): String? = runCatching {
-    val afterScheme = url.substringAfter("://", missingDelimiterValue = "")
-    afterScheme.substringBefore('/').substringBefore('?').substringAfterLast(':').ifEmpty { null }
-}.getOrNull()
+private fun hostOf(url: String): String? = sourceUrl(url)?.host
 
 private fun newSourceId(): String {
     val alphabet = "0123456789abcdef"

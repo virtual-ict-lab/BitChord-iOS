@@ -2,7 +2,9 @@ import Foundation
 import BitChordShared
 
 struct BridgeDownloadBackend: DownloadBackend {
-    func artwork(for entry: QueueEntry) async -> Data? { await OfflineArtwork.data(for: entry) }
+    func artwork(for entry: QueueEntry) async -> Data? {
+        await OfflineArtwork.data(for: entry, allowNetwork: DownloadStore.networkAllowed)
+    }
     func resolve(_ entry: QueueEntry, quality: String) async throws -> String {
         try await resolve(entry, quality: quality, youtubeFallback: false)
     }
@@ -43,7 +45,7 @@ struct BridgeDownloadBackend: DownloadBackend {
     }
 
     func transfer(id: String, url: String, headers: [String: String], progress: @escaping DownloadProgressHandler) async throws -> String {
-        guard let parsed = URL(string: url), ["https", "http"].contains(parsed.scheme?.lowercased() ?? "") else { throw URLError(.badURL) }
+        guard let parsed = URL(string: url), FileDownloadTransport.permitsRequest(url: parsed, headers: headers) else { throw URLError(.badURL) }
         let host = parsed.host?.lowercased() ?? ""
         if host == "googlevideo.com" || host.hasSuffix(".googlevideo.com") {
             let path = try await withTaskCancellationHandler {
@@ -58,9 +60,15 @@ struct BridgeDownloadBackend: DownloadBackend {
                     if Task.isCancelled { StreamDownloadBridge.shared.cancel(downloadId: id) }
                 }
             } onCancel: { StreamDownloadBridge.shared.cancel(downloadId: id) }
-            try AudioDownloadContainer.validate(path)
-            guard NativeStreamVerifier.verifyCachedFile(path) != nil else { throw URLError(.cannotDecodeContentData) }
-            return path
+            do {
+                try Task.checkCancellation()
+                try AudioDownloadContainer.validate(path)
+                guard NativeStreamVerifier.verifyCachedFile(path) != nil else { throw URLError(.cannotDecodeContentData) }
+                return path
+            } catch {
+                DownloadStore.discardTemporary(path)
+                throw error
+            }
         }
         let transport = FileDownloadTransport.requiresRedirectControl(url: parsed, headers: headers) ? FileDownloadTransport.credentialed : FileDownloadTransport.shared
         let path = try await transport.download(id: id, url: parsed, headers: headers,
@@ -72,23 +80,32 @@ struct BridgeDownloadBackend: DownloadBackend {
         return path
     }
     func restoreTransfer(id: String, progress: @escaping DownloadProgressHandler) async throws -> String? {
-        if let path = try await FileDownloadTransport.shared.restore(id: id, progress: progress) { return path }
-        return try await FileDownloadTransport.credentialed.restore(id: id, progress: progress)
+        for transport in [FileDownloadTransport.shared, .credentialed] {
+            guard let path = try await transport.restore(id: id, progress: progress) else { continue }
+            try Task.checkCancellation()
+            guard NativeStreamVerifier.verifyCachedFile(path) != nil else {
+                transport.finish(id: id)
+                throw URLError(.cannotDecodeContentData)
+            }
+            return path
+        }
+        return nil
     }
     func hasCompletedTransfer(id: String) -> Bool { FileDownloadTransport.shared.hasCompleted(id: id) || FileDownloadTransport.credentialed.hasCompleted(id: id) }
     func cancel(id: String) { StreamDownloadBridge.shared.cancel(downloadId: id); FileDownloadTransport.shared.cancel(id: id); FileDownloadTransport.credentialed.cancel(id: id) }
     func pause(id: String) { StreamDownloadBridge.shared.cancel(downloadId: id); FileDownloadTransport.shared.pause(id: id); FileDownloadTransport.credentialed.pause(id: id) }
     func finish(id: String) { FileDownloadTransport.shared.finish(id: id); FileDownloadTransport.credentialed.finish(id: id) }
     func verify(path: String, entry: QueueEntry, provider: String) async throws {
-        await StreamFileCache.shared.remember(entry)
+        let networkAllowed = await DownloadStore.networkAllowed
+        await StreamFileCache.shared.remember(entry, allowNetwork: networkAllowed)
         guard entry.source.hasPrefix("yt:"), let videoID = entry.videoId, provider != "youtube" else { return }
-        if !(await NetworkQuality.shared.connected),
+        if !networkAllowed,
            await StreamFileCache.shared.path(for: videoID, allowGrowing: false, allowQualityFallback: true, onlyOriginal: true) == nil {
             throw URLError(.notConnectedToInternet)
         }
         guard await RecordingIdentityVerifier.matches(videoId: videoID, candidate: path, allowTimingEdits: entry.isVideo) else {
             try Task.checkCancellation()
-            if !(await NetworkQuality.shared.connected) { throw URLError(.notConnectedToInternet) }
+            if !(await DownloadStore.networkAllowed) { throw URLError(.notConnectedToInternet) }
             throw NSError(domain: "Download", code: 6, userInfo: [NSLocalizedDescriptionKey: "The source audio could not be verified as the selected recording. Trying the original YouTube audio."])
         }
     }

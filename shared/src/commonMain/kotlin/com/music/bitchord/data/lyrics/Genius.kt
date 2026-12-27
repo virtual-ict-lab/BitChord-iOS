@@ -1,5 +1,6 @@
 package com.music.bitchord.data.lyrics
 
+import com.music.bitchord.data.http.CredentialPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -149,7 +150,7 @@ object Genius {
                 hits.mapNotNull { (it as? JsonObject)?.get("result")?.jsonObject },
                 targetTitle,
                 targetArtist,
-            )?.get("url")?.jsonPrimitive?.contentOrNull
+            )?.get("url")?.jsonPrimitive?.contentOrNull?.takeIf { CredentialPolicy.sameOrigin(SEARCH_ENDPOINT, it) }
         }.getOrNull()
     }
 

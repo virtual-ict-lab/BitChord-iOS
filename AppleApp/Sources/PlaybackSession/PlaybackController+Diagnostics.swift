@@ -488,13 +488,24 @@ extension PlaybackController {
     /// Explicit Mac validation launch: local audio and controlled recommendation
     /// replies. Run in an isolated bundle so the listener's queue/preferences stay intact.
     func verifyQueueBehavior() async {
+        #if os(macOS)
+        guard Bundle.main.bundleIdentifier?.hasPrefix("app.bitchord.BitChord.queuevalidation.run-") == true,
+              let location = ProcessInfo.processInfo.environment["BITCHORD_QUEUE_VALIDATION_DIR"],
+              location.hasPrefix("/") else {
+            print("Run queue validation through scripts/check-queue-runtime.sh in an isolated app.")
+            NSApplication.shared.terminate(nil)
+            return
+        }
+        let root = URL(fileURLWithPath: location, isDirectory: true)
+        #else
+        let root = FileManager.default.temporaryDirectory
+        #endif
         var checks: [String: Bool] = [:]
         volume = 0
         autoplayEnabled = false
         setAutomixEnabled(false)
         repeatMode = .off
-        let root = FileManager.default.temporaryDirectory
-        let path = root.appendingPathComponent("queue-validation.wav")
+        let path = root.appendingPathComponent("queue-validation-\(UUID()).wav")
         func word<T: FixedWidthInteger>(_ value: T) -> Data {
             var value = value.littleEndian
             return withUnsafeBytes(of: &value) { Data($0) }
@@ -676,8 +687,11 @@ extension PlaybackController {
         sequencingTask?.cancel()
         try? engine.stop()
         let result: [String: Any] = ["checks": checks, "passed": checks.values.allSatisfy { $0 }]
-        let report = URL(fileURLWithPath: "/tmp/bitchord-queue-runtime.json")
-        if let data = try? JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]) { try? data.write(to: report, options: .atomic) }
+        let report = root.appendingPathComponent("bitchord-queue-runtime.json")
+        if let data = try? JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: report, options: .atomic)
+        }
+        try? FileManager.default.removeItem(at: path)
         print("QUEUE VALIDATION \(checks)")
         #if os(macOS)
         NSApplication.shared.terminate(nil)

@@ -51,8 +51,16 @@ struct DefaultsLyricsChoiceStore: LyricsChoiceStore {
         all.removeAll { $0.track == trackId }
         all.insert(Entry(track: trackId, source: source), at: 0)
         if all.count > limit { all = Array(all.prefix(limit)) }
-        guard let data = try? JSONEncoder().encode(all) else { return }
+        guard let data = encode(all) else { return }
         replace(with: data)
+    }
+
+    // Cloud sync compares bytes. Foundation can vary the order of object
+    // keys on every encode, even for an identical array of choices.
+    private func encode(_ entries: [Entry]) -> Data? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try? encoder.encode(entries)
     }
 
     var snapshot: Data? { defaults.data(forKey: key) }
@@ -72,14 +80,15 @@ struct DefaultsLyricsChoiceStore: LyricsChoiceStore {
     func merge(with cloudData: Data?, preferLocal: Bool) -> Data? {
         let cloudEntries = cloudData.flatMap { try? JSONDecoder().decode([Entry].self, from: $0) } ?? []
         let localEntries = entries()
+        guard !localEntries.isEmpty || cloudData != nil else { return nil }
         let orderedEntries = preferLocal
             ? localEntries + cloudEntries
             : cloudEntries + localEntries
         var seen = Set<String>()
         let merged = orderedEntries.filter { seen.insert($0.track).inserted }
         let capped = Array(merged.prefix(limit))
-        guard let data = try? JSONEncoder().encode(capped) else { return snapshot }
-        replace(with: data)
+        guard let data = encode(capped) else { return snapshot }
+        if data != snapshot { replace(with: data) }
         return data
     }
 
@@ -92,8 +101,8 @@ struct DefaultsLyricsChoiceStore: LyricsChoiceStore {
 
 /// iCloud KVS is the cross-device source when populated. Keep the local store
 /// authoritative for writes first, and use it whenever cloud data is absent.
-/// KVS and UserDefaults are thread-safe; the notification observer only
-/// refreshes the persisted local snapshot, with no shared in-memory state.
+/// Deliver notifications on the main queue alongside playback edits so
+/// merging a snapshot cannot interleave with remembering a new choice.
 final class UbiquitousLyricsChoiceStore: LyricsChoiceStore, @unchecked Sendable {
     private let local: DefaultsLyricsChoiceStore
     private let cloud: NSUbiquitousKeyValueStore
@@ -112,7 +121,7 @@ final class UbiquitousLyricsChoiceStore: LyricsChoiceStore, @unchecked Sendable 
         self.observer = NotificationCenter.default.addObserver(
             forName: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
             object: cloud,
-            queue: nil
+            queue: .main
         ) { [weak self] notification in
             let changedKeys = notification.userInfo?[NSUbiquitousKeyValueStoreChangedKeysKey] as? [String]
             guard changedKeys == nil || changedKeys?.contains(key) == true else { return }

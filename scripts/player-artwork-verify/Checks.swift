@@ -14,7 +14,14 @@ struct Renderer { var nerd = 0 }
 struct Engine { func nerdStats() -> Int { 0 } }
 struct Refresh { func invalidate() {} }
 struct Recovery { func select(_ id: String, resetAttempts: Bool) {} }
-enum QualityUpgrade { static func isRacing(_ id: String) -> Bool { false } }
+enum QualityUpgrade {
+    static var refused: String?
+    static func isRacing(_ id: String) -> Bool { false }
+    static func forcedStream(_ id: String) -> String? { id }
+    static func refuseUpgrades(_ id: String) { refused = id }
+}
+enum Origin { case substitute }
+struct DebugLog { func record(_ message: String, about id: String) {} }
 struct PlaybackTrackerBridge {
     static let shared = Self()
     func onTrackChanged(positionSeconds: Int64) {}
@@ -85,10 +92,32 @@ actor OfflineArtworkStore {
 actor ArtworkRequests {
     static let shared = ArtworkRequests()
     var count = 0
-    func data(url: String, headers: [String: String], minimumPixels: Int = 0, retryAfterNetworkChange: Bool = false) -> Data? {
+    func data(url: String, headers: [String: String], minimumPixels: Int = 0, retryAfterNetworkChange: Bool = false) async -> Data? {
         count += 1
+        if url.hasSuffix("/legacy") { return await OfflineArtworkStore.shared.data(audioPath: "/cache/legacy") }
         if url.hasSuffix("/preview"), minimumPixels == 1200 { return Data("large preview".utf8) }
         return ["https://example.test/unmei","https://example.test/offline"].contains(url) ? Data("Unmei Sagashi".utf8) : nil
+    }
+}
+// Only the MediaPlayer framework is substituted for the legacy lock screen.
+let MPMediaItemPropertyTitle = "title", MPMediaItemPropertyArtist = "artist", MPMediaItemPropertyArtwork = "art"
+let MPMediaItemPropertyPlaybackDuration = "duration", MPNowPlayingInfoPropertyPlaybackRate = "rate"
+let MPNowPlayingInfoPropertyMediaType = "type", MPNowPlayingInfoPropertyElapsedPlaybackTime = "time"
+enum MPNowPlayingInfoMediaType: Int { case audio }
+func nowPlayingConfiguredSpeed() -> Float { 1 }
+@MainActor final class MPNowPlayingInfoCenter {
+    enum State { case paused, playing, stopped }
+    var playbackState = State.stopped
+    var nowPlayingInfo: [String: Any]?
+    static let shared = MPNowPlayingInfoCenter()
+    static func `default`() -> MPNowPlayingInfoCenter { shared }
+}
+@MainActor final class LegacyPlayer {
+    var metadataKey: String?, artwork: Data?, artworkURL: String?
+    var pendingArtwork: (url: String, task: Task<Void, Never>)?
+    func artworkFromBytes(_ data: Data?) -> Data? {
+        if let data { artwork = data }
+        return data
     }
 }
 actor StreamFileCache {
@@ -121,11 +150,20 @@ struct DownloadStore {
 enum OfflineArtwork { static func preserve(_ entry: QueueEntry, audioPath: String, allowNetwork: Bool = true) async {} }
 @MainActor final class NowPlaying {
     var artwork: Data?
+    var playing: Bool?
     func update(id: String, title: String, artist: String, duration: Double, artworkData: Data?,
-                thumbnailUrl: String?, isPlaying: Bool, position: Double) { artwork = artworkData }
+                thumbnailUrl: String?, isPlaying: Bool, position: Double? = nil) { artwork = artworkData; playing = isPlaying }
+    func stop() {}
 }
-struct WidgetPublisher {
-    func publish(entry: QueueEntry?, isPlaying: Bool, canNext: Bool, canPrevious: Bool) {}
+final class WidgetPublisher {
+    var playing: Bool?
+    var title: String?
+    var next: Bool?
+    func publish(entry: QueueEntry?, isPlaying: Bool, canNext: Bool, canPrevious: Bool) {
+        playing = isPlaying
+        title = entry?.title
+        next = canNext
+    }
 }
 @MainActor final class PlaybackController {
     var queue: [QueueEntry] = []
@@ -139,6 +177,15 @@ struct WidgetPublisher {
     var loadedSourceHeaders: [String: String] = [:]
     var engineLoadedId: String?
     var playGeneration: UInt64 = 1
+    var pendingStartGeneration: UInt64?
+    var loadingGeneration: UInt64?
+    var deferredNetworkRecovery: (generation: UInt64, id: String)?
+    var lyricsNeedsDurationRefresh = false
+    var lastError: String?
+    var resolvedOrigin: [String: Origin] = [:]
+    var playbackContextEntries: [QueueEntry] = []
+    var debugLog = DebugLog()
+    func publishSmartWindow() {}
     var handoffGeneration: UInt64 = 0
     var artworkRefreshTask: Task<Void, Never>?
     var pendingArtworkRetry: (id: String, path: String, selection: UInt64, networkGeneration: Int)?
@@ -156,7 +203,17 @@ struct WidgetPublisher {
     var scrobbleSent = false
     var nowPlaying = NowPlaying()
     var widgetPublisher = WidgetPublisher()
-    var isPlaying = true
+    var state = PlaybackState.playing
+    var isPlaying: Bool { state == .playing }
+    var interruptedSource: String?
+    var recoveryPosition: Double?
+    func rememberFailedOutgoingSource() -> String? { interruptedSource }
+    func recoverInterruptedStream(source: String, explanation: String, handoffPosition: Double) -> Bool {
+        guard loadedSourcePath == source else { return false }
+        recoveryPosition = handoffPosition
+        return true
+    }
+    func stopAfterFailedRecovery(source: String, confirmedStreamFailure: Bool, at position: Double) -> Bool { false }
     var canPlayNext = true
     var canPlayPrevious = true
     var failedSources = PlaybackFailureHistory()
@@ -167,7 +224,6 @@ struct WidgetPublisher {
     func beginSmartMixIfNeeded() {}
     func lookForBetterCopy(_ entry: QueueEntry, codec: String, kbps: Int) {}
     func persistSession() {}
-    func syncEngineQueueNext() {}
     func scheduleSequencing() {}
     func maybeAutoplay(lowWaterRefill: Bool) {}
 }
@@ -190,16 +246,63 @@ struct WidgetPublisher {
         c.current?.artworkData = Data("/cache/a".utf8)
         c.loadedSourcePath = "/cache/a"
         c.engineLoadedId = "a"
+        c.handleState(.stopped)
+        c.handleState(.paused)
+        check("unidentified stop and pause callbacks cannot stop a new selection", c.isPlaying)
+        c.state = .paused
+        c.handleState(.playing)
+        check("a delayed play callback cannot undo a pause", c.state == .paused)
+        c.state = .stopped
+        c.engineLoadedId = nil
+        c.handleDuration(150)
+        c.handleState(.playing)
+        check("a retired voice cannot revive a stopped session or replace its duration",
+              c.state == .stopped && c.duration == 100)
+        c.engineLoadedId = "a"
+        c.state = .playing
+        c.handleDuration(150)
+        check("duration updates still reach the active voice", c.duration == 150)
+        c.resolvedOrigin["a"] = .substitute
+        c.handleError("next voice failed")
+        c.recordSourceFailure("a", reason: .preparation)
+        check("unrelated engine and preparation errors leave the playing upgrade eligible",
+              QualityUpgrade.refused == nil)
+        c.recordSourceFailure("a")
+        check("a confirmed failure of the upgraded voice refuses further swaps", QualityUpgrade.refused == "a")
+        c.interruptedSource = c.loadedSourcePath
+        c.sourceEntryIDsByPath["/cache/b"] = "b"
+        c.handleHandoff(TrackInfoRec(source: "/cache/b"))
+        check("a failed outgoing stream keeps its artwork and recovery position",
+              c.playingIndex == 0 && c.recoveryPosition == 90 && c.current?.artworkData == Data("/cache/a".utf8)
+              && c.sourceEntryIDsByPath["/cache/b"] == nil)
+        c.interruptedSource = nil
         for id in ["b", "c", "d", "e", "missing"] { c.sourceEntryIDsByPath["/cache/" + id] = id }
         c.handleHandoff(TrackInfoRec(source: "/cache/b"))
+        check("the widget moves to B before any artwork arrives",
+              c.widgetPublisher.title == "b" && c.widgetPublisher.playing == true)
+        c.canPlayNext = false
+        c.syncEngineQueueNext()
+        check("a queue edit updates widget controls without changing transport state", c.widgetPublisher.next == false)
+        c.canPlayNext = true
         await settle { c.current?.artworkData != nil }
         check("handoff adopts B's cover instead of A's saved cover", c.current?.artworkData == Data("/cache/b".utf8))
         check("lock-screen metadata receives the same incoming cover", c.nowPlaying.artwork == Data("/cache/b".utf8))
+        check("audible playback is reflected in the widget and lock screen",
+              c.nowPlaying.playing == true && c.widgetPublisher.playing == true)
         let rememberedB = await StreamFileCache.shared.remembered["b"]
         check("cache cannot associate A's image with B", rememberedB?.id == "b" && rememberedB?.thumbnailUrl == "https://example.test/b" && rememberedB?.artworkData == nil)
+        c.pendingStartGeneration = c.playGeneration
         c.handleHandoff(TrackInfoRec(source: "/cache/c"))
+        check("a delayed handoff cannot replace the track during activation",
+              c.current?.id == "b" && c.sourceEntryIDsByPath["/cache/c"] == "c")
+        c.pendingStartGeneration = nil
+        c.handleHandoff(TrackInfoRec(source: "/cache/c"))
+        c.pendingStartGeneration = c.playGeneration
         await settle { c.current?.artworkData != nil }
         check("a second automatic advance also uses its own cover", c.current?.artworkData == Data("/cache/c".utf8))
+        check("artwork during tentative resume cannot advertise playback",
+              c.nowPlaying.playing == false && c.widgetPublisher.playing == false)
+        c.pendingStartGeneration = nil
         await OfflineArtworkStore.shared.block("/cache/d")
         c.handleHandoff(TrackInfoRec(source: "/cache/d"))
         for _ in 0..<200 {
@@ -377,6 +480,26 @@ struct WidgetPublisher {
             let expectedURL = path == "/downloads/selected" ? "https://example.test/unmei" : nil
             check("saved cover uses only the matched video's metadata for \(path)",
                   repair.current?.publicArtworkURL == expectedURL && repair.queue[0].publicArtworkURL == expectedURL)
+        }
+        let legacy = LegacyPlayer()
+        let embedded = Data("embedded".utf8)
+        for stop in [false, true] {
+            legacy.stop()
+            await OfflineArtworkStore.shared.block("/cache/legacy")
+            legacy.update(id: "same", title: "Song", artist: "Fixture", duration: 120,
+                          artworkData: nil, thumbnailUrl: "https://example.test/legacy", isPlaying: true)
+            let pending = legacy.pendingArtwork?.task
+            if stop {
+                legacy.stop()
+            } else {
+                legacy.update(id: "same", title: "Song", artist: "Fixture", duration: 120,
+                              artworkData: embedded, thumbnailUrl: "https://example.test/legacy", isPlaying: true)
+            }
+            await OfflineArtworkStore.shared.release("/cache/legacy")
+            await pending?.value
+            let result = MPNowPlayingInfoCenter.default().nowPlayingInfo
+            check(stop ? "stopped lock screen ignores late artwork" : "delayed thumbnail cannot replace the embedded cover",
+                  pending?.isCancelled == true && (stop ? result == nil : (result?["art"] as? Data) == embedded))
         }
         if failures > 0 { exit(1) }
     }

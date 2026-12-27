@@ -127,6 +127,10 @@ final class AutomixModelStore {
         var sha256: String
         var bytes: Int64
         var installedAt: Date
+        // Older builds also wrote receipts for unverified .aar.prev files.
+        // Only carry a verified manifest receipt forward when parking a model.
+        var parkedFromManifest: Bool? = nil
+        var compiledSHA256: String? = nil
     }
 
     // MARK: - State
@@ -174,11 +178,19 @@ final class AutomixModelStore {
     /// checker, whose fixture archive is deliberately not a Core ML model.
     private let compileCoreML: @Sendable (URL, URL) -> Bool
     private var records: [String: Record] = [:]
-    private var tasks: [ModelID: Task<Void, Never>] = [:]
-    /// Models removed while a transfer was still winding down. A cancelled task still
-    /// reaches its own catch block, and that catch must not report "paused" over the
-    /// removal that caused it.
-    private var discarded: Set<ModelID> = []
+    // The UI asks about the fallback on every progress tick. Cache the result
+    // of hashing an unchanged file, never an unchecked receipt from disk.
+    private struct FileStamp: Equatable, Sendable {
+        let device: UInt64
+        let inode: UInt64
+        let size: Int64
+        let modified: Date
+    }
+    @ObservationIgnored private var checkedFiles: [String: (stamp: FileStamp, sha256: String)] = [:]
+    private var tasks: [ModelID: (token: UUID, task: Task<Void, Never>)] = [:]
+    /// A removed transfer can finish after the next attempt starts. Only the
+    /// current attempt owns the progress, status and installation callbacks.
+    private var transfers: [ModelID: UUID] = [:]
     /// One compile per destination. A caller that asks for a bundle already being
     /// built joins that task instead of unpacking and compiling the archive twice.
     private var compiles: [String: CompileJob] = [:]
@@ -213,6 +225,7 @@ final class AutomixModelStore {
             uniquingKeysWith: { _, last in last }
         )
         self.compileCoreML = compileCoreML
+        self.records = loadRecords()
         for id in ModelID.allCases {
             status[id] = .notInstalled
         }
@@ -266,14 +279,12 @@ final class AutomixModelStore {
     var allInstalled: Bool { ModelID.allCases.allSatisfy { status(of: $0).isInstalled } }
 
     /// A graph the analyser can load — the pinned one, or the previous manifest's.
-    var beatAvailable: Bool { status(of: .beat).isInstalled || isUsingPreviousGraph(.beat) }
+    var beatAvailable: Bool { installedPath(.beat) != nil || isUsingPreviousGraph(.beat) }
 
     /// True when the pinned graph is missing but the previous manifest's verified
     /// graph is on disk and is what `analyzerPaths` returns.
     func isUsingPreviousGraph(_ id: ModelID) -> Bool {
-        guard !status(of: id).isInstalled else { return false }
-        let previous = directory.appendingPathComponent(previousName(for: spec(id)), isDirectory: false)
-        return FileManager.default.fileExists(atPath: previous.path)
+        installedPath(id) == nil && verifiedPrevious(for: spec(id)) != nil
     }
 
     var anyBusy: Bool { ModelID.allCases.contains { status(of: $0).isBusy } }
@@ -291,7 +302,9 @@ final class AutomixModelStore {
 
     func installedPath(_ id: ModelID) -> String? {
         guard status(of: id).isInstalled else { return nil }
-        return fileURL(for: spec(id)).path
+        let spec = spec(id)
+        let file = fileURL(for: spec)
+        return hashMatches(file, spec: spec) ? file.path : nil
     }
 
     /// Where the analyzer should load from.
@@ -302,8 +315,8 @@ final class AutomixModelStore {
     /// one with no vocals graph gets the DSP vocal heuristic. The vocals graph is
     /// optional: the beat graph alone still plans transitions.
     ///
-    /// A **previous** graph wins over the pinned name: when the manifest moves to
-    /// a new model, the old file is kept as `.prev` and stays in use until the
+    /// When the manifest moves to a new model, the old file is kept as
+    /// a verified fallback and stays in use until the
     /// new download hashes correctly. Losing a working graph for the length of a
     /// download is worse than any transition it plans.
     var analyzerPaths: (beat: String, vocal: String) {
@@ -312,9 +325,9 @@ final class AutomixModelStore {
 
     private func analyzerPath(for id: ModelID) -> String {
         if let downloaded = installedPath(id) { return downloaded }
-        let previous = directory.appendingPathComponent(previousName(for: spec(id)), isDirectory: false)
-        if FileManager.default.fileExists(atPath: previous.path) { return previous.path }
-        return ""
+        let spec = spec(id)
+        guard verifiedPrevious(for: spec) != nil else { return "" }
+        return previousURL(for: spec).path
     }
 
     /// The compiled Core ML model the planner may use, with the digest of the
@@ -322,15 +335,12 @@ final class AutomixModelStore {
     /// exist; the ONNX beat graph is unaffected either way.
     var beatCoreML: AutomixAccelerator? {
         let spec = spec(.beatCoreML)
-        if status(of: .beatCoreML).isInstalled,
+        if installedPath(.beatCoreML) != nil,
            let model = compiledModelURL(previous: false) {
             return AutomixAccelerator(modelURL: model, identity: spec.sha256)
         }
-        let previousArchive = directory.appendingPathComponent(previousName(for: spec), isDirectory: false)
-        if FileManager.default.fileExists(atPath: previousArchive.path),
-           let model = compiledModelURL(previous: true),
-           let identity = records[previousName(for: spec)]?.sha256 {
-            return AutomixAccelerator(modelURL: model, identity: identity)
+        if let previous = verifiedPrevious(for: spec), let model = compiledModelURL(previous: true) {
+            return AutomixAccelerator(modelURL: model, identity: previous.sha256)
         }
         return nil
     }
@@ -339,85 +349,98 @@ final class AutomixModelStore {
 
     /// Reconcile the directory with the manifest.
     ///
-    /// A file whose size is right and whose sidecar record matches is trusted: the
-    /// hash was checked when it was installed, and re-reading 23.5 MB on every launch
-    /// to rediscover that is a launch cost with no answer behind it. A file with no
-    /// record — copied in by hand, say — is hashed once and recorded, because the
-    /// alternative is either trusting it blindly or deleting something the listener
-    /// put there.
+    /// Match bytes against the current pin or a previously verified receipt.
+    /// Missing receipts never authorize unknown bytes under a fallback name.
     func refresh() async {
         ensureDirectory()
         records = loadRecords()
-        // The old 113 MB vocals download used a different graph and file name.
-        // Removing its file, resume and fallback is the migration; it runs before
-        // the reconcile so a launch after the update frees the space even when a
-        // current graph is missing.
         var changed = removeLegacyVocals()
+        await checkModelFiles()
 
         for id in ModelID.allCases where !status(of: id).isBusy {
             let spec = spec(id)
             let file = fileURL(for: spec)
             let part = partURL(for: spec)
-            let fallback = directory.appendingPathComponent(previousName(for: spec), isDirectory: false)
-            var hasPrevious = FileManager.default.fileExists(atPath: fallback.path)
+            let name = previousName(for: spec)
+            let fallback = previousURL(for: spec)
+
+            // A rollback can make the parked version current again. This also
+            // recovers legacy ONNX fallbacks without a receipt, but only when
+            // their bytes match the pin embedded in this version of the app.
+            if !hashMatches(file, spec: spec), hashMatches(fallback, spec: spec) {
+                let pinned = Record(sha256: spec.sha256, bytes: spec.byteCount, installedAt: Date())
+                records[name] = verifiedPrevious(for: spec) ?? pinned
+                do {
+                    try Self.moveIntoPlace(fallback, file)
+                    records[spec.fileName] = pinned
+                    records[name] = nil
+                    changed = true
+                } catch {
+                    // The pinned fallback is still usable if the rename failed.
+                }
+                saveRecords()
+            }
+
+            // A crash between moving an old graph and writing installed.json
+            // can leave its receipt under the original name.
+            if !FileManager.default.fileExists(atPath: file.path),
+               let original = records[spec.fileName],
+               hashMatches(fallback, record: original) {
+                records[name] = original
+                records[name]?.parkedFromManifest = true
+                records[spec.fileName] = nil
+                saveRecords()
+                changed = true
+            }
+
+            if hashMatches(file, spec: spec) {
+                if !status(of: id).isInstalled { changed = true }
+                recordPinned(spec)
+                if id != .beatCoreML || compiledModelURL(previous: false) != nil {
+                    if discardPrevious(for: spec) { changed = true }
+                }
+                status[id] = .installed
+                continue
+            }
 
             if FileManager.default.fileExists(atPath: file.path) {
-                let size = sizeOnDisk(of: spec.fileName)
-                if size == spec.byteCount, records[spec.fileName]?.sha256 == spec.sha256 {
-                    // The new graph is in place; the fallback copy is dead weight.
-                    if hasPrevious {
-                        try? FileManager.default.removeItem(at: fallback)
-                        hasPrevious = false
-                        changed = true
-                    }
-                    if id == .beatCoreML { discardCoreMLPrevious() }
-                    status[id] = .installed
-                    continue
-                }
-                if size == spec.byteCount, hashMatches(file, spec: spec) {
-                    records[spec.fileName] = Record(sha256: spec.sha256, bytes: spec.byteCount, installedAt: Date())
-                    saveRecords()
-                    if hasPrevious {
-                        try? FileManager.default.removeItem(at: fallback)
-                        hasPrevious = false
-                    }
-                    if id == .beatCoreML { discardCoreMLPrevious() }
-                    status[id] = .installed
-                    changed = true
-                    continue
-                }
-                // Not the current graph. If it is the graph this store verified
-                // under the previous manifest, keep it as the fallback — the
-                // analyser keeps working while the replacement downloads. An
-                // unverified file (a hand copy, a truncated transfer) is still
-                // removed: only "usable" and "absent" are safe.
-                if let previous = records[spec.fileName],
-                   previous.bytes == size,
-                   hashMatches(file, sha256: previous.sha256) {
-                    do {
-                        // Whatever is already parked cannot be more recent than the
-                        // graph that was just verified; the move replaces it.
-                        try? FileManager.default.removeItem(at: fallback)
-                        try FileManager.default.moveItem(at: file, to: fallback)
-                        if id == .beatCoreML {
-                            records[previousName(for: spec)] = records[spec.fileName]
-                            moveCompiledModel(previous: true)
+                if let previous = records[spec.fileName], hashMatches(file, record: previous) {
+                    // Keep the old receipt for every model, including ONNX.
+                    // Never overwrite a valid rollback pin after a failed move.
+                    if !hashMatches(fallback, spec: spec) {
+                        do {
+                            try Self.moveIntoPlace(file, fallback)
+                            records[name] = previous
+                            records[name]?.parkedFromManifest = true
+                            if id == .beatCoreML { parkCompiledModel() }
+                            records[spec.fileName] = nil
+                            saveRecords()
+                            changed = true
+                        } catch {
+                            // The original owns the receipt until the move succeeds.
                         }
-                        records[spec.fileName] = nil
-                        saveRecords()
-                        hasPrevious = true
-                        changed = true
-                    } catch {
-                        // The verified old graph could not be parked. Leave it and
-                        // its record alone; deleting a working graph because a rename
-                        // failed is worse than retrying the move next launch.
                     }
                 } else {
                     try? FileManager.default.removeItem(at: file)
+                    if id == .beatCoreML {
+                        try? FileManager.default.removeItem(at: compiledDestination(previous: false))
+                    }
                     records[spec.fileName] = nil
                     saveRecords()
                     changed = true
                 }
+            }
+
+            let hasPrevious = verifiedPrevious(for: spec) != nil
+            if !hasPrevious, records[name] != nil {
+                // Revoke an invalid receipt before any reconciliation, even
+                // when the archive was replaced by a same-length file.
+                records[name] = nil
+                saveRecords()
+                changed = true
+            }
+            if status(of: id).isInstalled || (status(of: id) == .outdated && !hasPrevious) {
+                changed = true
             }
 
             let partSize = sizeOnDisk(of: spec.fileName + ".part")
@@ -426,7 +449,9 @@ final class AutomixModelStore {
                 // the check; anything else is a resume point.
                 if partSize == spec.byteCount {
                     status[id] = .verifying
+                    let epoch = compileEpochs[id, default: 0]
                     let outcome = await installVerified(part: part, spec: spec)
+                    guard compileEpochs[id, default: 0] == epoch else { continue }
                     status[id] = outcome
                     if case .installed = outcome { changed = true }
                 } else if partSize > spec.byteCount {
@@ -447,8 +472,41 @@ final class AutomixModelStore {
     // MARK: - Core ML bundle
 
     private func compiledModelURL(previous: Bool) -> URL? {
+        let spec = spec(.beatCoreML)
+        let name = previous ? previousName(for: spec) : spec.fileName
         let url = compiledDestination(previous: previous)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        guard let digest = records[name]?.compiledSHA256, bundleHash(of: url) == digest else {
+            return nil
+        }
+        return url
+    }
+
+    /// A compiled bundle is a cache of the verified archive. Bind the files
+    /// (including their names) to its receipt, or rebuild from the archive.
+    private func bundleHash(of root: URL) -> String? {
+        let manager = FileManager.default
+        guard let attrs = try? manager.attributesOfItem(atPath: root.path),
+              attrs[.type] as? FileAttributeType == .typeDirectory else { return nil }
+        var pending = [root]
+        var hasher = SHA256()
+        while let directory = pending.popLast() {
+            guard let names = try? manager.contentsOfDirectory(atPath: directory.path) else { return nil }
+            for name in names.sorted() {
+                let child = directory.appendingPathComponent(name)
+                guard let attrs = try? manager.attributesOfItem(atPath: child.path),
+                      let type = attrs[.type] as? FileAttributeType else { return nil }
+                let relative = child.path.dropFirst(root.path.count)
+                if type == .typeDirectory {
+                    pending.append(child)
+                    hasher.update(data: Data("dir:\(relative)\0".utf8))
+                } else if type == .typeRegular, let digest = checkedHash(of: child) {
+                    hasher.update(data: Data("file:\(relative)\0\(digest)".utf8))
+                } else {
+                    return nil
+                }
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private func compiledDestination(previous: Bool) -> URL {
@@ -459,7 +517,7 @@ final class AutomixModelStore {
     }
 
     /// Parks the compiled bundle next to the archive it came from.
-    private func moveCompiledModel(previous: Bool) {
+    private func parkCompiledModel() {
         let source = compiledDestination(previous: false)
         let destination = compiledDestination(previous: true)
         // The parked bundle is only ever the one for the archive just parked.
@@ -471,15 +529,6 @@ final class AutomixModelStore {
         try? FileManager.default.moveItem(at: source, to: destination)
     }
 
-    private func discardCoreMLPrevious() {
-        let spec = spec(.beatCoreML)
-        try? FileManager.default.removeItem(at: compiledDestination(previous: true))
-        if records[previousName(for: spec)] != nil {
-            records[previousName(for: spec)] = nil
-            saveRecords()
-        }
-    }
-
     /// Bring the compiled bundle in line with what refresh found on disk.
     ///
     /// A `.mlmodelc` can disappear or be invalidated by an OS update while the
@@ -488,19 +537,11 @@ final class AutomixModelStore {
     /// the failure, and Automix uses rten.
     @discardableResult
     private func reconcileCoreML() async -> Bool {
+        guard !status(of: .beatCoreML).isBusy else { return false }
         let spec = spec(.beatCoreML)
         var changed = false
-        let previousArchive = directory.appendingPathComponent(previousName(for: spec), isDirectory: false)
-        if FileManager.default.fileExists(atPath: previousArchive.path) {
-            let name = previousName(for: spec)
-            if records[name] == nil {
-                let digest = hash(of: previousArchive)
-                if !digest.isEmpty {
-                    records[name] = Record(sha256: digest, bytes: sizeOnDisk(of: name), installedAt: Date())
-                    saveRecords()
-                    changed = true
-                }
-            }
+        let previousArchive = previousURL(for: spec)
+        if verifiedPrevious(for: spec) != nil {
             if compiledModelURL(previous: true) == nil {
                 // The pinned model may not be the one in use, so this compile only
                 // decides whether the fallback is accelerated; restore whatever the
@@ -531,6 +572,7 @@ final class AutomixModelStore {
             switch await compileCoreMLArchiveAsync(fileURL(for: spec), to: compiledDestination(previous: false)) {
             case .installed:
                 guard compileEpochs[.beatCoreML, default: 0] == epoch else { return changed }
+                discardPrevious(for: spec)
                 status[.beatCoreML] = .installed
                 changed = true
             case .failed:
@@ -568,9 +610,8 @@ final class AutomixModelStore {
                 return nil
             }
         }
-        let previousArchive = directory.appendingPathComponent(previousName(for: spec), isDirectory: false)
-        if FileManager.default.fileExists(atPath: previousArchive.path),
-           let identity = records[previousName(for: spec)]?.sha256 {
+        let previousArchive = previousURL(for: spec)
+        if let identity = verifiedPrevious(for: spec)?.sha256 {
             let destination = compiledDestination(previous: true)
             try? FileManager.default.removeItem(at: destination)
             let prior = status(of: .beatCoreML)
@@ -601,6 +642,16 @@ final class AutomixModelStore {
     /// after the compile, so a ``remove(_:)`` that happened while it ran wins and
     /// the finished bundle is deleted instead of moved back into place.
     private func compileCoreMLArchiveAsync(_ archive: URL, to destination: URL) async -> CompileOutcome {
+        let spec = spec(.beatCoreML)
+        let name = archive.lastPathComponent
+        let expected: String
+        if name == spec.fileName, hashMatches(archive, spec: spec) {
+            expected = spec.sha256
+        } else if name == previousName(for: spec), let previous = verifiedPrevious(for: spec) {
+            expected = previous.sha256
+        } else {
+            return .failed
+        }
         let key = destination.path
         if let running = compiles[key] { return await running.task.value }
         let token = UUID()
@@ -608,9 +659,23 @@ final class AutomixModelStore {
         let compiler = compileCoreML
         let scratch = destination.deletingLastPathComponent()
             .appendingPathComponent(".compile-\(token.uuidString)", isDirectory: true)
+        let snapshot = destination.deletingLastPathComponent()
+            .appendingPathComponent(".archive-\(token.uuidString).aar")
         let task = Task { @MainActor () -> CompileOutcome in
             let compiled = await Task.detached(priority: .utility) {
-                compiler(archive, scratch)
+                // Compile exactly the bytes verified here. A simultaneous
+                // install or removal may change the public archive path.
+                let manager = FileManager.default
+                defer { try? manager.removeItem(at: snapshot) }
+                do {
+                    try manager.copyItem(at: archive, to: snapshot)
+                    let attrs = try manager.attributesOfItem(atPath: snapshot.path)
+                    guard attrs[.type] as? FileAttributeType == .typeRegular,
+                          Self.hash(of: snapshot) == expected else { return false }
+                    return compiler(snapshot, scratch)
+                } catch {
+                    return false
+                }
             }.value
             // Back on the main actor: the directory the bundle belongs in is only
             // touched after the compiler is done, so the rename is a quick one.
@@ -618,13 +683,19 @@ final class AutomixModelStore {
                 try? FileManager.default.removeItem(at: scratch)
                 return .discarded
             }
-            guard compiled else {
+            guard compiled, records[name]?.sha256 == expected, checkedHash(of: archive) == expected else {
                 try? FileManager.default.removeItem(at: scratch)
                 return .failed
             }
             do {
                 try? FileManager.default.removeItem(at: destination)
                 try FileManager.default.moveItem(at: scratch, to: destination)
+                guard let digest = bundleHash(of: destination) else {
+                    try? FileManager.default.removeItem(at: destination)
+                    return .failed
+                }
+                records[name]?.compiledSHA256 = digest
+                saveRecords()
                 return .installed
             } catch {
                 try? FileManager.default.removeItem(at: scratch)
@@ -643,10 +714,13 @@ final class AutomixModelStore {
     func start(_ id: ModelID, allowMetered: Bool) {
         guard !status(of: id).isBusy, !status(of: id).isInstalled else { return }
         guard tasks[id] == nil else { return }
-        tasks[id] = Task { [weak self] in
-            await self?.download(id, allowMetered: allowMetered)
-            self?.tasks[id] = nil
+        let token = UUID()
+        let task = Task { [weak self] in
+            guard let self, self.tasks[id]?.token == token else { return }
+            await self.download(id, allowMetered: allowMetered)
+            if self.tasks[id]?.token == token { self.tasks[id] = nil }
         }
+        tasks[id] = (token, task)
     }
 
     /// The download itself.
@@ -659,11 +733,12 @@ final class AutomixModelStore {
     func download(_ id: ModelID, allowMetered: Bool) async {
         let spec = spec(id)
         guard !status(of: id).isInstalled else { return }
-        guard !status(of: id).isBusy else { return }
-        // A new attempt supersedes an earlier removal, which may still have a task
-        // winding down. Clearing here means the winding-down task's own catch cannot
-        // resurrect it as "paused" over the removal's "not installed".
-        discarded.remove(id)
+        guard !status(of: id).isBusy, !Task.isCancelled else { return }
+        let transfer = UUID()
+        transfers[id] = transfer
+        defer {
+            if transfers[id] == transfer { transfers[id] = nil }
+        }
 
         guard allowMetered else {
             status[id] = .blockedByWifi
@@ -674,8 +749,8 @@ final class AutomixModelStore {
         // A verified archive whose compilation failed leaves the download done:
         // retry the compile instead of transferring the archive again.
         if id == .beatCoreML, spec.byteCount > 0,
-           sizeOnDisk(of: spec.fileName) == spec.byteCount,
-           records[spec.fileName]?.sha256 == spec.sha256 {
+           hashMatches(fileURL(for: spec), spec: spec) {
+            recordPinned(spec)
             status[id] = .verifying
             let destination = compiledDestination(previous: false)
             try? FileManager.default.removeItem(at: destination)
@@ -683,6 +758,7 @@ final class AutomixModelStore {
             switch await compileCoreMLArchiveAsync(fileURL(for: spec), to: destination) {
             case .installed:
                 guard compileEpochs[.beatCoreML, default: 0] == epoch else { return }
+                discardPrevious(for: spec)
                 status[id] = .installed
                 onChanged?()
             case .failed:
@@ -703,7 +779,7 @@ final class AutomixModelStore {
         if existing == spec.byteCount {
             status[id] = .verifying
             let outcome = await installVerified(part: part, spec: spec)
-            guard !discarded.contains(id) else { return }
+            guard transfers[id] == transfer else { return }
             status[id] = outcome
             if case .installed = outcome { onChanged?() }
             return
@@ -722,8 +798,9 @@ final class AutomixModelStore {
             part: part,
             append: existing > 0,
             initial: existing,
+            limit: spec.byteCount,
             onProgress: { [weak self] reached in
-                Task { @MainActor in self?.noteProgress(id, bytes: reached) }
+                Task { @MainActor in self?.noteProgress(id, transfer: transfer, bytes: reached) }
             }
         )
         let session = Self.makeSession(delegate: delegate)
@@ -740,21 +817,22 @@ final class AutomixModelStore {
                 task.cancel()
             }
 
+            guard transfers[id] == transfer else { return }
             status[id] = .verifying
             let outcome = await installVerified(part: part, spec: spec)
-            guard !discarded.contains(id) else { return }
+            guard transfers[id] == transfer else { return }
             status[id] = outcome
             if case .installed = outcome { onChanged?() }
         } catch is CancellationError {
-            guard !discarded.contains(id) else { return }
+            guard transfers[id] == transfer else { return }
             let reached = sizeOnDisk(of: spec.fileName + ".part")
             status[id] = reached > 0 ? .paused(reached) : .notInstalled
         } catch let error as URLError where error.code == .cancelled {
-            guard !discarded.contains(id) else { return }
+            guard transfers[id] == transfer else { return }
             let reached = sizeOnDisk(of: spec.fileName + ".part")
             status[id] = reached > 0 ? .paused(reached) : .notInstalled
         } catch {
-            guard !discarded.contains(id) else { return }
+            guard transfers[id] == transfer else { return }
             let reached = sizeOnDisk(of: spec.fileName + ".part")
             status[id] = .failed(
                 reached > 0
@@ -765,7 +843,7 @@ final class AutomixModelStore {
     }
 
     func cancel(_ id: ModelID) {
-        tasks[id]?.cancel()
+        tasks[id]?.task.cancel()
         tasks[id] = nil
     }
 
@@ -777,9 +855,7 @@ final class AutomixModelStore {
 
     /// Delete the installed graph (and any partial transfer) for one model.
     func remove(_ id: ModelID) {
-        // Marked before cancelling: the task winding down must not write a status
-        // over the removal once it notices, and `discarded` is what tells it so.
-        discarded.insert(id)
+        transfers[id] = nil
         cancel(id)
         let spec = spec(id)
         try? FileManager.default.removeItem(at: fileURL(for: spec))
@@ -797,9 +873,10 @@ final class AutomixModelStore {
             compiles[compiledDestination(previous: true).path] = nil
             try? FileManager.default.removeItem(at: compiledDestination(previous: false))
             try? FileManager.default.removeItem(at: compiledDestination(previous: true))
-            records[previousName(for: spec)] = nil
         }
+        records[previousName(for: spec)] = nil
         records[spec.fileName] = nil
+        checkedFiles.removeAll()
         saveRecords()
         status[id] = .notInstalled
         onChanged?()
@@ -809,28 +886,28 @@ final class AutomixModelStore {
     /// been removed, so nothing downstream should be pointed at it.
     @discardableResult
     func verify(_ id: ModelID) async -> Bool {
+        guard !status(of: id).isBusy else { return false }
+        checkedFiles.removeAll()
         let spec = spec(id)
         let file = fileURL(for: spec)
         guard FileManager.default.fileExists(atPath: file.path) else {
-            let hasPrevious = isUsingPreviousGraph(id)
+            let hasPrevious = verifiedPrevious(for: spec) != nil
             status[id] = hasPrevious ? .outdated : .notInstalled
+            if !hasPrevious {
+                records[previousName(for: spec)] = nil
+                saveRecords()
+            }
+            onChanged?()
             return hasPrevious
         }
         status[id] = .verifying
-        if sizeOnDisk(of: spec.fileName) == spec.byteCount, hashMatches(file, spec: spec) {
-            records[spec.fileName] = Record(sha256: spec.sha256, bytes: spec.byteCount, installedAt: Date())
-            saveRecords()
-            // The pinned graph is verified; a fallback, if any, is dead weight.
-            try? FileManager.default.removeItem(
-                at: directory.appendingPathComponent(previousName(for: spec), isDirectory: false)
-            )
-            records[previousName(for: spec)] = nil
+        if hashMatches(file, spec: spec) {
+            recordPinned(spec)
             if id == .beatCoreML, compiledModelURL(previous: false) == nil {
                 let epoch = compileEpochs[.beatCoreML, default: 0]
                 switch await compileCoreMLArchiveAsync(file, to: compiledDestination(previous: false)) {
                 case .installed:
                     guard compileEpochs[.beatCoreML, default: 0] == epoch else { return false }
-                    try? FileManager.default.removeItem(at: compiledDestination(previous: true))
                 case .failed:
                     guard compileEpochs[.beatCoreML, default: 0] == epoch else { return false }
                     status[id] = .failed("The beat model could not be prepared for Core ML.")
@@ -839,7 +916,9 @@ final class AutomixModelStore {
                     return false
                 }
             }
+            discardPrevious(for: spec)
             status[id] = .installed
+            onChanged?()
             return true
         }
         try? FileManager.default.removeItem(at: file)
@@ -861,8 +940,8 @@ final class AutomixModelStore {
 
     // MARK: - Progress
 
-    fileprivate func noteProgress(_ id: ModelID, bytes: Int64) {
-        guard status(of: id).isBusy else { return }
+    private func noteProgress(_ id: ModelID, transfer: UUID, bytes: Int64) {
+        guard transfers[id] == transfer, case .downloading = status(of: id) else { return }
         let total = spec(id).byteCount
         guard total > 0 else { return }
         status[id] = .downloading(min(1, max(0, Double(bytes) / Double(total))))
@@ -882,6 +961,44 @@ final class AutomixModelStore {
     /// the current graph hashes correctly.
     private func previousName(for spec: ModelSpec) -> String {
         spec.fileName + ".prev"
+    }
+
+    private func previousURL(for spec: ModelSpec) -> URL {
+        directory.appendingPathComponent(previousName(for: spec), isDirectory: false)
+    }
+
+    private func verifiedPrevious(for spec: ModelSpec) -> Record? {
+        guard let record = records[previousName(for: spec)] else { return nil }
+        // Old Core ML receipts were sometimes synthesized from an unknown
+        // archive itself. Such receipts only qualify with an independent pin.
+        if spec.id == .beatCoreML, record.parkedFromManifest != true {
+            let known = ModelSpec.beatCoreML
+            guard (record.sha256 == known.sha256 && record.bytes == known.byteCount)
+                || (record.sha256 == spec.sha256 && record.bytes == spec.byteCount)
+            else { return nil }
+        }
+        return hashMatches(previousURL(for: spec), record: record) ? record : nil
+    }
+
+    private func recordPinned(_ spec: ModelSpec) {
+        if let existing = records[spec.fileName],
+           existing.sha256 == spec.sha256, existing.bytes == spec.byteCount { return }
+        records[spec.fileName] = Record(sha256: spec.sha256, bytes: spec.byteCount, installedAt: Date())
+        saveRecords()
+    }
+
+    /// Keep the last working accelerator through both download and compilation.
+    @discardableResult
+    private func discardPrevious(for spec: ModelSpec) -> Bool {
+        let previous = previousURL(for: spec)
+        let name = previousName(for: spec)
+        let changed = records[name] != nil || FileManager.default.fileExists(atPath: previous.path)
+        try? FileManager.default.removeItem(at: previous)
+        if spec.id == .beatCoreML {
+            try? FileManager.default.removeItem(at: compiledDestination(previous: true))
+        }
+        if records.removeValue(forKey: name) != nil { saveRecords() }
+        return changed
     }
 
     /// The vocals graph this store used to download (113 MB, UMX-L). It is gone:
@@ -964,15 +1081,10 @@ final class AutomixModelStore {
         } catch {
             return .failed(error.localizedDescription)
         }
-        // Only now is the fallback spent: the verified pinned graph is in place.
-        try? FileManager.default.removeItem(
-            at: directory.appendingPathComponent(previousName(for: spec), isDirectory: false)
-        )
-        records[previousName(for: spec)] = nil
+        recordPinned(spec)
         if spec.id == .beatCoreML {
             // The archive is verified, but the planner needs the compiled
             // bundle. Rebuild it here so an install is usable in this session.
-            try? FileManager.default.removeItem(at: compiledDestination(previous: true))
             let epoch = compileEpochs[.beatCoreML, default: 0]
             switch await compileCoreMLArchiveAsync(destination, to: compiledDestination(previous: false)) {
             case .installed:
@@ -983,30 +1095,74 @@ final class AutomixModelStore {
                 return .notInstalled
             case .failed:
                 guard compileEpochs[.beatCoreML, default: 0] == epoch else { return .notInstalled }
-                records[spec.fileName] = Record(sha256: spec.sha256, bytes: spec.byteCount, installedAt: Date())
-                saveRecords()
                 return .failed("The beat model downloaded but could not be prepared for Core ML.")
             }
         }
-        records[spec.fileName] = Record(sha256: spec.sha256, bytes: spec.byteCount, installedAt: Date())
-        saveRecords()
+        discardPrevious(for: spec)
         return .installed
     }
 
     private func hashMatches(_ url: URL, spec: ModelSpec) -> Bool {
-        hashMatches(url, sha256: spec.sha256)
+        spec.byteCount > 0 && checkedHash(of: url, size: spec.byteCount) == spec.sha256
     }
 
-    private func hashMatches(_ url: URL, sha256 expected: String) -> Bool {
-        hash(of: url) == expected
+    private func hashMatches(_ url: URL, record: Record) -> Bool {
+        record.bytes > 0 && checkedHash(of: url, size: record.bytes) == record.sha256
     }
 
-    private func hash(of url: URL) -> String {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return "" }
+    /// A full install is about 65 MB. Read the graphs off the main actor at
+    /// launch. Each lookup checks the file identity again after this await.
+    private func checkModelFiles() async {
+        let candidates = ModelID.allCases.flatMap { id -> [(URL, [Int64])] in
+            let spec = spec(id)
+            let current = records[spec.fileName]?.bytes ?? 0
+            let previous = records[previousName(for: spec)]?.bytes ?? 0
+            return [
+                (fileURL(for: spec), [spec.byteCount, current]),
+                (previousURL(for: spec), [spec.byteCount, previous, current]),
+                (partURL(for: spec), [spec.byteCount])
+            ]
+        }
+        checkedFiles = await Task.detached(priority: .utility) {
+            var checked: [String: (stamp: FileStamp, sha256: String)] = [:]
+            for (url, sizes) in candidates {
+                guard let stamp = Self.fileStamp(url), stamp.size > 0, sizes.contains(stamp.size),
+                      let digest = Self.hash(of: url), Self.fileStamp(url) == stamp else { continue }
+                checked[url.path] = (stamp, digest)
+            }
+            return checked
+        }.value
+    }
+
+    private nonisolated static func fileStamp(_ url: URL) -> FileStamp? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let device = attrs[.systemNumber] as? NSNumber,
+              let inode = attrs[.systemFileNumber] as? NSNumber,
+              let size = attrs[.size] as? NSNumber,
+              let modified = attrs[.modificationDate] as? Date else { return nil }
+        return FileStamp(device: device.uint64Value, inode: inode.uint64Value,
+                         size: size.int64Value, modified: modified)
+    }
+
+    private func checkedHash(of url: URL, size: Int64? = nil) -> String? {
+        guard let stamp = Self.fileStamp(url), size == nil || size == stamp.size else { return nil }
+        if let cached = checkedFiles[url.path], stamp == cached.stamp { return cached.sha256 }
+        guard let digest = Self.hash(of: url), Self.fileStamp(url) == stamp else { return nil }
+        checkedFiles[url.path] = (stamp, digest)
+        return digest
+    }
+
+    private nonisolated static func hash(of url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         var hasher = SHA256()
-        while let chunk = try? handle.read(upToCount: 4 * 1024 * 1024), !chunk.isEmpty {
-            hasher.update(data: chunk)
+        do {
+            while let chunk = try handle.read(upToCount: 4 * 1024 * 1024), !chunk.isEmpty {
+                hasher.update(data: chunk)
+            }
+        } catch {
+            return nil
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
@@ -1027,7 +1183,8 @@ final class AutomixModelStore {
                 throw AutomixModelError.noModelInArchive
             }
             let compiled = try MLModel.compileModel(at: package)
-            defer { try? FileManager.default.removeItem(at: compiled.deletingLastPathComponent()) }
+            // Only the returned bundle belongs to this invocation.
+            defer { try? FileManager.default.removeItem(at: compiled) }
             try moveIntoPlace(compiled, destination)
             return true
         } catch {
@@ -1161,10 +1318,13 @@ enum AutomixModelError: LocalizedError {
 /// The response decides the file's fate: `206` appends to what is already there, and
 /// `200` — a server that ignored the range — means the bytes on disk are the wrong
 /// bytes and the file starts again from zero.
-private final class PartWriter: NSObject, URLSessionDataDelegate {
+// The delegate queue serializes file I/O. The lock also protects state shared
+// with the task attaching its continuation outside that queue.
+private final class PartWriter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let part: URL
     private let append: Bool
-    private let onProgress: (Int64) -> Void
+    private let limit: Int64
+    private let onProgress: @Sendable (Int64) -> Void
 
     private let lock = NSLock()
     private var handle: FileHandle?
@@ -1174,10 +1334,12 @@ private final class PartWriter: NSObject, URLSessionDataDelegate {
     private var continuation: CheckedContinuation<Void, Error>?
     private var finished: Result<Void, Error>?
 
-    init(part: URL, append: Bool, initial: Int64, onProgress: @escaping (Int64) -> Void) {
+    init(part: URL, append: Bool, initial: Int64, limit: Int64,
+         onProgress: @escaping @Sendable (Int64) -> Void) {
         self.part = part
         self.append = append
         self.base = initial
+        self.limit = limit
         self.onProgress = onProgress
     }
 
@@ -1236,6 +1398,15 @@ private final class PartWriter: NSObject, URLSessionDataDelegate {
             finish(.success(()))
             return
         }
+        // Reject a known oversized body before truncating a valid resume file.
+        // Chunked responses are bounded again immediately before every write.
+        let remaining = code == 200 ? limit : limit - base
+        guard response.expectedContentLength <= remaining else {
+            lock.unlock()
+            finish(.failure(URLError(.dataLengthExceedsMaximum)))
+            completionHandler(.cancel)
+            return
+        }
         if code == 200 {
             // A full body where a range was asked for: start the file over.
             base = 0
@@ -1244,13 +1415,25 @@ private final class PartWriter: NSObject, URLSessionDataDelegate {
         } else {
             openHandle(truncate: !append)
         }
+        let ready = handle != nil
         lock.unlock()
 
+        guard ready else {
+            finish(.failure(URLError(.cannotOpenFile)))
+            completionHandler(.cancel)
+            return
+        }
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.lock()
+        guard Int64(data.count) <= limit - base - written else {
+            lock.unlock()
+            finish(.failure(URLError(.dataLengthExceedsMaximum)))
+            dataTask.cancel()
+            return
+        }
         let target = handle
         written += Int64(data.count)
         let reached = base + written
@@ -1261,6 +1444,7 @@ private final class PartWriter: NSObject, URLSessionDataDelegate {
             try target.write(contentsOf: data)
         } catch {
             finish(.failure(error))
+            dataTask.cancel()
             return
         }
         onProgress(reached)
@@ -1279,13 +1463,18 @@ private final class PartWriter: NSObject, URLSessionDataDelegate {
     private func openHandle(truncate: Bool) {
         guard !opened else { return }
         opened = true
+        if let attributes = try? FileManager.default.attributesOfItem(atPath: part.path),
+           attributes[.type] as? FileAttributeType != .typeRegular { return }
         if truncate {
-            FileManager.default.createFile(atPath: part.path, contents: nil)
+            guard FileManager.default.createFile(atPath: part.path, contents: nil) else { return }
             base = 0
         }
         guard let file = try? FileHandle(forWritingTo: part) else { return }
         if !truncate {
-            _ = try? file.seekToEnd()
+            guard (try? file.seekToEnd()) == UInt64(base) else {
+                try? file.close()
+                return
+            }
         }
         handle = file
     }

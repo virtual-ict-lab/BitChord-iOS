@@ -36,7 +36,9 @@ kotlin {
             implementation("io.ktor:ktor-serialization-kotlinx-json:3.5.2")
             implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
             implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
-            implementation("com.rickclephas.kmp:kmp-nativecoroutines-core:1.0.5")
+            implementation("com.rickclephas.kmp:kmp-nativecoroutines-core:1.0.8")
+            // Legacy, user-approved modules only. This release supports evaluation deadlines.
+            implementation("io.github.dokar3:quickjs-kt:1.1.4")
             // sqldelight: add only if upstream Room usage is confirmed (spec §1.1).
         }
 

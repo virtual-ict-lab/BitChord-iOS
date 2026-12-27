@@ -133,7 +133,7 @@ object TtmlLyrics {
 
     internal fun time(value: String?): Long? {
         val raw = value?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        if (raw.endsWith("ms")) return raw.dropLast(2).toDoubleOrNull()?.toLong()
+        if (raw.endsWith("ms")) return raw.dropLast(2).toDoubleOrNull()?.validMilliseconds()
         val stripped = raw.removeSuffix("s")
         val parts = stripped.split(':')
         val seconds = when (parts.size) {
@@ -146,8 +146,13 @@ object TtmlLyrics {
             }
             else -> null
         } ?: return null
-        return (seconds * 1000).toLong()
+        return (seconds * 1000).validMilliseconds()
     }
+
+    // Reject invalid provider stamps before Double.toLong silently turns
+    // NaN into zero or saturates large values that overflow the word tail.
+    private fun Double.validMilliseconds(): Long? =
+        takeIf { it >= 0.0 && it < Long.MAX_VALUE.toDouble() }?.toLong()
 
     private fun decode(text: String): String = EnhancedLrc.decodeEntities(text)
 }

@@ -50,7 +50,7 @@ check("the position converts from milliseconds", payload.positionSeconds == 90.5
 
 // A paused track must arrive paused: the flag is part of the payload rather than
 // something the receiver infers from a missing position.
-let paused = PlaybackHandoffPayload(videoId: "abc123", title: "T", artist: "A", positionMs: 0, isPlaying: false)
+let paused = PlaybackHandoffPayload(videoId: "abc1234_-56", title: "T", artist: "A", positionMs: 0, isPlaying: false)
 check("a paused payload keeps its flag", PlaybackHandoffPayload(userInfo: paused.userInfo) == paused)
 
 // A negative position is clamped where the payload is made, so the receiver
@@ -82,6 +82,15 @@ check(
 
 // An older or newer sender: this build writes one version and understands one.
 let json = (info["payload"] as? String) ?? ""
+for id in ["local/path1", "https://example.invalid/file", "abc123"] {
+    let item = PlaybackHandoffPayload(videoId: id, title: "T", artist: "A", positionMs: 0, isPlaying: false)
+    check("non-catalogue activity cannot leave this device", item.userInfo.isEmpty)
+    let changed = json.replacingOccurrences(of: payload.videoId, with: id)
+    check("non-catalogue activity cannot start playback", PlaybackHandoffPayload(userInfo: ["payload": changed]) == nil)
+}
+check("non-finite time is safe", PlaybackHandoffPayload.positionMilliseconds(.nan) == 0)
+check("large time is bounded", PlaybackHandoffPayload.positionMilliseconds(.greatestFiniteMagnitude) == Int(Int32.max))
+check("oversized activity is rejected", PlaybackHandoffPayload(userInfo: ["payload": json + String(repeating: " ", count: 65536)]) == nil)
 let future = json.replacingOccurrences(of: "\"version\":1", with: "\"version\":2")
 check("a payload from a newer schema is ignored", PlaybackHandoffPayload(userInfo: ["payload": future]) == nil,
       "version 2")

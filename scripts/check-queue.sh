@@ -1,13 +1,19 @@
 #!/bin/bash
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-bin="$(mktemp -d)/queue-verify"
-xcrun swiftc -module-cache-path /tmp/bitchord-swift-module-cache -o "$bin" \
+verification_dir="$(mktemp -d)" || exit 2
+trap 'rm -rf -- "$verification_dir"' EXIT
+bin="$verification_dir/queue-verify"
+compiler=(swiftc)
+if command -v xcrun >/dev/null 2>&1; then compiler=(xcrun swiftc); fi
+"${compiler[@]}" -module-cache-path "$verification_dir/modules" -o "$bin" \
   "$repo/AppleApp/Sources/PlaybackSession/QueueEntry.swift" \
   "$repo/AppleApp/Sources/PlaybackSession/PlaybackQueuePolicy.swift" \
   "$repo/AppleApp/Sources/PlaybackSession/PlaybackQueueWindow.swift" \
   "$repo/AppleApp/Sources/PlaybackSession/LastPlayed.swift" \
   "$repo/scripts/queue-verify/main.swift"
+source "$repo/scripts/verification-home.sh"
+prepare_verification_home "$verification_dir"
 "$bin"
 python3 - "$repo" <<'PY'
 from pathlib import Path
@@ -25,7 +31,11 @@ checks = {
     "played rows are trimmed while previous can rematerialize canonical rows": "queue.removeFirst(removeCount)" in queue and "prependPreviousContextEntry()" in transport,
     "playback owns continuation retries at 2, 5 and 15 seconds": "for (attempt, delay) in [0, 2, 5, 15].enumerated()" in queue,
     "page cancels its request and mirrors the controller snapshot": "loadMoreTask?.cancel()" in detail and "mirrorPlaybackContext()" in detail and "controller.playbackContextRevision" in detail,
-    "page stops requesting more after playback takes ownership": "controller.ownsPlaybackContextWindow(browseId)" in detail and "guard !loadingMore, !playbackOwnsPaging" in detail,
+    "page respects playback ownership before scheduling and after receiving a page": all(guard in detail for guard in (
+        "page?.playlistOwned != true && controller.ownsPlaybackContextWindow(browseId)",
+        "guard !playbackOwnsPaging, loadMoreTask == nil",
+        "pageRequestID == request, !playbackOwnsPaging, var page",
+    )),
     "window state is separate from transition switch functions": "contextWindowEntries" in controller and "func maintainContextWindow()" in queue,
     "cold restore keeps canonical and ordered context plus continuation cursors": all(key in snapshot for key in ["contextEntries", "orderedContextEntries", "contextContinuation", "contextCursor", "contextBaseIndex"]),
 }

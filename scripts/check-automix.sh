@@ -2,7 +2,7 @@
 # AutoMix: the planner's rules, and the scorecard over the owner's real pairs.
 #
 # The rule cases are Rust tests. The scorecard reads the app's own stream cache
-# (read-only, titles only) and plans twelve pairs through the same entry the app
+# (read-only, numbered by default) and plans 50 pairs through the same entry the app
 # calls, so it measures the planner on real audio rather than on fixtures.
 #
 # The corpus half runs in --release: the beat and vocal models are ONNX graphs,
@@ -11,94 +11,90 @@
 #
 # Run: scripts/check-automix.sh            (corpus at the default cache path)
 #      AUTOMIX_CORPUS=/path scripts/check-automix.sh
+# Set AUTOMIX_SHOW_TITLES=1 for local troubleshooting only.
 set -uo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/.." && pwd)"
 cd "$repo/native-core" || exit 2
 
-cargo test --lib analyzer::plan::tests::effect_earned_only_for_a_real_clash || exit 1
-cargo test --lib analyzer::plan::tests::a_five_percent_gap_keeps_the_analysed_blend || exit 1
-cargo test --lib analyzer::plan::tests::a_true_beatmatch_still_blends || exit 1
-cargo test --lib analyzer::plan::tests::mismatched_tempos_get_a_dj_technique_not_a_fade || exit 1
-cargo test --lib analyzer::plan::tests::a_spent_effect_budget_keeps_the_blend || exit 1
-# E-2: a cold ending keeps its phrase and holds the final chord at unity.
-cargo test --lib analyzer::plan::tests::pair_five_keeps_its_phrase_and_holds_the_final_chord || exit 1
-cargo test --lib analyzer::plan::tests::a_cold_ending_keeps_its_effect_inside_the_decay || exit 1
+# Cargo succeeds even when a filter matches no tests. Pass complete paths,
+# then require a pass for each one before reporting a successful check.
+cases=(
+  analyzer::plan::tests::techniques::effect_earned_only_for_a_real_clash
+  analyzer::plan::tests::tempo::a_five_percent_gap_keeps_the_analysed_blend
+  analyzer::plan::tests::tempo::a_true_beatmatch_still_blends
+  analyzer::plan::tests::techniques::mismatched_tempos_get_a_dj_technique_not_a_fade
+  analyzer::plan::tests::techniques::a_spent_effect_budget_keeps_the_blend
+  analyzer::plan::tests::edges::pair_five_keeps_its_phrase_and_holds_the_final_chord
+  analyzer::plan::tests::edges::a_cold_ending_keeps_its_effect_inside_the_decay
+  mixer::tests::blends::mix_into_ramps_between_chunk_targets
+  mixer::tests::blends::every_style_has_no_hole_at_the_handover
+  mixer::tests::blends::a_cold_ending_holds_the_chord_at_unity
+  mixer::tests::blends::a_cold_ending_renders_flat_through_its_chord
+  mixer::tests::blends::a_transition_match_is_settled_before_the_first_audible_frame
+  mixer::tests::blends::a_correlated_dj_blend_does_not_bump_at_the_midpoint
+)
+result="$(cargo test --locked --lib -- --exact --show-output --test-threads=1 --format=pretty "${cases[@]}" 2>&1)" || {
+  printf '%s\n' "$result" | tail -35
+  exit 1
+}
+for name in "${cases[@]}"; do
+  if ! grep -Fxq "test $name ... ok" <<< "$result"; then
+    echo "FAIL missing Automix test: $name" >&2
+    exit 1
+  fi
+done
+echo "ok   ${#cases[@]} planner and rendered transition checks"
+grep -E '^(EchoOut|LoopRoll|ReverbWash|DropCut|EqualPower|DjBlend|DjFilter|ColdEnd):|^DjBlend correlated:' <<< "$result" || true
 
-# B: the rendered handover. Every style is mixed through the production gain
-# curves, the arm-time prime and the real effect, and the floor is checked in
-# numbers rather than left to a listen.
-ramp="$(cargo test --lib mixer::tests::mix_into_ramps_between_chunk_targets 2>&1)" || {
-  echo "$ramp" | tail -20
+regions="$(cargo test --locked --lib playback_regions::tests:: -- --format=pretty 2>&1)" || {
+  printf '%s\n' "$regions" | tail -20
   exit 1
 }
-echo "ok   the fade gain walks between chunk targets, no step"
-handover="$(cargo test --lib mixer::tests::every_style_has_no_hole_at_the_handover -- --nocapture 2>&1)" || {
-  echo "$handover" | tail -30
+if ! grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' <<< "$regions"; then
+  echo "FAIL no complete playback region test run" >&2
   exit 1
-}
-echo "$handover" | grep -E '^(EchoOut|LoopRoll|ReverbWash|DropCut|EqualPower|DjBlend|DjFilter):'
-echo "ok   every style holds the +/−200 ms floor and the 3 s level"
-
-# E-2: the cold-ending hold, rendered through the production gain curves. The
-# chord has to be struck at unity and the incoming has to be under it, not a
-# +3 dB bump.
-cold="$(cargo test --lib mixer::tests::a_cold_ending -- --nocapture 2>&1)" || {
-  echo "$cold" | tail -30
-  exit 1
-}
-echo "$cold" | grep -E '^ColdEnd:'
-echo "ok   a cold ending holds its chord at unity with the incoming underneath"
-
-# G: the match is applied before the incoming's first audible frame, and a
-# correlated DjBlend (same kicks, independent noise) keeps the 3 s gate.
-match="$(cargo test --lib mixer::tests::a_transition_match_is_settled -- --nocapture 2>&1)" || {
-  echo "$match" | tail -20
-  exit 1
-}
-echo "ok   the transition match is settled before the first audible frame"
-correlated="$(cargo test --lib mixer::tests::a_correlated_dj_blend -- --nocapture 2>&1)" || {
-  echo "$correlated" | tail -25
-  exit 1
-}
-echo "$correlated" | grep -E '^DjBlend correlated:'
-echo "ok   a correlated DjBlend stays inside the 3 s level gate"
-
-# C: the edge detector reads the recording's own level, not digital silence.
-regions="$(cargo test --lib playback_regions::tests 2>&1)" || {
-  echo "$regions" | tail -20
-  exit 1
-}
-echo "ok   edge detection trims a relative fade tail and keeps quiet music"
+fi
+echo "ok   $(grep -Fc 'test playback_regions::tests::' <<< "$regions") playback region checks"
 
 # The scorecard reads both graphs from native-core/fixtures/models by default.
 # Fill it with scripts/fetch-automix-models.sh; the test fails rather than
 # silently measuring the DSP fallback when either graph is absent.
 corpus="${AUTOMIX_CORPUS:-$HOME/Library/Caches/BitChord/audio}"
 if [ ! -d "$corpus" ]; then
-  echo "automix: plan-order checks passed; no corpus at $corpus"
+  echo "SKIP Automix real-pair checks: no corpus directory"
   exit 0
 fi
 
 out="$(AUTOMIX_CORPUS="$corpus" RUST_LOG=native_core=info \
-  cargo test --release --lib automix_corpus_scorecard -- --ignored --nocapture 2>&1)" || {
-  echo "$out" | tail -20
+  cargo test --release --locked --lib -- --ignored --exact tests::automix_corpus_scorecard --nocapture --format=pretty 2>&1)" || {
+  echo "FAIL Automix real-pair checks. Verify both models and at least 51 regular M4A files." >&2
+  # Avoid exposing local paths and metadata from the decoder on a failed run.
   exit 1
 }
 
-echo "$out" | grep -E '^ *[0-9]+\. |^automix scorecard'
-summary="$(echo "$out" | grep '^automix scorecard: usable' | tail -1)"
-if [ -z "$summary" ]; then
-  echo "automix: the scorecard printed no summary"
+# Read only the numeric summaries produced by the pinned Rust test. A missing,
+# partial or changed result must never silently turn into a zero measurement.
+summary="$(grep '^automix scorecard: usable' <<< "$out")"
+summary_pattern='^automix scorecard: usable ([0-9]{1,2})/50, median fade ([0-9]+[.][0-9]{2})s, effects ([0-9]{1,2})/50, min fade ([0-9]+[.][0-9]{2})s, min non-DropCut fade ([0-9]+[.][0-9]{2})s, bridged ([0-9]{1,2})/50$'
+if ! grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' <<< "$out" ||
+   ! [[ "$summary" =~ $summary_pattern ]]; then
+  echo "FAIL missing or invalid 50-pair scorecard" >&2
   exit 1
 fi
-median="$(echo "$summary" | sed -E 's/.*median fade ([0-9.]+)s.*/\1/')"
-effects="$(echo "$summary" | sed -E 's/.*effects ([0-9]+)\/([0-9]+).*/\1/')"
-pairs="$(echo "$summary" | sed -E 's/.*effects ([0-9]+)\/([0-9]+).*/\2/')"
-minfade="$(echo "$summary" | sed -E 's/.*min fade ([0-9.]+)s.*/\1/')"
-min_nondropcut="$(echo "$summary" | sed -E 's/.*min non-DropCut fade ([0-9.]+)s.*/\1/')"
-bridged="$(echo "$summary" | sed -E 's/.*bridged ([0-9]+)\/([0-9]+).*/\1/')"
+pairs=50
+usable=$((10#${BASH_REMATCH[1]}))
+median="${BASH_REMATCH[2]}"
+effects=$((10#${BASH_REMATCH[3]}))
+minfade="${BASH_REMATCH[4]}"
+min_nondropcut="${BASH_REMATCH[5]}"
+bridged=$((10#${BASH_REMATCH[6]}))
+if (( usable > pairs || effects > pairs || bridged > pairs )); then
+  echo "FAIL impossible pair counts" >&2
+  exit 1
+fi
+grep -E '^ *[0-9]+\. |^automix scorecard' <<< "$out"
 
 fail=0
 # Enforced: freshness. At most three transitions in four use an effect (the
@@ -114,14 +110,15 @@ fi
 
 # Enforced: E. A final chord is never faded through on a handover that lands on
 # the record's ending, and no mix-out discards more than the 12 s cap.
-edges_line="$(echo "$out" | grep '^automix edges:' | tail -1)"
-if [ -z "$edges_line" ]; then
-  echo "FAIL the scorecard printed no edge line"
+edges_line="$(grep '^automix edges:' <<< "$out")"
+edges_pattern='^automix edges: discarded out median [0-9]+[.][0-9]s max ([0-9]+[.][0-9])s, in median [0-9]+[.][0-9]s max ([0-9]+[.][0-9])s, cold endings [0-9]+, clipped final chords ([0-9]+)$'
+if ! [[ "$edges_line" =~ $edges_pattern ]]; then
+  echo "FAIL missing or invalid edge measurements"
   fail=1
 else
-  clipped="$(echo "$edges_line" | sed -E 's/.*clipped final chords ([0-9]+).*/\1/')"
-  max_out="$(echo "$edges_line" | sed -E 's/.*discarded out median [0-9.]+s max ([0-9.]+)s.*/\1/')"
-  max_in="$(echo "$edges_line" | sed -E 's/.*in median [0-9.]+s max ([0-9.]+)s.*/\1/')"
+  max_out="${BASH_REMATCH[1]}"
+  max_in="${BASH_REMATCH[2]}"
+  clipped="${BASH_REMATCH[3]}"
   if [ "$clipped" = "0" ]; then
     echo "ok   no final chord is faded through — $edges_line"
   else

@@ -6,6 +6,9 @@ object Http {
     data class Response(val status: Int, val body: ByteArray?, val retryAfter: String? = null)
     var urls = mutableListOf<String>()
 
+    suspend fun getText(url: String, headers: Map<String, String>): String =
+        error("The offline formatter test never signs in")
+
     suspend fun postBytes(url: String, body: ByteArray, contentType: String,
                           headers: Map<String, String>, timeoutMillis: Long): Response {
         require(url == "https://discord.com/api/v9/applications/1411019391843172514/external-assets")

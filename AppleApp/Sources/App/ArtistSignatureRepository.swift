@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 struct ArtistSignature: Equatable, Sendable {
     let artistName: String
@@ -34,11 +37,14 @@ actor ArtistSignatureRepository {
 
         var request = URLRequest(url: url)
         request.setValue("BitChord/1.0 (artist signature lookup)", forHTTPHeaderField: "User-Agent")
-        guard case let (data, response)? = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return .failed }
+        guard let data = try? await GuardedHTTP.shared.data(for: request, maxBytes: 2 * 1024 * 1024) else {
+            return .failed
+        }
         let result = Self.parseResponse(data, requestedArtist: name)
         guard result != .failed else { return .failed }
         cache[key] = result
+        // Another lookup can have completed while this actor was suspended.
+        recency.removeAll { $0 == key }
         recency.append(key)
         if recency.count > Self.cacheLimit {
             cache.removeValue(forKey: recency.removeFirst())
@@ -46,12 +52,27 @@ actor ArtistSignatureRepository {
         return result
     }
 
+    private static func webComponents(_ raw: String) -> URLComponents? {
+        guard raw.utf8.count <= 8192, !raw.contains("\\"),
+              raw.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+              let components = URLComponents(string: raw),
+              ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
+              components.host?.isEmpty == false, components.user == nil, components.password == nil,
+              components.fragment == nil, (1...65535).contains(components.port ?? 443) else { return nil }
+        return components
+    }
+
     static func requestURL(artistName: String, endpointOverride: String) -> URL? {
         let raw = endpointOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard var components = URLComponents(string: raw.isEmpty ? defaultEndpoint : raw),
-              let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
-              components.host != nil else { return nil }
+        guard var components = webComponents(raw.isEmpty ? defaultEndpoint : raw) else { return nil }
         var query = components.queryItems ?? []
+        // The detail page can still see a legacy UserDefaults value before
+        // the shared settings store has migrated it. Apply the same boundary.
+        guard !query.contains(where: { item in
+            let key = item.name.lowercased().filter { $0.isLetter || $0.isNumber }
+            return ["key", "auth", "authorization", "password", "passwd", "session", "sessionid", "sig"].contains(key)
+                || ["token", "apikey", "secret", "signature", "credential"].contains(where: { key.hasSuffix($0) })
+        }) else { return nil }
         let values = [
             "action": "query",
             "generator": "search",
@@ -88,8 +109,7 @@ actor ArtistSignatureRepository {
                   title.lowercased().hasSuffix(".svg") || title.lowercased().hasSuffix(".png") || title.lowercased().hasSuffix(".jpg") || title.lowercased().hasSuffix(".jpeg"),
                   let imageInfo = (page["imageinfo"] as? [[String: Any]])?.first,
                   let rawURL = imageInfo["thumburl"] as? String,
-                  let imageURL = URL(string: rawURL),
-                  ["http", "https"].contains(imageURL.scheme?.lowercased() ?? "") else { return nil }
+                  let imageURL = webComponents(rawURL)?.url else { return nil }
             let searchableTitle = normalize(title)
             guard searchableTitle.contains(artist), searchableTitle.contains("signature") || searchableTitle.contains("autograph") else { return nil }
             let mime = (imageInfo["mime"] as? String)?.lowercased() ?? ""

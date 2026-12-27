@@ -50,6 +50,14 @@ enum VideoSyncPolicy {
         let drift = engineSeconds - videoSeconds
         let canSeek = secondsSinceSeek >= seekCooldownSeconds
 
+        // A negative alignment offset can put the song before the first
+        // picture. Hold frame zero instead of replaying and re-seeking it.
+        if engineSeconds < 0 {
+            if videoRate != 0 { return .pause }
+            if abs(videoSeconds) > seekDriftSeconds && canSeek { return .seek(seconds: 0) }
+            return .none
+        }
+
         if !enginePlaying {
             // Stop the picture first; the next tick can move it to a scrubbed
             // position once it is actually still.
@@ -60,6 +68,7 @@ enum VideoSyncPolicy {
             return .none
         }
 
+        let rate = engineRate.isFinite && engineRate > 0 ? min(engineRate, 2) : 1
         if abs(drift) > seekDriftSeconds && canSeek {
             // A seek on a streamed picture takes a few hundred milliseconds,
             // and the engine keeps moving while it does. Landing where the
@@ -67,11 +76,11 @@ enum VideoSyncPolicy {
             // which is past the threshold again: the picture then seeks
             // forever and shows one frame per seek. Aim where the engine will
             // be when the seek lands.
-            let rate = engineRate.isFinite && engineRate > 0 ? engineRate : 1
-            return .seek(seconds: max(0, engineSeconds + max(0, seekLead) * rate))
+            let lead = seekLead.isFinite ? min(2, max(0, seekLead)) : 0
+            return .seek(seconds: engineSeconds + lead * rate)
         }
 
-        let base = engineRate.isFinite && engineRate > 0 ? Float(engineRate) : 1
+        let base = Float(rate)
         let rawNudge = abs(drift) <= ignoreDriftSeconds ? 0 : Float(drift * nudgeGain)
         let nudge = min(max(rawNudge, -maxRateNudge), maxRateNudge)
         let target = min(max(base + nudge, 0.1), 2.0)

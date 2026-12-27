@@ -73,7 +73,7 @@ jobs:
           path: |
             AppleApp/Frameworks
             AppleApp/Generated
-          key: apple-frameworks-v1-${{ steps.toolchain.outputs.hash }}-${{ inputs.check_background_audio }}-${{ hashFiles('native-core/**', 'shared/**', 'gradle/**', 'gradlew', '*.gradle.kts', 'gradle.properties', 'scripts/build-*.sh') }}
+          key: apple-frameworks-v1-${{ steps.toolchain.outputs.hash }}-${{ inputs.check_background_audio }}-${{ hashFiles('native-core/**', 'shared/**', 'vendor/innertubex/**', 'gradle/**', 'gradlew', '*.gradle.kts', 'gradle.properties', 'scripts/build-*.sh') }}
       - name: Build prerequisites
         if: inputs.build_ipa || inputs.check_background_audio
         run: |
@@ -127,6 +127,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Check live queue edits on macOS
+        id: queue_runtime
         if: inputs.build_ipa && inputs.check_queue_runtime
         timeout-minutes: 20
         run: |
@@ -135,12 +136,10 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/queue-debug" CODE_SIGNING_ALLOWED=NO build
           bash scripts/check-queue-runtime.sh "$RUNNER_TEMP/queue-debug/Build/Products/Debug/BitChord.app"
       - uses: actions/upload-artifact@v4
-        if: always() && inputs.build_ipa && inputs.check_queue_runtime
+        if: always() && inputs.build_ipa && inputs.check_queue_runtime && steps.queue_runtime.outputs.report != ''
         with:
           name: queue-runtime-${{ github.sha }}
-          path: |
-            /tmp/bitchord-queue-runtime.json
-            /tmp/bitchord-queue-runtime-last.log
+          path: ${{ steps.queue_runtime.outputs.report }}
           if-no-files-found: ignore
           retention-days: 7
       - name: Check iOS background playback across an unprepared track change

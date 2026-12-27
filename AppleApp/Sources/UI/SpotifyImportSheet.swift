@@ -33,7 +33,7 @@ struct SpotifyImportSheet: View {
     }
 
     private var hasCookie: Bool {
-        !PlatformSettings.shared.getString(key: "spotify_spdc_token", default: "").isEmpty
+        !(PlatformSettings.shared.getSecret(key: "spotify_spdc_token") ?? "").isEmpty
     }
 
     private var matchedRows: [SpotifyImportRow] { rows.filter { $0.status == .matched } }
@@ -70,6 +70,12 @@ struct SpotifyImportSheet: View {
                 }
         }
         .task { await loadPlaylistsIfPossible() }
+        .onDisappear {
+            // The unstructured button tasks can still be waiting on a bridge
+            // callback. Do not start further matches once this sheet closes.
+            runID = UUID()
+            phase = .idle
+        }
         #if os(macOS)
         .frame(minWidth: 560, minHeight: 520)
         #endif

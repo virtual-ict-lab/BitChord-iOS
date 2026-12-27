@@ -327,7 +327,7 @@ struct LocalAlbumGrid: View {
         } else {
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 18)], spacing: 22) {
-                    ForEach(local.albumGroups, id: \.name) { group in
+                    ForEach(local.albumGroups, id: \.id) { group in
                         LocalAlbumCell(group: group)
                     }
                 }
@@ -339,7 +339,7 @@ struct LocalAlbumGrid: View {
 
 /// One scanned-folder album: sleeve, name, artist. Tapping plays the album.
 struct LocalAlbumCell: View {
-    let group: (name: String, artist: String, tracks: [LocalTrack])
+    let group: (id: LocalAlbumID, name: String, artist: String, tracks: [LocalTrack])
     @Environment(PlaybackController.self) private var controller
 
     var body: some View {

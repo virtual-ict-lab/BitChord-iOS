@@ -11,6 +11,26 @@ import kotlin.test.*
 class CanvasRecoveryTest {
     private fun art(url: String = "https://video.invalid/cover.mp4") = CanvasArtworkDto(url, source = "community")
 
+    @Test fun japaneseCatalogueNamesStayDistinct() {
+        val japanese = art().copy(title = "東京の朝", artist = "青空", album = "気象")
+        assertTrue(japanese.matches("東京の朝", "青空", "気象"))
+        assertFalse(japanese.matches("東京の夜", "青空", "気象"))
+        assertFalse(japanese.matches("東京の朝", "青空", "星空"))
+        assertFalse(art().copy(title = "東京", artist = "ABC").matches("大阪", "ABC", null))
+        assertTrue(art().copy(title = "Café", artist = "ABC").matches("Cafe", "abc", null))
+    }
+
+    @Test fun onlyPublicHttpsClipsLeaveTheBridge() {
+        val valid = art()
+        assertEquals(valid, valid.publicClip())
+        for (raw in listOf("file:///tmp/clip.mp4", "http://example.invalid/clip", "https:///clip.mp4",
+                "https://user@example.invalid/cover.mp4", "https://example.invalid/\nclip.mp4")) {
+            assertNull(art(raw).publicClip())
+            assertEquals(valid, valid.copy(fallbackUrl = raw).publicClip())
+            assertEquals(valid, art(raw).copy(fallbackUrl = valid.url).publicClip())
+        }
+    }
+
     @Test fun typedUnauthorizedRefreshesProviderTokenOnce() = runTest {
         var current = "rejected"
         val sent = mutableListOf<String>()

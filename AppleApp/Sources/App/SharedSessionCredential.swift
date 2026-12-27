@@ -18,7 +18,7 @@ struct SharedSessionCredential: Codable, Equatable {
 
     var isAdoptable: Bool {
         schemaVersion == Self.currentSchemaVersion
-            && !cookie.isEmpty
+            && !cookie.isEmpty && signInCapture.hasSafeHeaders
             && (!accountName.isEmpty || !email.isEmpty)
             && !deviceName.isEmpty
     }

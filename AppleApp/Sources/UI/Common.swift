@@ -249,7 +249,7 @@ final class ArtworkCache: @unchecked Sendable {
         return resolved
     }
 
-    private static func decode(_ data: Data, url: String) -> PlatformImage? {
+    static func decode(_ data: Data, url: String) -> PlatformImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,

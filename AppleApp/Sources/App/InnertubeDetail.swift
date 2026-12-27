@@ -214,7 +214,6 @@ final class InnertubeDetail: Sendable {
                 if let json {
                     do {
                         // Log JSON for diagnostics then decode leniently
-                        // print("[Detail] json \(json.prefix(500))")
                         let page = try JSONDecoder().decode(DetailPageModel.self, from: Data(json.utf8))
                         cont.resume(returning: page)
                     } catch {
@@ -241,7 +240,7 @@ final class InnertubeDetail: Sendable {
                         let page = try JSONDecoder().decode(DetailPageModel.self, from: Data(json.utf8))
                         cont.resume(returning: page)
                     } catch {
-                        print("[Detail] decode artist failed: \(error)")
+                        print("[Detail] artist response could not be decoded")
                         cont.resume(throwing: error)
                     }
                 } else {

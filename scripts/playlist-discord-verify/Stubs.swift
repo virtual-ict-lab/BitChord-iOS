@@ -9,8 +9,17 @@ final class RunLoop {
     func add(_ timer: Timer, forMode mode: Foundation.RunLoop.Mode) { lastTimer = timer }
 }
 protocol URLSessionWebSocketDelegate {}
+final class URLSessionTask {}
+struct URLRequest {}
+struct HTTPURLResponse {}
+final class URLSessionConfiguration {
+    static var ephemeral: URLSessionConfiguration { URLSessionConfiguration() }
+    var httpCookieStorage: Any?
+    var urlCredentialStorage: Any?
+    var urlCache: Any?
+}
 final class URLSession {
-    struct Configuration { static let `default` = Configuration() }
+    typealias Configuration = URLSessionConfiguration
     static var sockets: [URLSessionWebSocketTask] = []
     init(configuration: Configuration, delegate: URLSessionWebSocketDelegate, delegateQueue: OperationQueue) {}
     func webSocketTask(with url: URL) -> URLSessionWebSocketTask {
@@ -62,6 +71,10 @@ protocol DiscordBridgeArtworkCallback {
 }
 final class DiscordBridge {
     static let shared = DiscordBridge()
+    private var granted = false
+    func isAllowed() -> Bool { granted && PlatformSettings.shared.enabled }
+    func beginSession() { granted = true }
+    func endSession() { granted = false }
     var artworkRequests: [(String, DiscordBridgeArtworkCallback)] = []
     func resolveArtwork(token: String, url: String, callback: DiscordBridgeArtworkCallback) {
         artworkRequests.append((url, callback))
@@ -163,5 +176,11 @@ struct ArtistSubscriptionPayload: Codable {}
         return result
     }
     var nextPage: DetailPageModel!
-    func more(token: String) async throws -> DetailPageModel { nextPage }
+    var pageRequests: [String] = []
+    var beforePageReply: (() -> Void)?
+    func more(token: String) async throws -> DetailPageModel {
+        pageRequests.append(token)
+        beforePageReply?()
+        return nextPage
+    }
 }

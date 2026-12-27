@@ -14,6 +14,23 @@ import kotlin.test.assertTrue
  */
 class HtmlTextTest {
 
+    @Test
+    fun `self closing containers do not absorb a sibling`() {
+        val markup = "<div>a<div/>b</div><div>c</div>"
+        val text = HtmlText.textOfFirstElement(markup, "div", { true })!!
+        assertTrue(text.contains("b"))
+        assertTrue(!text.contains("c"))
+        assertEquals("ab", HtmlText.toText("a<img hidden>b", skipWhen = { it.contains("hidden") }))
+        assertEquals("ab", HtmlText.toText("a<span hidden/>b", skipWhen = { it.contains("hidden") }))
+    }
+
+    @Test
+    fun `invalid unicode scalars remain literal`() {
+        assertEquals("&#xD800;", HtmlText.decodeEntities("&#xD800;"))
+        assertEquals("&#57343;", HtmlText.decodeEntities("&#57343;"))
+        assertEquals("😀", HtmlText.decodeEntities("&#x1F600;"))
+    }
+
     // ---- Finding the element -----------------------------------------------
 
     @Test

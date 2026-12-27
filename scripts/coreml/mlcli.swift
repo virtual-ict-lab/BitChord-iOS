@@ -11,31 +11,49 @@ struct Main {
         let modelURL = URL(fileURLWithPath: args[1])
         let cuName = args[2]
         let inName = args[3]
-        let dims = args[4].split(separator: ",").map { Int($0)! }
+        var dims: [Int] = []
+        var count = 1
+        for value in args[4].split(separator: ",", omittingEmptySubsequences: false) {
+            guard let dimension = Int(value), dimension > 0,
+                  dimension <= Int.max / MemoryLayout<Double>.stride / count
+            else { print("invalid input dimensions"); exit(2) }
+            count *= dimension
+            dims.append(dimension)
+        }
+        guard !dims.isEmpty else { print("missing input dimensions"); exit(2) }
+        guard let iters = Int(ProcessInfo.processInfo.environment["ITERS"] ?? "25"), iters > 0
+        else { print("ITERS must be a positive integer"); exit(2) }
         let wantPlan = args.contains("--plan")
 
-        let compiled = try await MLModel.compileModel(at: modelURL)
-        var config = MLModelConfiguration()
+        let config = MLModelConfiguration()
         switch cuName {
         case "CPU_ONLY": config.computeUnits = .cpuOnly
         case "CPU_AND_GPU": config.computeUnits = .cpuAndGPU
         case "CPU_AND_NE": config.computeUnits = .cpuAndNeuralEngine
-        default: config.computeUnits = .all
+        case "ALL": config.computeUnits = .all
+        default: print("unknown compute units"); exit(2)
         }
+        let compiled = try await MLModel.compileModel(at: modelURL)
         let model = try MLModel(contentsOf: compiled, configuration: config)
+        guard let constraint = model.modelDescription.inputDescriptionsByName[inName]?.multiArrayConstraint
+        else { print("expected a multi-array input named \(inName)"); exit(2) }
+        let shape = dims.map { NSNumber(value: $0) }
+        if constraint.shapeConstraint.type == .unspecified && !constraint.shape.isEmpty && constraint.shape != shape {
+            print("expected input dimensions \(constraint.shape)")
+            exit(2)
+        }
+        guard [MLMultiArrayDataType.float16, .float32, .double].contains(constraint.dataType)
+        else { print("expected a floating-point model input"); exit(2) }
+        let input = try MLMultiArray(shape: shape, dataType: constraint.dataType)
+        guard input.count == count else { print("unexpected input size"); exit(2) }
 
         // deterministic pseudo-random input, same generator for every compute unit
-        let count = dims.reduce(1, *)
         var arr = [Float](repeating: 0, count: count)
         var seed: UInt64 = 12345
         for i in 0..<count {
             seed = seed &* 6364136223846793005 &+ 1442695040888963407
             arr[i] = Float(Double(seed >> 11) / Double(1 << 53)) * 2.0
         }
-        let desc = model.modelDescription.inputDescriptionsByName[inName]!
-        let constraint = desc.multiArrayConstraint!
-        let shape = dims.map { NSNumber(value: $0) }
-        let input = try MLMultiArray(shape: shape, dataType: constraint.dataType)
         print("INPUT dataType=" + String(describing: constraint.dataType.rawValue))
         if constraint.dataType == .float16 {
             let dst = input.dataPointer.bindMemory(to: Float16.self, capacity: count)
@@ -50,7 +68,6 @@ struct Main {
         let provider = try MLDictionaryFeatureProvider(dictionary: [inName: MLFeatureValue(multiArray: input)])
 
         _ = try await model.prediction(from: provider)  // warm-up
-        let iters = Int(ProcessInfo.processInfo.environment["ITERS"] ?? "25") ?? 25
         var times: [Double] = []
         for _ in 0..<iters {
             let t0 = DispatchTime.now().uptimeNanoseconds
@@ -64,12 +81,7 @@ struct Main {
 
         if wantPlan {
             let planConfig = MLModelConfiguration()
-            switch cuName {
-            case "CPU_ONLY": planConfig.computeUnits = .cpuOnly
-            case "CPU_AND_GPU": planConfig.computeUnits = .cpuAndGPU
-            case "CPU_AND_NE": planConfig.computeUnits = .cpuAndNeuralEngine
-            default: planConfig.computeUnits = .all
-            }
+            planConfig.computeUnits = config.computeUnits
             let plan = try await MLComputePlan.load(contentsOf: compiled, configuration: planConfig)
             let structure = try await plan.modelStructure
             guard case let .program(program) = structure else { print("PLAN no program"); return }

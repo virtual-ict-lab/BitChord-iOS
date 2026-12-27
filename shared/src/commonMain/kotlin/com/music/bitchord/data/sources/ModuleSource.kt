@@ -1,25 +1,24 @@
 package com.music.bitchord.data.sources
 
 import com.music.bitchord.data.DebugLog
-import com.music.bitchord.data.http.Http
 import com.music.bitchord.data.model.Song
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlin.concurrent.Volatile
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
+import kotlin.uuid.Uuid
 
 /**
  * Port of upstream `data/sources/ModuleSource.kt` — a module index, expressed
@@ -32,10 +31,8 @@ import kotlin.time.TimeSource
  * `getTrackStreamUrl()`. [SourceKind.ADDON] exists to replace it, and an index
  * configured by an earlier build keeps working through this.
  *
- * The JS runs in a JavaScriptCore sandbox on Apple — there is no QuickJS here, and
- * the difference matters only in that the engine is Apple's rather than a
- * vendored one. Everything above the engine is portable and lives in this file:
- * fetching the index, loading each plugin, and fanning the fan-out out.
+ * Each approved source instance owns its own interpreter and cookie namespace.
+ * A health check only reads the index. It cannot authorize module execution.
  *
  * ## Why it is a separate kind from [SourceKind.CUSTOM_MODULE] despite sharing
  * this implementation
@@ -46,7 +43,31 @@ import kotlin.time.TimeSource
  */
 class ModuleSource(override val config: SourceConfig) : MusicSource, ConfigBacked {
 
-    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val searchSlots = Semaphore(4)
+    private val namespace = Uuid.random().toString()
+    private val released = CompletableDeferred<Unit>()
+
+    internal fun poolId(entry: ModuleEntry): String = "$namespace:${entry.engineId}"
+
+    /** Checked on the platform worker again before every request and callback. */
+    fun allowsExecution(): Boolean = !released.isCompleted && SourceRegistry.isCurrentModule(this)
+
+    /** Index and script downloads begin before a Swift interpreter pool exists.
+     * Tie these requests to both their caller and this exact source instance. */
+    internal suspend fun <T : Any> download(fetch: suspend () -> T?): T? = supervisorScope {
+        if (released.isCompleted) return@supervisorScope null
+        val request = async(start = CoroutineStart.LAZY) { fetch() }
+        val registration = released.invokeOnCompletion { request.cancel() }
+        try {
+            request.await()?.takeUnless { released.isCompleted }
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (!released.isCompleted) throw cancelled
+            null
+        } finally {
+            registration.dispose()
+        }
+    }
 
     @Volatile
     private var index: List<ModuleEntry> = emptyList()
@@ -68,16 +89,23 @@ class ModuleSource(override val config: SourceConfig) : MusicSource, ConfigBacke
      * false for this kind — but the index itself is worth keeping.
      */
     private suspend fun entries(): List<ModuleEntry> {
+        if (released.isCompleted) return emptyList()
         val url = SourceRegistry.baseUrlOf(config)
         if (url.isBlank()) return emptyList()
         val fetchedAt = indexFetchedAt
         if (index.isNotEmpty() && fetchedAt != null && fetchedAt.elapsedNow() < INDEX_TTL) {
             return index
         }
-        val body = runCatching { Http.getText(url, timeoutMillis = 15_000) }
-            .onFailure { DebugLog.w("module index unreachable: ${it.message}") }
-            .getOrNull() ?: return index
-        val parsed = parseIndex(body)
+        val body = runCatching { download { sourceDocument(url, SourceBridge.INDEX_BYTES, 15_000) } }
+            .onFailure {
+                if (it is CancellationException) throw it
+                DebugLog.w("Module index unreachable", it)
+            }
+            .getOrNull() ?: return if (released.isCompleted) emptyList() else index
+        val parsed = SourceBridge.parseIndex(body, url).map { card ->
+            ModuleEntry(card.id, card.download, config.id)
+        }
+        if (released.isCompleted) return emptyList()
         if (parsed.isNotEmpty()) {
             index = parsed
             indexFetchedAt = TimeSource.Monotonic.markNow()
@@ -98,7 +126,8 @@ class ModuleSource(override val config: SourceConfig) : MusicSource, ConfigBacke
         if (url.isBlank()) return SourceHealth.Rejected("No module index configured")
         val found = runCatching { entries() }
             .getOrElse { failure ->
-                return SourceHealth.Unreachable(failure.message ?: "Index unreachable")
+                if (failure is CancellationException) throw failure
+                return SourceHealth.Unreachable("Index unreachable")
             }
         if (found.isEmpty()) return SourceHealth.Unreachable("Index listed no modules")
         val usable = found.count { it.download.isNotBlank() }
@@ -125,6 +154,7 @@ class ModuleSource(override val config: SourceConfig) : MusicSource, ConfigBacke
         waitForAll: Boolean,
         request: StreamRequest?,
     ): List<Song> {
+        if (!allowsExecution()) return emptyList()
         val found = entries()
         if (found.isEmpty()) return emptyList()
         val results = coroutineScope {
@@ -132,35 +162,40 @@ class ModuleSource(override val config: SourceConfig) : MusicSource, ConfigBacke
                 .filter { it.download.isNotBlank() }
                 .map { entry ->
                     async {
-                        runCatching { ModuleEngine.search(entry, query, request?.tier) }
-                            .onFailure { if (it !is CancellationException) {
-                                DebugLog.d("${entry.name}: search failed (${it.message})")
-                            } }
-                            .getOrDefault(emptyList())
+                        searchSlots.withPermit {
+                            runCatching { ModuleEngine.search(this@ModuleSource, entry, query, request?.tier) }
+                                .onFailure {
+                                    if (it is CancellationException) throw it
+                                    DebugLog.w("Module search failed", it)
+                                }
+                                .getOrDefault(emptyList())
+                                .map { it.copy(id = entry.trackId(it.id)) }
+                        }
                     }
                 }
                 .awaitAll()
         }
+        if (!allowsExecution()) return emptyList()
         val rows = results.flatten()
         if (rows.isEmpty()) return emptyList()
         return rows
             .sortedByDescending { it.rank(request) }
-            .take(limit)
+            .take(limit.coerceAtLeast(0))
             .map { it.toSong(config.id) }
     }
 
     override suspend fun stream(trackId: String, request: StreamRequest): SourceStream? {
-        // A track id packed by [SourceRegistry] names the module that issued it;
-        // an unpacked one is an ordinary YouTube id, which is not this source's.
-        val (ownerId, moduleTrackId) = SourceRegistry.parseTrackKey(trackId)
-            ?: return null
-        if (ownerId != config.id) return null
-        val entry = entries().firstOrNull { it.id in moduleTrackId || moduleTrackId.startsWith(it.id) }
-            ?: return null
-        val answer = runCatching { ModuleEngine.stream(entry, moduleTrackId, request.tier) }
-            .onFailure { DebugLog.d("${entry.name}: stream failed (${it.message})") }
+        if (!allowsExecution()) return null
+        // The resolver already removed the outer src:<config>:: key. The inner key
+        // identifies the exact module, even when two modules use the same track id.
+        val (entry, rawId) = moduleRoute(entries(), trackId) ?: return null
+        val answer = runCatching { ModuleEngine.stream(this, entry, rawId, request.tier) }
+            .onFailure {
+                if (it is CancellationException) throw it
+                DebugLog.w("Module stream failed", it)
+            }
             .getOrNull() ?: return null
-        if (answer.url.isBlank()) return null
+        if (!allowsExecution() || answer.url.isBlank()) return null
         return SourceStream(
             url = answer.url,
             format = answer.toFormat(),
@@ -173,50 +208,10 @@ class ModuleSource(override val config: SourceConfig) : MusicSource, ConfigBacke
 
     /** Everything held, dropped — see [AddonSource.release]. */
     fun release() {
+        if (!released.complete(Unit)) return
         index = emptyList()
         indexFetchedAt = null
-        ModuleEngine.forget(config.id)
-    }
-
-    /**
-     * The index is a JSON document whose exact shape has varied between issuers, so
-     * it is sniffed rather than decoded: any array of objects carrying an `id` and
-     * a `download` is an entry list, wherever in the document it sits.
-     */
-    private fun parseIndex(body: String): List<ModuleEntry> {
-        val root = runCatching { json.parseToJsonElement(body) }.getOrNull() ?: return emptyList()
-        val arrays = mutableListOf<JsonArray>()
-        when (root) {
-            is JsonArray -> arrays += root
-            is JsonObject -> {
-                root.values.filterIsInstance<JsonArray>().forEach { arrays += it }
-                root.values.filterIsInstance<JsonObject>().forEach { nested ->
-                    nested.values.filterIsInstance<JsonArray>().forEach { arrays += it }
-                }
-            }
-            else -> Unit
-        }
-        return arrays.asSequence()
-            .flatMap { it.asSequence() }
-            .filterIsInstance<JsonObject>()
-            .mapNotNull { obj ->
-                val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-                val tags = (obj["tags"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty() +
-                    (obj["labels"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
-                ModuleEntry(
-                    id = id,
-                    name = obj["name"]?.jsonPrimitive?.contentOrNull ?: id,
-                    author = obj["author"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    version = obj["version"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    download = obj["download"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                    lossless = tags.any {
-                        it.contains("LOSSLESS", true) || it.contains("FLAC", true) ||
-                            it.contains("HI-RES", true)
-                    },
-                )
-            }
-            .distinctBy { it.id }
-            .toList()
+        ModuleEngine.revoke(namespace)
     }
 
     private companion object {
@@ -227,12 +222,29 @@ class ModuleSource(override val config: SourceConfig) : MusicSource, ConfigBacke
 /** One entry from a module index. */
 internal data class ModuleEntry(
     val id: String,
-    val name: String,
-    val author: String,
-    val version: String,
     val download: String,
-    val lossless: Boolean,
-)
+    val configId: String,
+) {
+    val engineId: String get() = "${configId.length}:$configId$id"
+    fun trackId(raw: String): String = "module:${id.length}:$id$raw"
+}
+
+internal fun moduleRoute(entries: List<ModuleEntry>, trackId: String): Pair<ModuleEntry, String>? {
+    if (trackId.isBlank()) return null
+    val usable = entries.filter { it.download.isNotBlank() }
+    if (!trackId.startsWith("module:")) {
+        // Older queue entries held the unqualified provider id. Never guess between providers.
+        val legacy = usable.singleOrNull() ?: usable.singleOrNull { trackId.startsWith("${it.id}:") }
+        return legacy?.let { it to trackId }
+    }
+    val body = trackId.removePrefix("module:")
+    val length = body.substringBefore(':').toIntOrNull() ?: return null
+    val data = body.substringAfter(':', "")
+    if (length <= 0 || length >= data.length) return null
+    val id = data.take(length)
+    val raw = data.drop(length).takeIf { it.isNotBlank() } ?: return null
+    return usable.singleOrNull { it.id == id }?.let { it to raw }
+}
 
 /** What a module answered a search with, before it becomes a [Song]. */
 @Serializable
@@ -254,7 +266,7 @@ internal data class ModuleRow(
         val losslessRow = lossless || codec?.lowercase() in LOSSY_FREE
         return when {
             request is StreamRequest.Lossless -> if (losslessRow) 10_000 else kbps ?: 0
-            losslessRow && request !is StreamRequest.Capped -> 10_000 + (kbps ?: 0)
+            losslessRow && request !is StreamRequest.Capped -> 10_000 + (kbps ?: 0).coerceAtMost(Int.MAX_VALUE - 10_000)
             else -> kbps ?: 0
         }
     }
@@ -269,8 +281,8 @@ internal data class ModuleRow(
         sourceQuality = codec?.uppercase() ?: if (lossless) "LOSSLESS" else null,
     )
 
-    private companion object {
-        val LOSSY_FREE = setOf("flac", "alac", "wav", "aiff", "ape", "wv", "dsf", "dff")
+    companion object {
+        private val LOSSY_FREE = setOf("flac", "alac", "wav", "aiff", "ape", "wv", "dsf", "dff")
     }
 }
 

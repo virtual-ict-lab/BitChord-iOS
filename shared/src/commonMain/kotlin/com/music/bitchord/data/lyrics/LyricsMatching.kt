@@ -11,6 +11,9 @@ internal object LyricsMatching {
     private const val MINIMUM_SHORTFALL_MS = 90_000L
     private const val MINIMUM_TRACK_MS = 60_000L
     private const val LAST_WORD_FALLBACK_MS = 800L
+    // The player adds a signed 32-bit millisecond offset when seeking.
+    // Leave room for that adjustment and any inferred word tail.
+    private const val MAX_TIMESTAMP_MS = Long.MAX_VALUE - Int.MAX_VALUE - LAST_WORD_FALLBACK_MS
     private const val MINIMUM_AGREEMENT_TOKENS = 12
     private const val MINIMUM_DOCUMENT_JACCARD = 0.55
     private const val MINIMUM_SMALLER_DOCUMENT_COVERAGE = 0.78
@@ -68,7 +71,7 @@ internal object LyricsMatching {
         if (durationMs < MINIMUM_TRACK_MS || lines.size < 3) return true
         val endMs = lines.maxOfOrNull(::lineEndMs) ?: return true
         if (endMs <= 0L) return true
-        if (endMs > durationMs + EXTRA_DURATION_TOLERANCE_MS) return false
+        if (endMs > durationMs && endMs - durationMs > EXTRA_DURATION_TOLERANCE_MS) return false
         return !(endMs < durationMs * MINIMUM_COVERAGE && durationMs - endMs > MINIMUM_SHORTFALL_MS)
     }
 
@@ -103,7 +106,7 @@ internal object LyricsMatching {
     fun normalize(lines: List<LyricLineDto>): List<LyricLineDto> {
         if (lines.isEmpty()) return lines
         val ordered = lines.withIndex()
-            .filter { it.value.timeMs >= 0L }
+            .filter { it.value.timeMs in 0L..MAX_TIMESTAMP_MS }
             .sortedWith(compareBy<IndexedValue<LyricLineDto>> { effectiveLineStart(it.value) }.thenBy { it.index })
             .map { it.value }
         if (ordered.isEmpty()) return emptyList()
@@ -130,9 +133,9 @@ internal object LyricsMatching {
     }
 
     private fun normalizeLine(line: LyricLineDto, nextLineStart: Long?): LyricLineDto {
-        val lineEnd = line.sungUntilMs?.takeIf { it > line.timeMs }
+        val lineEnd = line.sungUntilMs?.takeIf { it > line.timeMs && it <= MAX_TIMESTAMP_MS }
         val orderedWords = line.words.withIndex()
-            .filter { it.value.startMs >= 0L && it.value.text.isNotBlank() }
+            .filter { it.value.startMs in 0L..MAX_TIMESTAMP_MS && it.value.text.isNotBlank() }
             .sortedWith(compareBy<IndexedValue<LyricWordDto>> { it.value.startMs }.thenBy { it.index })
             .map { it.value }
         val normalizedWords = orderedWords.mapIndexed { index, word ->
@@ -141,7 +144,7 @@ internal object LyricsMatching {
                     ?: lineEnd?.takeIf { it > word.startMs }
                     ?: nextLineStart?.takeIf { it > word.startMs }
                     ?: word.startMs + LAST_WORD_FALLBACK_MS
-                var end = word.endMs.takeIf { it > word.startMs } ?: fallbackEnd
+                var end = word.endMs.takeIf { it > word.startMs && it <= MAX_TIMESTAMP_MS } ?: fallbackEnd
                 if (nextWordStart != null && nextWordStart > word.startMs && end > nextWordStart) {
                     end = nextWordStart
                 }
@@ -150,7 +153,8 @@ internal object LyricsMatching {
                 if (end == word.endMs) word else word.copy(endMs = end)
             }
 
-        val normalizedBackground = line.background?.let { normalizeLine(it, nextLineStart) }
+        val normalizedBackground = line.background?.takeIf { it.timeMs in 0L..MAX_TIMESTAMP_MS }
+            ?.let { normalizeLine(it, nextLineStart) }
         return line.copy(
             // Some providers mark a word-synced line with a missing/zero line
             // stamp even though its first syllable has a real timestamp.
@@ -160,7 +164,7 @@ internal object LyricsMatching {
                 line.timeMs
             },
             words = normalizedWords,
-            sungUntilMs = line.sungUntilMs?.takeIf { it >= line.timeMs },
+            sungUntilMs = line.sungUntilMs?.takeIf { it in line.timeMs..MAX_TIMESTAMP_MS },
             background = normalizedBackground,
         )
     }
@@ -174,12 +178,15 @@ internal object LyricsMatching {
 
     private fun effectiveLineStart(line: LyricLineDto): Long =
         if (line.timeMs == 0L) {
-            line.words.minOfOrNull { it.startMs }
-                ?: line.background?.words?.minOfOrNull { it.startMs }
+            line.words.firstValidStart()
+                ?: line.background?.words?.firstValidStart()
                 ?: 0L
         } else {
             line.timeMs
         }
+
+    private fun List<LyricWordDto>.firstValidStart(): Long? =
+        asSequence().filter { it.startMs in 0L..MAX_TIMESTAMP_MS && it.text.isNotBlank() }.minOfOrNull { it.startMs }
 
     private fun normalizedTitle(value: String): String = value.forLyricsSearch()
         .lowercase()

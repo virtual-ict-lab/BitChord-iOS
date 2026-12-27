@@ -21,7 +21,16 @@ set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/.." && pwd)"
 
-work="$(mktemp -d)"
+work="$(mktemp -d)" || exit 2
+fixture_pid=""
+cleanup() {
+  if [[ -n "$fixture_pid" ]]; then
+    kill "$fixture_pid" 2>/dev/null || true
+    wait "$fixture_pid" 2>/dev/null || true
+  fi
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
 fixture_dir="$work/fixtures"
 mkdir -p "$fixture_dir"
 
@@ -36,30 +45,24 @@ printf '{"dummy": true}' > "$work/coreml-src/BeatThisFinal0.mlpackage/Manifest.j
   exit 2
 }
 
-port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
-
-python3 "$here/models-verify/fixture.py" --dir "$fixture_dir" --port "$port" \
+python3 "$here/models-verify/fixture.py" --dir "$fixture_dir" --port 0 --port-file "$work/port" \
   > "$work/fixture.out" 2> "$work/fixture.err" &
 fixture_pid=$!
-cleanup() {
-  kill "$fixture_pid" 2>/dev/null
-  wait "$fixture_pid" 2>/dev/null
-  rm -rf "$work"
-}
-trap cleanup EXIT
 
-# Wait for the listener rather than sleeping a fixed amount: a slow machine would
-# otherwise fail this check for being slow, which is not what it is measuring.
+# Only accept the port announced by our own already-bound fixture.
 for _ in $(seq 1 200); do
-  if curl -sf --max-time 1 "http://127.0.0.1:$port/count" > /dev/null; then break; fi
+  kill -0 "$fixture_pid" 2>/dev/null || break
+  if [[ -s "$work/port" ]]; then break; fi
   sleep 0.1
 done
-
-if ! curl -sf --max-time 1 "http://127.0.0.1:$port/count" > /dev/null; then
+if [[ ! -s "$work/port" ]] || ! kill -0 "$fixture_pid" 2>/dev/null; then
   echo "the fixture server did not start" >&2
   cat "$work/fixture.err" >&2
   exit 2
 fi
+port="$(cat "$work/port")"
+[[ "$port" =~ ^[0-9]+$ ]] && (( port > 0 && port <= 65535 )) || exit 2
+curl -sf --noproxy '*' --max-time 5 "http://127.0.0.1:$port/count" > /dev/null || exit 2
 
 bin="$work/models-verify"
 mkdir -p "$work/modulecache"
@@ -71,6 +74,8 @@ xcrun swiftc -O -disable-sandbox -module-cache-path "$work/modulecache" -o "$bin
   "$repo/AppleApp/Sources/PlaybackSession/AutomixModelStore.swift" \
   "$here/models-verify/main.swift" || exit 2
 
+source "$repo/scripts/verification-home.sh" || exit 2
+prepare_verification_home "$work" || exit 2
 MODELS_FIXTURE="http://127.0.0.1:$port" \
 MODELS_FIXTURE_DIR="$fixture_dir" \
 MODELS_LIVE="${MODELS_LIVE:-0}" \

@@ -2,20 +2,24 @@ package com.music.bitchord.data.listentogether
 
 import io.ktor.client.HttpClient
 import io.ktor.client.request.bearerAuth
-import io.ktor.client.request.get
-import io.ktor.client.request.post
+import io.ktor.client.request.prepareGet
+import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
-import io.ktor.client.statement.HttpResponse
-import io.ktor.client.statement.bodyAsText
+import io.ktor.client.statement.HttpStatement
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
+import io.ktor.utils.io.cancel
+import com.music.bitchord.data.http.readBoundedPrefix
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.withTimeout
-import kotlinx.serialization.builtins.serializer
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.io.readByteArray
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -76,18 +80,17 @@ class PartyClient(
         displayName: String,
         avatarUrl: String? = null,
         autoplayEnabled: Boolean? = null,
+        maxMembers: Int = 5,
     ): PartyMembership = post(
         base = base,
         path = "/api/parties",
         body = buildJsonObject {
-            put("userId", userId)
-            put("deviceId", deviceId)
-            put("displayName", displayName)
-            avatarUrl?.let { put("avatarUrl", it) }
+            putIdentity(userId, deviceId, displayName, avatarUrl)
             autoplayEnabled?.let { put("autoplayEnabled", it) }
+            put("maxMembers", maxMembers.coerceIn(2, 10))
         },
         serializer = PartyMembership.serializer(),
-    )
+    ).checkedMembership()
 
     /**
      * Join an existing party. The code alone is not a credential; the token is.
@@ -103,15 +106,12 @@ class PartyClient(
         avatarUrl: String? = null,
     ): PartyMembership = post(
         base = base,
-        path = "/api/parties/$code/join",
+        path = "/api/parties/${checkedCode(code)}/join",
         body = buildJsonObject {
-            put("userId", userId)
-            put("deviceId", deviceId)
-            put("displayName", displayName)
-            avatarUrl?.let { put("avatarUrl", it) }
+            putIdentity(userId, deviceId, displayName, avatarUrl)
         },
         serializer = PartyMembership.serializer(),
-    )
+    ).checkedMembership(code)
 
     /**
      * Look a party up without joining it.
@@ -124,9 +124,9 @@ class PartyClient(
      */
     suspend fun preview(base: String, code: String): PartyPreview = get(
         base = base,
-        path = "/api/parties/$code/preview",
+        path = "/api/parties/${checkedCode(code)}/preview",
         serializer = PartyPreview.serializer(),
-    )
+    ).also { if (!sameCode(it.code, code)) invalidInvite() }
 
     /**
      * Leave a party.
@@ -143,12 +143,8 @@ class PartyClient(
      * @throws PartyException
      */
     suspend fun leave(base: String, code: String, token: String) {
-        val response = request {
-            client.post(url(base, "/api/parties/$code/leave")) { bearerAuth(token) }
-        }
-        if (!response.status.isSuccess()) {
-            val text = response.bodyAsText()
-            throw PartyException(response.status.value, errorCodeOf(text), errorMessageOf(text))
+        request {
+            client.preparePost(url(base, "/api/parties/${checkedCode(code)}/leave")) { bearerAuth(token) }
         }
     }
 
@@ -165,16 +161,32 @@ class PartyClient(
         if (normalized.isEmpty()) return ProbeResult(isOnline = false)
         val started = localNowMs()
         return try {
-            val response = withTimeout(timeoutMs) { client.get("$normalized/healthz") }
-            val online = response.status.isSuccess() && response.bodyAsText().contains("\"ok\":true")
+            val online = withTimeoutOrNull(timeoutMs) {
+                val text = request { client.prepareGet("$normalized/healthz") }
+                json.parseToJsonElement(text).jsonObject["ok"] == JsonPrimitive(true)
+            } ?: false
             val elapsed = (localNowMs() - started).coerceAtLeast(0)
             ProbeResult(isOnline = online, latencyMs = if (online) elapsed else 0)
-        } catch (_: Throwable) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
             ProbeResult(isOnline = false)
         }
     }
 
     // ---- Plumbing ----------------------------------------------------------
+
+    private fun JsonObjectBuilder.putIdentity(userId: String, deviceId: String, displayName: String, avatarUrl: String?) {
+        put("userId", userId)
+        put("deviceId", deviceId)
+        // Go's JoinRequest.Validate counts UTF-8 bytes. A 48-character
+        // Japanese nickname can exceed 80 bytes. Cut only between scalars.
+        val bytes = displayName.dropLastWhile { it.isHighSurrogate() }.encodeToByteArray()
+        var end = minOf(bytes.size, 80)
+        while (end < bytes.size && (bytes[end].toInt() and 0xc0) == 0x80) end--
+        put("displayName", bytes.decodeToString(endIndex = end))
+        avatarUrl?.takeIf { it.encodeToByteArray().size <= 1_000 }?.let { put("avatarUrl", it) }
+    }
 
     private suspend inline fun <reified T> post(
         base: String,
@@ -182,16 +194,13 @@ class PartyClient(
         body: JsonObject,
         serializer: kotlinx.serialization.KSerializer<T>,
     ): T {
-        val response = request {
-            client.post(url(base, path)) {
+        val text = request {
+            client.preparePost(url(base, path)) {
                 contentType(ContentType.Application.Json)
                 setBody(body.toString())
             }
         }
-        if (!response.status.isSuccess()) {
-            throw PartyException(response.status.value, errorCodeOf(response.bodyAsText()), errorMessageOf(response.bodyAsText()))
-        }
-        return json.decodeFromString(serializer, response.bodyAsText())
+        return json.decodeFromString(serializer, text)
     }
 
     private suspend inline fun <reified T> get(
@@ -199,11 +208,8 @@ class PartyClient(
         path: String,
         serializer: kotlinx.serialization.KSerializer<T>,
     ): T {
-        val response = request { client.get(url(base, path)) }
-        if (!response.status.isSuccess()) {
-            throw PartyException(response.status.value, errorCodeOf(response.bodyAsText()), errorMessageOf(response.bodyAsText()))
-        }
-        return json.decodeFromString(serializer, response.bodyAsText())
+        val text = request { client.prepareGet(url(base, path)) }
+        return json.decodeFromString(serializer, text)
     }
 
     /**
@@ -215,9 +221,27 @@ class PartyClient(
      * wrong" for the one refusal that has an obvious remedy.
      */
     private suspend inline fun request(
-        crossinline call: suspend () -> HttpResponse,
-    ): HttpResponse = try {
-        call()
+        crossinline call: suspend () -> HttpStatement,
+    ): String = try {
+        call().execute { response ->
+            // Keep custom server responses bounded, including chunked and error bodies.
+            val channel = response.bodyAsChannel()
+            val bytes = try {
+                channel.readBoundedPrefix(MAX_RESPONSE_BYTES + 1L).readByteArray()
+            } finally {
+                channel.cancel(null)
+            }
+            if (bytes.size > MAX_RESPONSE_BYTES) {
+                throw PartyException(413, "response_too_large", "Couldn’t reach the party server.")
+            }
+            val text = bytes.decodeToString(throwOnInvalidSequence = true)
+            if (!response.status.isSuccess()) {
+                throw PartyException(response.status.value, errorCodeOf(text), errorMessageOf(text))
+            }
+            text
+        }
+    } catch (e: PartyException) {
+        throw e
     } catch (e: CancellationException) {
         throw e
     } catch (e: Throwable) {
@@ -228,8 +252,36 @@ class PartyClient(
     }
 
     /** The normalised base plus a path, without doubling or losing the separator. */
-    private fun url(base: String, path: String): String =
-        ServerUrl.parseAndNormalize(base).normalizedOrNull.orEmpty() + path
+    private fun url(base: String, path: String): String {
+        val server = ServerUrl.parseAndNormalize(base).normalizedOrNull
+        if (server.isNullOrEmpty()) invalidInvite()
+        return server + path
+    }
+
+    private fun invalidInvite(): Nothing = throw PartyException(400, "bad_invite", "That is not a party invite.")
+
+    private fun checkedCode(value: String): String = JamInviteLink.strictCode(value) ?: invalidInvite()
+
+    // The upstream server treats O as 0 and I/L as 1 when reading a typed code.
+    internal fun sameCode(left: String, right: String): Boolean {
+        fun normalized(value: String) = checkedCode(value).replace('O', '0').replace('I', '1').replace('L', '1')
+        return normalized(left) == normalized(right)
+    }
+
+    /** A reconnect may change the host, but cannot change the device or the room. */
+    internal fun matchesWelcome(expected: PartyMembership, frame: PartyFrame.Welcome): Boolean {
+        if (frame.you.memberId != expected.you.memberId) return false
+        val code = frame.party.code
+        return code.isEmpty() || (JamInviteLink.strictCode(code) != null && sameCode(expected.code, code))
+    }
+
+    private fun PartyMembership.checkedMembership(expected: String? = null): PartyMembership {
+        checkedCode(code)
+        if (expected != null && !sameCode(code, expected)) invalidInvite()
+        if (party.code.isNotEmpty() && !sameCode(party.code, code)) invalidInvite()
+        if (token.isEmpty() || token.any { it !in '!'..'~' } || you.memberId.isBlank()) invalidInvite()
+        return this
+    }
 
     private fun errorCodeOf(text: String): String = runCatching {
         json.parseToJsonElement(text).jsonObject["error"]?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -240,6 +292,8 @@ class PartyClient(
     }.getOrDefault("")
 
     companion object {
+        private const val MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
         /**
          * Not used: the socket pings on its own schedule, because the platform's ping
          * and the protocol's ping travel on the same timer in

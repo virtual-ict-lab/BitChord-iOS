@@ -26,7 +26,9 @@ class SourceListStorageTest {
 
     @Test fun corruptionRecoversProtectedCopyWithoutOverwritingTheOriginal() {
         val f = Fixture(); f.primary = "damaged"
-        assertEquals("[old]", f.storage.read())
+        var recovered = false
+        assertEquals("[old]", f.storage.read { recovered = true })
+        assertTrue(recovered)
         assertEquals("damaged", f.primary)
         assertEquals(0, f.primaryWrites)
     }
@@ -51,7 +53,7 @@ class SourceListStorageTest {
 
     @Test fun validExistingListSeedsProtectedBackupButStillReadsWhenLocked() {
         val f = Fixture(); f.backup = null
-        assertEquals("[old]", f.storage.read())
+        assertEquals("[old]", f.storage.read { error("A valid primary must not be treated as recovered") })
         assertEquals("[old]", f.backup)
         f.backup = null; f.available = false
         assertEquals("[old]", f.storage.read())
