@@ -1,5 +1,16 @@
 import Foundation
 
+@MainActor enum Keychain {
+    static var available = true
+    static var value: String? = "offline-sign-in"
+    static var reads = 0
+    static func read(_ key: String) -> (value: String?, available: Bool) {
+        precondition(key == "discord_token")
+        reads += 1
+        return (available ? value : nil, available)
+    }
+}
+
 // Only external transport, Kotlin settings/bridge and account/cache boundaries
 // are replaced. State transitions and the mutation callback are production code.
 // Hold the real one-shot timer so tests can fire it against a deterministic clock.

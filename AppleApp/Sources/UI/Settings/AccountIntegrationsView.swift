@@ -108,26 +108,32 @@ struct AccountIntegrationsView: View {
                     SettingsLine(
                         glyph: .discord,
                         title: "Discord",
-                        subtitle: discord.enabled ? LocalizedStringKey(DiscordGateway.shared.connectionStatus) : "Presence off"
+                        subtitle: discordSubtitle
                     ) {
                         EmptyView()
                     }
                 }
                 .buttonStyle(.plain)
-                Toggle("Rich Presence", isOn: Binding(
-                    get: { discord.enabled },
-                    set: { requested in
-                        if requested { discordPresented = true }
-                        else { discord.disable() }
-                    }
-                ))
-                if discord.enabled {
+                if discord.hasConsented {
+                    Toggle("Rich Presence", isOn: Binding(
+                        get: { discord.sharingRequested },
+                        set: { requested in
+                            guard requested != discord.sharingRequested else { return }
+                            if !requested { discord.disable() }
+                            else if discord.reconnect() {
+                                if controller.isPlaying { controller.publishPresence() }
+                            } else {
+                                discordPresented = true
+                            }
+                        }
+                    ))
+                    .disabled(discord.pending != nil)
                     DiscordCardSettings()
                 }
             } header: {
                 Text("Rich Presence")
             } footer: {
-                Text("Sharing is off at launch. Open Discord above to review the risks, disconnect or remove a saved sign-in.")
+                Text("Show what you’re playing on your Discord profile. Rich Presence stays on across launches until you turn it off.")
             }
 
             Section {
@@ -276,8 +282,18 @@ struct AccountIntegrationsView: View {
             Text("Signing out requests removal of the shared session from iCloud Keychain. Devices that already adopted it may remain signed in.")
         }
         .onAppear {
+            if discord.refreshSignIn(), controller.isPlaying { controller.publishPresence() }
             refreshLastFm()
         }
+    }
+
+    private var discordSubtitle: LocalizedStringKey {
+        if discord.removalPending { return "Remove saved Discord sign-in" }
+        if discord.keychainUnavailable { return "Unlock your device to check for a saved Discord sign-in, then try again." }
+        if discord.rejected { return "Discord connection rejected" }
+        if !discord.hasConsented { return "Tap to connect" }
+        if !discord.enabled { return "Presence off" }
+        return LocalizedStringKey(DiscordGateway.shared.connectionStatus)
     }
 
     private func refreshLastFm() {

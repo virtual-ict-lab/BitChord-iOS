@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory(prefix='bitchord-review-') as scratch:
     scratch = Path(scratch)
     gateway = (root / 'AppleApp/Sources/PlaybackSession/DiscordGateway.swift').read_text()
     (scratch / 'Gateway.swift').write_text(gateway.replace('import BitChordShared', ''))
-    # Compile the real process-local consent boundary next to the offline socket.
+    # Compile the one-time consent and reconnect logic next to the offline socket.
     account = (root / 'AppleApp/Sources/UI/DiscordLoginView.swift').read_text()
     for path in ('App/BitChordApp.swift', 'PlaybackSession/PlaybackController.swift',
                  'UI/Settings/AccountIntegrationsView.swift'):
@@ -37,7 +37,19 @@ with tempfile.TemporaryDirectory(prefix='bitchord-review-') as scratch:
         assert 'DiscordGateway.shared.connect(' not in source
         assert 'getSecret(key: "discord_token")' not in source
     assert 'discord_rpc_enabled' not in gateway
-    assert 'if let id = request, session.isCurrent(id)' in account and 'guard acceptsRisk' in account
+    startup = (root / 'AppleApp/Sources/App/BitChordApp.swift').read_text()
+    settings = (root / 'AppleApp/Sources/UI/Settings/AccountIntegrationsView.swift').read_text()
+    assert startup.index('SecretStoreWiring.install()') < startup.index('DiscordSession.shared.restoreIfNeeded()')
+    assert 'DiscordSession.shared.keychainUnavailable' in startup
+    assert 'if let id = request, session.isCurrent(id)' in account
+    assert 'guard session.hasConsented || acceptsRisk' in account
+    disclosure = declaration(account, 'if !session.hasConsented {')
+    for message in ('I understand the account and privacy risks', 'Discord account automation policy',
+                    'This unofficial integration', 'When enabled, BitChord sends'):
+        assert message in disclosure and account.count(message) == 1 and message not in settings
+    assert 'if discord.hasConsented {' in settings and 'get: { discord.sharingRequested }' in settings
+    assert 'discord.reconnect()' in settings and 'discord.disable()' in settings
+    assert 'Enable until I quit' not in account and 'Sharing is off at launch' not in settings
     assert '.nonPersistent()' in account and '\n        .onDisappear { cancelPending() }' in account
     assert account.index('.onDisappear { cancelPending() }') > account.index('.confirmationDialog(')
     (scratch / 'Consent.swift').write_text('import Foundation\nimport Observation\n' +

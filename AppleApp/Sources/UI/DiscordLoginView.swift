@@ -2,24 +2,76 @@ import SwiftUI
 import WebKit
 import BitChordShared
 
-/// A grant belongs to this app process. Separate windows share one request
-/// identity so a late callback cannot enable sharing or restore a deleted login.
+/// The Rich Presence switch belongs to this device. All windows share one
+/// request identity so a late callback cannot turn sharing back on.
 @MainActor @Observable final class DiscordSession {
     static let shared = DiscordSession()
     private static let removalKey = "discord_local_removal_pending"
+    private static let preferenceKey = "discord_rpc_enabled"
+    private static let consentKey = "discord_presence_consent"
     private let defaults: UserDefaults
     private(set) var removalPending: Bool
+    private(set) var hasConsented: Bool
     private(set) var enabled = false
+    // Keep the switch operable while a locked Keychain delays reconnection.
+    private(set) var sharingRequested: Bool {
+        didSet { defaults.set(sharingRequested, forKey: Self.preferenceKey) }
+    }
+    private(set) var keychainUnavailable = false
     private(set) var rejected = false
     private(set) var pending: UUID?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        removalPending = defaults.bool(forKey: Self.removalKey)
+        let removing = defaults.bool(forKey: Self.removalKey)
+        removalPending = removing
+        let approved = !removing && defaults.bool(forKey: Self.consentKey)
+        hasConsented = approved
+        sharingRequested = approved && defaults.bool(forKey: Self.preferenceKey)
     }
 
-    func begin() -> UUID? {
-        guard !removalPending, !enabled, pending == nil else { return nil }
+    // A previous one-launch sign-in or an old RPC preference alone does
+    // not imply a request to start sharing on every launch.
+    func restoreIfNeeded() -> Bool {
+        guard hasConsented, sharingRequested else { return false }
+        return reconnect()
+    }
+
+    private func forgetConsent() {
+        hasConsented = false
+        defaults.removeObject(forKey: Self.consentKey)
+        sharingRequested = false
+    }
+
+    private func savedSignIn() -> String? {
+        let saved = Keychain.read("discord_token")
+        keychainUnavailable = !saved.available
+        guard saved.available else { return nil }
+        guard let value = saved.value, !value.isEmpty else {
+            if hasConsented { forgetConsent() }
+            return nil
+        }
+        return value
+    }
+
+    @discardableResult
+    func refreshSignIn() -> Bool {
+        guard hasConsented, !enabled, !removalPending, pending == nil else { return false }
+        if sharingRequested { return restoreIfNeeded() }
+        _ = savedSignIn()
+        return false
+    }
+
+    func reconnect(accepting: Bool = false) -> Bool {
+        guard hasConsented || accepting, !enabled, !removalPending, !rejected, pending == nil,
+              let token = savedSignIn(), let id = begin(accepting: accepting),
+              finish(id, commit: { true }) else { return false }
+        DiscordGateway.shared.connect(token: token)
+        return true
+    }
+
+    func begin(accepting: Bool = false) -> UUID? {
+        guard hasConsented || accepting, !removalPending, !enabled, pending == nil else { return nil }
         let id = UUID()
         pending = id
         rejected = false
@@ -35,11 +87,18 @@ import BitChordShared
         guard isCurrent(id) else { return false }
         guard commit() else { disable(); return false }
         pending = nil
+        keychainUnavailable = false
+        // Remember approval only after an active request successfully saved
+        // or reopened the local sign-in. Turning off sharing keeps approval.
+        defaults.set(true, forKey: Self.consentKey)
+        hasConsented = true
+        sharingRequested = true
         enabled = true
         DiscordGateway.shared.onRejection = { [weak self] in
             guard let self, self.enabled else { return }
             self.enabled = false
             self.rejected = true
+            self.sharingRequested = false
             DiscordBridge.shared.endSession()
             DiscordGateway.shared.onRejection = nil
         }
@@ -51,6 +110,7 @@ import BitChordShared
     }
 
     func disable() {
+        sharingRequested = false
         pending = nil
         rejected = false
         DiscordGateway.shared.onRejection = nil
@@ -66,7 +126,8 @@ import BitChordShared
         // tried to delete, even if Keychain is locked and the app restarts.
         removalPending = true
         defaults.set(true, forKey: Self.removalKey)
-        defaults.set(false, forKey: "discord_rpc_enabled")
+        forgetConsent()
+        keychainUnavailable = false
         for key in ["discord_token", "discord_username", "discord_name", "discord_avatar", "discord_info_dismissed"] {
             defaults.removeObject(forKey: key)
         }
@@ -85,7 +146,6 @@ struct DiscordSessionView: View {
     @State private var confirming = false
     @State private var validating = false
     @State private var acceptsRisk = false
-    @State private var remember = false
     @State private var message: LocalizedStringKey?
 
     var body: some View {
@@ -108,11 +168,12 @@ struct DiscordSessionView: View {
                                         message = "Could not verify the Discord session. Try signing in again."
                                         return
                                     }
-                                    guard session.finish(id, commit: { !remember || Keychain.put("discord_token", token) }) else {
+                                    guard session.finish(id, commit: { Keychain.put("discord_token", token) }) else {
                                         message = "Keychain could not save the change. Unlock your device and try again."
                                         return
                                     }
-                                    connect(token)
+                                    DiscordGateway.shared.connect(token: token)
+                                    if controller.isPlaying { controller.publishPresence() }
                                 }
                             })
                         }
@@ -126,12 +187,16 @@ struct DiscordSessionView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { cancelPending(); dismiss() }
                 }
+                if session.enabled {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
+                    }
+                }
             }
             .confirmationDialog("Remove saved Discord sign-in?", isPresented: $confirming, titleVisibility: .visible) {
                 Button("Remove", role: .destructive) {
                     let cleared = session.remove { Keychain.clear($0) }
                     acceptsRisk = false
-                    remember = false
                     message = cleared ? "Discord sign-in data has been removed from this device." : nil
                 }
                 Button("Cancel", role: .cancel) {}
@@ -139,6 +204,7 @@ struct DiscordSessionView: View {
         }
         // The form, web view and progress indicator replace each other during
         // one request. Only dismissal of the whole sheet cancels that request.
+        .onChange(of: session.hasConsented) { _, _ in acceptsRisk = false }
         .onDisappear { cancelPending() }
         #if os(macOS)
         .frame(minWidth: 620, minHeight: 560)
@@ -147,10 +213,12 @@ struct DiscordSessionView: View {
 
     private var options: some View {
         Form {
-            if session.enabled || session.pending != nil {
+            if session.sharingRequested || session.pending != nil {
                 Section {
                     if session.enabled {
                         Text(LocalizedStringKey(DiscordGateway.shared.connectionStatus))
+                    } else if session.keychainUnavailable {
+                        Text("Unlock your device to check for a saved Discord sign-in, then try again.")
                     }
                     Button("Disconnect and turn off Rich Presence") {
                         session.disable()
@@ -166,17 +234,19 @@ struct DiscordSessionView: View {
                     if session.rejected {
                         Text("Discord rejected the connection. Sharing is off. If your sign-in expired, remove it below before trying again.")
                     }
-                    Text("This unofficial integration reads a personal Discord session token. It can act as your account. Discord prohibits automated user accounts and may suspend your account.")
-                    Text("When enabled, BitChord sends playback details, artwork and links to Discord. Your Discord profile may show what you are listening to.")
-                    Link("Discord account automation policy", destination: URL(
-                        string: "https://support.discord.com/hc/en-us/articles/115002192352-Automated-User-Accounts-Self-Bots"
-                    )!)
-                    Toggle("I understand the account and privacy risks", isOn: $acceptsRisk)
-                    Toggle("Save a new sign-in in Keychain on this device", isOn: $remember)
-                    Button("Enable until I quit BitChord", action: enable)
-                        .disabled(!acceptsRisk)
-                } footer: {
-                    Text("If a sign-in is already saved, it will be used. Otherwise you will be asked to sign in. Sharing starts off each time you launch BitChord.")
+                    if !session.hasConsented {
+                        Text("This unofficial integration reads a personal Discord session token. It can act as your account. Discord prohibits automated user accounts and may suspend your account.")
+                        Text("When enabled, BitChord sends playback details, artwork and links to Discord. Your Discord profile may show what you are listening to.")
+                        Text("BitChord uses an existing sign-in or saves a new one in Keychain on this device. Rich Presence reconnects when you launch BitChord until you turn it off.")
+                        Link("Discord account automation policy", destination: URL(
+                            string: "https://support.discord.com/hc/en-us/articles/115002192352-Automated-User-Accounts-Self-Bots"
+                        )!)
+                        Toggle("I understand the account and privacy risks", isOn: $acceptsRisk)
+                    }
+                    if !session.rejected {
+                        Button("Enable Rich Presence", action: enable)
+                            .disabled(!session.hasConsented && !acceptsRisk)
+                    }
                 }
             }
             Section {
@@ -190,27 +260,21 @@ struct DiscordSessionView: View {
     }
 
     private func enable() {
-        guard acceptsRisk, let id = session.begin() else { return }
-        acceptsRisk = false
+        guard session.hasConsented || acceptsRisk else { return }
         message = nil
-        let saved = Keychain.read("discord_token")
-        guard saved.available else {
-            session.cancel(id)
+        if session.reconnect(accepting: acceptsRisk) {
+            acceptsRisk = false
+            if controller.isPlaying { controller.publishPresence() }
+            return
+        }
+        guard !session.keychainUnavailable else {
             message = "Unlock your device to check for a saved Discord sign-in, then try again."
             return
         }
-        if let token = saved.value, !token.isEmpty {
-            guard session.finish(id, commit: { true }) else { return }
-            connect(token)
-        } else {
-            validating = false
-            request = id
-        }
-    }
-
-    private func connect(_ token: String) {
-        DiscordGateway.shared.connect(token: token)
-        if controller.isPlaying { controller.publishPresence() }
+        guard !session.rejected, let id = session.begin(accepting: acceptsRisk) else { return }
+        acceptsRisk = false
+        validating = false
+        request = id
     }
 
     private func cancelPending() {

@@ -101,12 +101,12 @@
         }
       }
     },
-    "Enable until I quit BitChord": {
+    "Enable Rich Presence": {
       "localizations": {
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "BitChordを終了するまで有効にする"
+            "value": "Rich Presenceを有効にする"
           }
         }
       }
@@ -121,32 +121,32 @@
         }
       }
     },
-    "If a sign-in is already saved, it will be used. Otherwise you will be asked to sign in. Sharing starts off each time you launch BitChord.": {
+    "BitChord uses an existing sign-in or saves a new one in Keychain on this device. Rich Presence reconnects when you launch BitChord until you turn it off.": {
       "localizations": {
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "保存済みのログイン情報があれば使用します。なければログインを求められます。BitChordを起動するたびに共有はオフに戻ります。"
+            "value": "保存済みのログイン情報を使用します。初めてログインすると、この端末のキーチェーンに保存されます。Rich Presenceをオフにするまで、BitChordの起動時に自動で再接続します。"
           }
         }
       }
     },
-    "Save a new sign-in in Keychain on this device": {
+    "Discord connection rejected": {
       "localizations": {
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "新しいログイン情報をこのデバイスのキーチェーンに保存"
+            "value": "Discordへの接続が拒否されました"
           }
         }
       }
     },
-    "Sharing is off at launch. Open Discord above to review the risks, disconnect or remove a saved sign-in.": {
+    "Show what you’re playing on your Discord profile. Rich Presence stays on across launches until you turn it off.": {
       "localizations": {
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "起動時は共有がオフです。上の「Discord」でリスクの確認、切断、保存済みログイン情報の削除ができます。"
+            "value": "再生中の曲をDiscordのプロフィールに表示します。Rich Presenceをオフにするまで、アプリを再起動しても共有はオンのままです。"
           }
         }
       }

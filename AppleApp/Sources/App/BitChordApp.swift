@@ -130,6 +130,9 @@ struct BitChordApp: App {
                     ApplePoTokenWiring.install()
                     PlaybackCodecCapabilities.shared.setAppleDolbyAvailable(value: AppleDolbyRenderer.available)
                     SecretStoreWiring.install()
+                    if DiscordSession.shared.restoreIfNeeded(), controller.isPlaying {
+                        controller.publishPresence()
+                    }
                     ModuleEngineWiring.install()
                     PartySocket.register()
                     #if os(macOS)
@@ -254,6 +257,10 @@ struct BitChordApp: App {
                             controller.pauseForBackground()
                         }
                     } else if phase == .active {
+                        if DiscordSession.shared.keychainUnavailable,
+                           DiscordSession.shared.restoreIfNeeded(), controller.isPlaying {
+                            controller.publishPresence()
+                        }
                         MusicUnderstandingAnalyzer.noteForeground()
                         controller.reactivateAudioSessionAfterForeground()
                     }

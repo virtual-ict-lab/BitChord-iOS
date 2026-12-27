@@ -1,10 +1,10 @@
 # Discord presence investigation — 2026-11-13
 
-> Historical notes for builds 18–20. In the current source, sharing starts off
-> on each launch. Settings → Account & Integrations → Discord requires explicit
-> consent before reading a saved sign-in or starting a connection. Saving a new
-> sign-in is optional. Disconnecting ends the grant. Removing a saved sign-in
-> also clears BitChord's local credentials and reports Keychain failures.
+> Historical notes for builds 18–20. The current app remembers approval after
+> the first successful activation in Settings → Account & Integrations → Discord.
+> Rich Presence reconnects at launch while enabled. Switching it off preserves
+> approval and card settings. Removing the saved sign-in clears approval and
+> reports Keychain failures. A legacy switch alone does not authorize sharing.
 > This unofficial personal-account integration carries an
 > [account suspension risk](https://support.discord.com/hc/en-us/articles/115002192352-Automated-User-Accounts-Self-Bots).
 > Current lifecycle tests use an offline socket fixture.

@@ -48,17 +48,24 @@ final class NotificationCount: @unchecked Sendable {
         prefs.set(true, forKey: "discord_rpc_enabled")
         prefs.set(42, forKey: "unrelated")
         var credentialWrites = 0
-        let cancelled = consent.begin()!
-        check("second window cannot replace an active sign-in", consent.begin() == nil)
+        consent.refreshSignIn()
+        check("old switch and credentials cannot replace first consent",
+              !consent.hasConsented && consent.begin() == nil && !consent.restoreIfNeeded() &&
+              !consent.reconnect() && Keychain.reads == 0 && URLSession.sockets.isEmpty)
+        let cancelled = consent.begin(accepting: true)!
+        check("second window cannot replace an active sign-in", consent.begin(accepting: true) == nil)
         consent.cancel(cancelled)
         check("cancelled approval cannot save credentials",
               !consent.finish(cancelled) { credentialWrites += 1; return true } && credentialWrites == 0)
-        let lateConsent = consent.begin()!
+        check("cancelling before activation remembers no approval",
+              !DiscordSession(defaults: prefs).hasConsented)
+        let lateConsent = consent.begin(accepting: true)!
         var attempts = [String]()
         check("Keychain deletion failure is reported",
               !consent.remove { attempts.append($0); return false })
         check("removal failure prevents reuse across a relaunch",
-              consent.removalPending && consent.begin() == nil && DiscordSession(defaults: prefs).begin() == nil)
+              consent.removalPending && consent.begin(accepting: true) == nil &&
+              DiscordSession(defaults: prefs).begin(accepting: true) == nil)
         check("removal invalidates the pending session",
               !consent.finish(lateConsent) { credentialWrites += 1; return true } && credentialWrites == 0 && !DiscordBridge.shared.isAllowed())
         check("cleanup removes old account data only",
@@ -67,11 +74,14 @@ final class NotificationCount: @unchecked Sendable {
         check("removal may be retried", consent.remove { attempts.append($0); return true }
               && attempts == ["discord_token", "discord_token"] && !consent.removalPending &&
               !DiscordSession(defaults: prefs).removalPending)
-        let refused = consent.begin()!
+        let refused = consent.begin(accepting: true)!
         check("a refused write does not leave the gateway enabled",
               !consent.finish(refused) { false } && !consent.enabled && !DiscordBridge.shared.isAllowed())
-        let enabledID = consent.begin()!
-        check("explicit consent permits one activation", consent.finish(enabledID) { true } && consent.enabled)
+        check("a failed write cannot persist consent", !DiscordSession(defaults: prefs).hasConsented)
+        let enabledID = consent.begin(accepting: true)!
+        check("explicit consent and a successful login persist activation",
+              consent.finish(enabledID) { true } && consent.enabled && consent.hasConsented &&
+              consent.sharingRequested && prefs.bool(forKey: "discord_rpc_enabled"))
         check("second callback cannot commit again", !consent.finish(enabledID) { credentialWrites += 1; return true } && credentialWrites == 0)
         DiscordGateway.shared.connect(token: "consent-then-disconnect")
         let consentSocket = URLSession.sockets.last!
@@ -82,17 +92,66 @@ final class NotificationCount: @unchecked Sendable {
         check("off closes the socket and rejects reconnection and callbacks",
               consentSocket.closeCode == .goingAway && !consent.enabled && !DiscordBridge.shared.isAllowed() &&
               afterStop == URLSession.sockets.count && DiscordGateway.shared.connectionStatus == "Disconnected")
-        let rejectedID = consent.begin()!
-        check("a new approval can activate after disconnect", consent.finish(rejectedID) { true })
-        DiscordGateway.shared.connect(token: "rejection-fixture")
+        let resumedOff = DiscordSession(defaults: prefs)
+        check("off survives relaunch without forgetting approval",
+              resumedOff.hasConsented && !resumedOff.restoreIfNeeded() && !resumedOff.enabled &&
+              URLSession.sockets.count == afterStop)
+        resumedOff.refreshSignIn()
+        check("settings can still show the linked account and its card while off",
+              resumedOff.hasConsented && !resumedOff.sharingRequested)
+        check("turning on again requires neither a web login nor a second approval",
+              resumedOff.reconnect() && resumedOff.enabled && resumedOff.hasConsented &&
+              URLSession.sockets.count == afterStop + 1)
+        let readsAfterOn = Keychain.reads
+        resumedOff.refreshSignIn()
+        check("reopening settings and new windows do not reopen the connection",
+              !resumedOff.restoreIfNeeded() && !resumedOff.reconnect() &&
+              Keychain.reads == readsAfterOn && URLSession.sockets.count == afterStop + 1)
+        // Simulate quitting without touching the persistent on/off switch.
+        DiscordGateway.shared.disconnect()
+        DiscordBridge.shared.endSession()
+        let delayedDiscord = DiscordSession(defaults: prefs)
+        Keychain.available = false
+        check("a locked sign-in keeps the on switch available",
+              !delayedDiscord.restoreIfNeeded() && delayedDiscord.sharingRequested && !delayedDiscord.enabled)
+        delayedDiscord.disable()
+        Keychain.available = true
+        check("turning off during unlock cancels the pending reconnect, including next launch",
+              delayedDiscord.hasConsented && !delayedDiscord.sharingRequested && !delayedDiscord.restoreIfNeeded() &&
+              !DiscordSession(defaults: prefs).restoreIfNeeded())
+        check("sharing can resume manually after unlock without a new prompt", delayedDiscord.reconnect())
+        DiscordGateway.shared.disconnect()
+        DiscordBridge.shared.endSession()
+        let reopenedDiscord = DiscordSession(defaults: prefs)
+        Keychain.available = false
+        check("a locked Keychain postpones connection without forgetting approval",
+              !reopenedDiscord.restoreIfNeeded() && reopenedDiscord.keychainUnavailable && reopenedDiscord.hasConsented &&
+              prefs.bool(forKey: "discord_rpc_enabled") && !DiscordBridge.shared.isAllowed())
+        Keychain.available = true
+        check("launch after unlock restores enabled sharing without another prompt",
+              reopenedDiscord.restoreIfNeeded() && reopenedDiscord.enabled && !reopenedDiscord.keychainUnavailable &&
+              URLSession.sockets.count == afterStop + 3)
         let rejectedSocket = URLSession.sockets.last!
         rejectedSocket.closeCode = .authenticationFailed
         rejectedSocket.receiver?(.failure(NSError(domain: NSURLErrorDomain, code: -1011)))
-        check("fatal rejection ends consent and requires another user action",
-              !consent.enabled && consent.rejected && !DiscordBridge.shared.isAllowed() &&
+        check("fatal rejection stops automatic retries without a new consent prompt",
+              !reopenedDiscord.enabled && reopenedDiscord.rejected && reopenedDiscord.hasConsented && !reopenedDiscord.restoreIfNeeded() &&
+              !DiscordSession(defaults: prefs).restoreIfNeeded() && !DiscordBridge.shared.isAllowed() &&
               DiscordGateway.shared.onRejection == nil && rejectedSocket.closeCode == .goingAway)
-        consent.disable()
-        check("manual removal also clears a stale rejection", !consent.rejected)
+        check("requesting removal immediately resets consent even when Keychain deletion fails",
+              !reopenedDiscord.remove { _ in false } && !reopenedDiscord.hasConsented && !reopenedDiscord.rejected &&
+              !reopenedDiscord.sharingRequested && !DiscordSession(defaults: prefs).hasConsented)
+        let blocked = DiscordSession(defaults: prefs)
+        check("a pending removal prevents reconnect even if consent is attempted",
+              !blocked.reconnect(accepting: true) && !blocked.restoreIfNeeded())
+        check("after removal a new sign-in requires approval again",
+              blocked.remove { _ in true } && !blocked.reconnect() && blocked.begin() == nil)
+        check("a saved login can be enabled once after first consent", blocked.reconnect(accepting: true))
+        blocked.disable()
+        Keychain.value = nil
+        blocked.refreshSignIn()
+        check("a deleted credential cannot authorize a different login",
+              !blocked.hasConsented && !blocked.sharingRequested && !blocked.reconnect())
         DiscordBridge.shared.beginSession()
         var legacyTime: TimeInterval = 0
         gateway.presenceClock = { legacyTime += 21; return legacyTime }
