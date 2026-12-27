@@ -20,14 +20,14 @@
       },
       "versions": [
         {
-          "version": "1.0.7",
-          "bitChordBuild": 45,
-          "date": "2026-12-26T09:10:55Z",
-          "localizedDescription": "検索結果で曲をタップしてから音が出るまでの待ち時間を短縮しました。設定した音質はそのままに、曲の冒頭を少しずつ読み込んで早めに再生を始めます。",
+          "version": "1.0.8",
+          "bitChordBuild": 46,
+          "date": "2026-12-27T10:06:54Z",
+          "localizedDescription": "DiscordのRich Presenceは、一度同意してオンにすると、次回の起動時から自動で再接続します。オフにした状態も記憶し、オンに戻すときに再同意は不要です。保存したログイン情報を削除すると、同意もリセットされます。\n\nDiscord連携を利用する場合は、更新後に「設定」→「アカウントと外部サービス」→「Discord」で初回の同意が必要です。個人アカウントを使う非公式の連携のため、Discordのアカウントが停止される可能性があります。\n\n再生キュー、ダウンロード、プレイリスト、歌詞、フレンド、パーティーの不具合を修正し、WebDAVやバックアップでの認証情報の保護を強化しました。\n\n外部のJavaScriptモジュールを利用している場合は、更新後に接続先を確認し、信頼できる提供元だけを再承認してください。",
           "minOSVersion": "18.0",
-          "downloadURL": "https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.7-build45/BitChord-1.0.7-build45-ios-unsigned.ipa",
-          "size": 20559164,
-          "sha256": "a46ca58d1e912db22034935b0d0cefb65f755f4ce13206c9c8c95294a6d31bd3"
+          "downloadURL": "https://github.com/virtual-ict-lab/BitChord-iOS/releases/download/v1.0.8-build46/BitChord-1.0.8-build46-ios-unsigned.ipa",
+          "size": 21307133,
+          "sha256": "e18eb03a464aa2deee9281b9bf764f369edd935d57008e0a3d6696ce4a31bb66"
         }
       ]
     }
